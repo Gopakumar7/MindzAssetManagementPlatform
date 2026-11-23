@@ -954,6 +954,166 @@ class MaintenanceRequestRead(Record):
     cost: Decimal | None
     created_at: datetime
     updated_at: datetime
+    work_order_number: str | None = None
+    origin: str = 'corrective'
+    preventive_plan_id: UUID | None = None
+    schedule_occurrence_id: UUID | None = None
+
+
+class PreventivePlanChecklistCreate(BaseModel):
+    item_description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    response_type: str = Field(default='pass_fail', pattern=r'^(pass_fail|completed|numeric|text)$')
+    is_critical: bool = False
+    display_order: int = 1
+
+
+class PreventivePlanChecklistRead(Record):
+    id: UUID
+    company_id: UUID
+    plan_id: UUID
+    item_description: str
+    response_type: str
+    is_critical: bool
+    display_order: int
+    created_at: datetime
+
+
+class PreventiveMaintenancePlanCreate(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    description: str | None = Field(default=None, max_length=4000)
+    maintenance_type: str = Field(
+        default='preventive_service',
+        pattern=r'^(inspection|preventive_service|calibration|oil_grease|safety_check|overhaul)$',
+    )
+    recurrence_type: str = Field(
+        pattern=r'^(daily|weekly|monthly|quarterly|semi_annually|yearly|custom)$',
+    )
+    interval_days: int | None = Field(default=None, ge=1, le=3650)
+    priority: str = Field(default='normal', pattern=r'^(low|normal|high|urgent)$')
+    estimated_duration_minutes: int | None = Field(default=None, ge=1, le=10080)
+    effective_start_date: date
+    effective_end_date: date | None = None
+    default_assignee_id: UUID | None = None
+    notes: str | None = Field(default=None, max_length=4000)
+    asset_ids: list[UUID] = Field(default_factory=list)
+    checklist_items: list[PreventivePlanChecklistCreate] = Field(default_factory=list)
+
+    @model_validator(mode='after')
+    def validate_dates_and_interval(self):
+        if self.effective_end_date and self.effective_end_date < self.effective_start_date:
+            raise ValueError('effective_end_date cannot precede effective_start_date')
+        if self.recurrence_type == 'custom' and (self.interval_days is None or self.interval_days < 1):
+            raise ValueError('interval_days is required and must be >= 1 when recurrence_type is custom')
+        return self
+
+
+class PreventiveMaintenancePlanUpdate(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)] | None = None
+    description: str | None = Field(default=None, max_length=4000)
+    maintenance_type: str | None = Field(
+        default=None,
+        pattern=r'^(inspection|preventive_service|calibration|oil_grease|safety_check|overhaul)$',
+    )
+    recurrence_type: str | None = Field(
+        default=None,
+        pattern=r'^(daily|weekly|monthly|quarterly|semi_annually|yearly|custom)$',
+    )
+    interval_days: int | None = Field(default=None, ge=1, le=3650)
+    priority: str | None = Field(default=None, pattern=r'^(low|normal|high|urgent)$')
+    estimated_duration_minutes: int | None = Field(default=None, ge=1, le=10080)
+    effective_start_date: date | None = None
+    effective_end_date: date | None = None
+    status: str | None = Field(default=None, pattern=r'^(active|inactive|archived)$')
+    default_assignee_id: UUID | None = None
+    notes: str | None = Field(default=None, max_length=4000)
+
+
+class PreventiveMaintenancePlanRead(Record):
+    id: UUID
+    company_id: UUID
+    plan_reference: str
+    title: str
+    description: str | None
+    maintenance_type: str
+    recurrence_type: str
+    interval_days: int | None
+    priority: str
+    estimated_duration_minutes: int | None
+    effective_start_date: date
+    effective_end_date: date | None
+    status: str
+    default_assignee_id: UUID | None
+    default_assignee_email: str | None = None
+    notes: str | None
+    created_by_id: UUID
+    created_at: datetime
+    updated_at: datetime
+    asset_count: int = 0
+    next_due_date: date | None = None
+
+
+class PreventivePlanAssetRead(Record):
+    id: UUID
+    company_id: UUID
+    plan_id: UUID
+    asset_id: UUID
+    asset_number: str
+    asset_model: str | None = None
+    category_name: str | None = None
+    is_active: bool
+    created_at: datetime
+
+
+class PreventivePlanAssetAdd(BaseModel):
+    asset_ids: list[UUID]
+
+
+class PreventiveMaintenanceScheduleRead(Record):
+    id: UUID
+    company_id: UUID
+    plan_id: UUID
+    plan_reference: str
+    plan_title: str
+    asset_id: UUID
+    asset_number: str
+    scheduled_date: date
+    due_date: date
+    status: str
+    work_order_id: UUID | None = None
+    work_order_number: str | None = None
+    generated_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class MaintenanceChecklistItemRead(Record):
+    id: UUID
+    company_id: UUID
+    work_order_id: UUID
+    template_item_id: UUID | None
+    item_description: str
+    response_type: str
+    is_critical: bool
+    display_order: int
+    response_value: str | None
+    remarks: str | None
+    is_completed: bool
+    completed_by_id: UUID | None
+    completed_by_email: str | None = None
+    completed_at: datetime | None
+    created_at: datetime
+
+
+class MaintenanceChecklistItemResponse(BaseModel):
+    response_value: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+    remarks: str | None = Field(default=None, max_length=4000)
+
+
+class MaintenanceWorkOrderRead(MaintenanceRequestRead):
+    preventive_plan_reference: str | None = None
+    checklist_total: int = 0
+    checklist_completed: int = 0
+    critical_pending: int = 0
 
 
 T = TypeVar('T')
@@ -1001,6 +1161,11 @@ class MaintenanceSummaryMetric(BaseModel):
     resolved: int
     closed: int
     total_open_and_in_progress: int
+    preventive_plans_active: int = 0
+    preventive_work_orders_open: int = 0
+    preventive_schedules_due_soon: int = 0
+    preventive_schedules_overdue: int = 0
+    preventive_compliance_rate: float = 100.0
 
 
 class ProcurementSummaryMetric(BaseModel):

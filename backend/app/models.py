@@ -954,11 +954,146 @@ class AssetServiceContract(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
+class PreventiveMaintenancePlan(Base):
+    __tablename__ = 'preventive_maintenance_plans'
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'inactive', 'archived')", name='ck_pm_plans_status'),
+        CheckConstraint(
+            "recurrence_type IN ('daily', 'weekly', 'monthly', 'quarterly', 'semi_annually', 'yearly', 'custom')",
+            name='ck_pm_plans_recurrence',
+        ),
+        CheckConstraint("priority IN ('low', 'normal', 'high', 'urgent')", name='ck_pm_plans_priority'),
+        CheckConstraint(
+            'effective_end_date IS NULL OR effective_end_date >= effective_start_date',
+            name='ck_pm_plans_effective_dates',
+        ),
+        CheckConstraint(
+            "recurrence_type != 'custom' OR (interval_days IS NOT NULL AND interval_days > 0)",
+            name='ck_pm_plans_interval_days',
+        ),
+        CheckConstraint(
+            'estimated_duration_minutes IS NULL OR estimated_duration_minutes > 0',
+            name='ck_pm_plans_duration',
+        ),
+        UniqueConstraint('company_id', 'plan_reference', name='uq_pm_plans_company_ref'),
+        UniqueConstraint('company_id', 'id', name='uq_pm_plans_company_id'),
+        Index('ix_pm_plans_company_status', 'company_id', 'status'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    plan_reference: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    maintenance_type: Mapped[str] = mapped_column(String(32), nullable=False, default='preventive_service')
+    recurrence_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    interval_days: Mapped[int | None] = mapped_column(Integer)
+    priority: Mapped[str] = mapped_column(String(16), nullable=False, default='normal')
+    estimated_duration_minutes: Mapped[int | None] = mapped_column(Integer)
+    effective_start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    effective_end_date: Mapped[date | None] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default='active')
+    default_assignee_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    notes: Mapped[str | None] = mapped_column(Text)
+    created_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class PreventivePlanAsset(Base):
+    __tablename__ = 'preventive_plan_assets'
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ['company_id', 'plan_id'],
+            ['preventive_maintenance_plans.company_id', 'preventive_maintenance_plans.id'],
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'asset_id'],
+            ['assets.company_id', 'assets.id'],
+            ondelete='CASCADE',
+        ),
+        UniqueConstraint('company_id', 'plan_id', 'asset_id', name='uq_pm_plan_assets'),
+        Index('ix_pm_plan_assets_plan', 'company_id', 'plan_id'),
+        Index('ix_pm_plan_assets_asset', 'company_id', 'asset_id'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    plan_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class PreventivePlanChecklist(Base):
+    __tablename__ = 'preventive_plan_checklists'
+    __table_args__ = (
+        CheckConstraint(
+            "response_type IN ('pass_fail', 'completed', 'numeric', 'text')",
+            name='ck_pm_plan_checklist_type',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'plan_id'],
+            ['preventive_maintenance_plans.company_id', 'preventive_maintenance_plans.id'],
+            ondelete='CASCADE',
+        ),
+        UniqueConstraint('company_id', 'id', name='uq_pm_plan_checklists_company_id'),
+        Index('ix_pm_plan_checklists_plan', 'company_id', 'plan_id', 'display_order'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    plan_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    item_description: Mapped[str] = mapped_column(String(500), nullable=False)
+    response_type: Mapped[str] = mapped_column(String(32), nullable=False, default='pass_fail')
+    is_critical: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    display_order: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class PreventiveMaintenanceSchedule(Base):
+    __tablename__ = 'preventive_maintenance_schedules'
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('scheduled', 'generated', 'skipped', 'completed')",
+            name='ck_pm_schedules_status',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'plan_id'],
+            ['preventive_maintenance_plans.company_id', 'preventive_maintenance_plans.id'],
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'asset_id'],
+            ['assets.company_id', 'assets.id'],
+            ondelete='CASCADE',
+        ),
+        UniqueConstraint('company_id', 'plan_id', 'asset_id', 'scheduled_date', name='uq_pm_schedule_occurrence'),
+        UniqueConstraint('company_id', 'id', name='uq_pm_schedules_company_id'),
+        Index('ix_pm_schedules_date', 'company_id', 'scheduled_date'),
+        Index('ix_pm_schedules_status', 'company_id', 'status'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    plan_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    scheduled_date: Mapped[date] = mapped_column(Date, nullable=False)
+    due_date: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default='scheduled')
+    work_order_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
 class MaintenanceRequest(Base):
     __tablename__ = 'maintenance_requests'
     __table_args__ = (
         CheckConstraint("priority IN ('low', 'normal', 'high', 'urgent')", name='ck_maintenance_requests_priority'),
         CheckConstraint("status IN ('open', 'in_progress', 'resolved', 'closed')", name='ck_maintenance_requests_status'),
+        CheckConstraint("origin IN ('corrective', 'preventive')", name='ck_maintenance_requests_origin'),
         CheckConstraint('cost IS NULL OR cost >= 0', name='ck_maintenance_requests_cost'),
         CheckConstraint(
             "(status NOT IN ('resolved', 'closed')) OR (completed_date IS NOT NULL)",
@@ -971,8 +1106,18 @@ class MaintenanceRequest(Base):
             ondelete='RESTRICT',
         ),
         UniqueConstraint('company_id', 'id', name='uq_maintenance_requests_company_id'),
+        UniqueConstraint('company_id', 'work_order_number', name='uq_maintenance_requests_work_order_number'),
         Index('ix_maintenance_requests_company_status', 'company_id', 'status'),
         Index('ix_maintenance_requests_company_asset', 'company_id', 'asset_id'),
+        Index('ix_maintenance_requests_plan', 'company_id', 'preventive_plan_id'),
+        Index(
+            'uq_maint_requests_schedule_occurrence',
+            'company_id',
+            'schedule_occurrence_id',
+            unique=True,
+            postgresql_where=text('schedule_occurrence_id IS NOT NULL'),
+            sqlite_where=text('schedule_occurrence_id IS NOT NULL'),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -980,6 +1125,16 @@ class MaintenanceRequest(Base):
     asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     requester_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
     assignee_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    work_order_number: Mapped[str | None] = mapped_column(String(32))
+    origin: Mapped[str] = mapped_column(String(16), nullable=False, default='corrective', server_default='corrective')
+    preventive_plan_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey('preventive_maintenance_plans.id', ondelete='SET NULL'),
+    )
+    schedule_occurrence_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey('preventive_maintenance_schedules.id', ondelete='SET NULL'),
+    )
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     issue_description: Mapped[str] = mapped_column(Text, nullable=False)
     priority: Mapped[str] = mapped_column(String(16), nullable=False, default='normal')
@@ -992,6 +1147,38 @@ class MaintenanceRequest(Base):
     cost: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class MaintenanceChecklistItem(Base):
+    __tablename__ = 'maintenance_checklist_items'
+    __table_args__ = (
+        CheckConstraint(
+            "response_type IN ('pass_fail', 'completed', 'numeric', 'text')",
+            name='ck_maint_checklist_resp_type',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'work_order_id'],
+            ['maintenance_requests.company_id', 'maintenance_requests.id'],
+            ondelete='CASCADE',
+        ),
+        UniqueConstraint('company_id', 'id', name='uq_maint_checklist_items_company_id'),
+        Index('ix_maint_checklists_wo', 'company_id', 'work_order_id', 'display_order'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    work_order_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    template_item_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    item_description: Mapped[str] = mapped_column(String(500), nullable=False)
+    response_type: Mapped[str] = mapped_column(String(32), nullable=False, default='pass_fail')
+    is_critical: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    display_order: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    response_value: Mapped[str | None] = mapped_column(String(255))
+    remarks: Mapped[str | None] = mapped_column(Text)
+    is_completed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    completed_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='SET NULL'))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
 class User(Base):

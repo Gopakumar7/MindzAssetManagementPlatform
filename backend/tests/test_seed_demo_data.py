@@ -27,6 +27,7 @@ from app.models import (
     Notification,
     PurchaseOrder,
     PurchaseOrderLine,
+    ReferenceSequence,
     Role,
     ScheduledJobExecution,
     Site,
@@ -37,9 +38,29 @@ from app.models import (
     VerificationExpectedAsset,
     VerificationObservation,
 )
+from app.api.v1.routes.reports import get_dashboard, get_financial_dashboard_metrics
 
 
 def _setup_target_company(db_session, code: str = 'TEST-SEED-CO') -> Company:
+    # Ensure system company sequence reflects the existing production references (CMP-0001, CMP-0002)
+    seq = db_session.scalar(
+        select(ReferenceSequence).where(
+            ReferenceSequence.company_id.is_(None),
+            ReferenceSequence.entity_type == 'company',
+        )
+    )
+    if not seq:
+        ReferenceNumberService.ensure_sequence_exists(db_session, None, 'company', 'PERMANENT', is_permanent=True)
+        seq = db_session.scalar(
+            select(ReferenceSequence).where(
+                ReferenceSequence.company_id.is_(None),
+                ReferenceSequence.entity_type == 'company',
+            )
+        )
+    if seq and seq.current_value < 2:
+        seq.current_value = 2
+        db_session.flush()
+
     company = Company(
         reference_number=ReferenceNumberService.allocate_company_reference(db_session),
         code=code,
@@ -91,16 +112,15 @@ def test_seed_demo_data_initial_population(db_session):
 
     orders = db_session.scalars(select(PurchaseOrder).where(PurchaseOrder.company_id == company.id)).all()
     assert len(orders) == 3
-    order_nums = {o.order_number: o for o in orders}
-    assert 'DEMO-PO-2026-001' in order_nums
-    assert order_nums['DEMO-PO-2026-001'].status == 'received'
-    assert 'DEMO-PO-2026-002' in order_nums
-    assert order_nums['DEMO-PO-2026-002'].status == 'partially_received'
-    assert 'DEMO-PO-2026-003' in order_nums
-    assert order_nums['DEMO-PO-2026-003'].status == 'open'
+    order_statuses = {o.status for o in orders}
+    assert order_statuses == {'received', 'partially_received', 'open'}
+    for o in orders:
+        assert o.order_number.startswith(f"{company.code}-PO-")
 
     receipts = db_session.scalars(select(GoodsReceipt).where(GoodsReceipt.company_id == company.id)).all()
     assert len(receipts) == 2
+    for r in receipts:
+        assert r.receipt_number.startswith(f"{company.code}-GRN-")
 
     # 3. Asset register assertions
     assets = db_session.scalars(select(Asset).where(Asset.company_id == company.id)).all()
@@ -143,6 +163,7 @@ def test_seed_demo_data_initial_population(db_session):
     # 8. Verification assertions
     campaigns = db_session.scalars(select(VerificationCampaign).where(VerificationCampaign.company_id == company.id)).all()
     assert len(campaigns) == 1
+    assert campaigns[0].campaign_reference.startswith(f"{company.code}-VC-")
     expected = db_session.scalars(select(VerificationExpectedAsset).where(VerificationExpectedAsset.company_id == company.id)).all()
     assert len(expected) >= 10
     observations = db_session.scalars(select(VerificationObservation).where(VerificationObservation.company_id == company.id)).all()
@@ -350,4 +371,213 @@ def test_seed_demo_data_create_company_flag(db_session):
     persisted = db_session.scalar(select(Company).where(Company.code == 'PROV-DEMO-CO'))
     assert persisted is not None
     assert persisted.is_active is True
+
+
+def test_seed_demo_data_reference_service_and_sequences(db_session):
+    """Verifies that references are allocated via ReferenceNumberService and sequence counters are consistent."""
+    company = _setup_target_company(db_session, 'SEED-SEQ-1')
+    options = SeederOptions(company_id=company.id, dry_run=False, auto_confirm=True)
+
+    summary = seed_demo_data(db_session, options)
+    assert summary.total_created > 0
+
+    # 1. PO Sequence & references check
+    po_seq = db_session.scalar(
+        select(ReferenceSequence).where(
+            ReferenceSequence.company_id == company.id,
+            ReferenceSequence.entity_type == 'purchase_order',
+        )
+    )
+    assert po_seq is not None
+    assert po_seq.current_value == 3
+    orders = db_session.scalars(select(PurchaseOrder).where(PurchaseOrder.company_id == company.id)).all()
+    assert len(orders) == 3
+    for o in orders:
+        assert o.order_number.startswith(f"{company.code}-PO-")
+
+    # 2. Goods Receipt Sequence & references check
+    grn_seq = db_session.scalar(
+        select(ReferenceSequence).where(
+            ReferenceSequence.company_id == company.id,
+            ReferenceSequence.entity_type == 'goods_receipt',
+        )
+    )
+    assert grn_seq is not None
+    assert grn_seq.current_value == 2
+    receipts = db_session.scalars(select(GoodsReceipt).where(GoodsReceipt.company_id == company.id)).all()
+    assert len(receipts) == 2
+    for r in receipts:
+        assert r.receipt_number.startswith(f"{company.code}-GRN-")
+
+    # 3. Verification Campaign Sequence & references check
+    vc_seq = db_session.scalar(
+        select(ReferenceSequence).where(
+            ReferenceSequence.company_id == company.id,
+            ReferenceSequence.entity_type == 'verification_campaign',
+        )
+    )
+    assert vc_seq is not None
+    assert vc_seq.current_value == 1
+    camps = db_session.scalars(select(VerificationCampaign).where(VerificationCampaign.company_id == company.id)).all()
+    assert len(camps) == 1
+    assert camps[0].campaign_reference.startswith(f"{company.code}-VC-")
+
+    # 4. Asset Sequence check
+    ast_seq = db_session.scalar(
+        select(ReferenceSequence).where(
+            ReferenceSequence.company_id == company.id,
+            ReferenceSequence.entity_type == 'asset',
+            ReferenceSequence.fiscal_year == 'PERMANENT',
+        )
+    )
+    assert ast_seq is not None
+    assets = db_session.scalars(select(Asset).where(Asset.company_id == company.id)).all()
+    assert ast_seq.current_value == len(assets)
+
+    # 5. Repeat run must not alter sequence counters
+    seed_demo_data(db_session, options)
+
+    db_session.refresh(po_seq)
+    db_session.refresh(grn_seq)
+    db_session.refresh(vc_seq)
+    db_session.refresh(ast_seq)
+    assert po_seq.current_value == 3
+    assert grn_seq.current_value == 2
+    assert vc_seq.current_value == 1
+    assert ast_seq.current_value == len(assets)
+
+
+def test_seed_demo_data_protected_company_guard(db_session):
+    """Verifies that protected production companies (MO, MADHURADHIPATE_ORGANICS, CMP-0001, CMP-0002)
+    are strictly protected regardless of which identifier (code, reference, UUID, name) is used.
+    """
+    # Pre-seed actual production-like company records into disposable test database
+    cmp1_id = UUID('fc57f7ce-8b89-4247-ab0a-27a10eab5c48')
+    cmp1 = Company(
+        id=cmp1_id,
+        reference_number='CMP-0001',
+        code='MADHURADHIPATE_ORGANICS',
+        name='Madhuradhipate Organics LLP',
+        is_active=False,
+    )
+    cmp2_id = UUID('243d42f3-de29-465b-8b1d-20e294cb0c71')
+    cmp2 = Company(
+        id=cmp2_id,
+        reference_number='CMP-0002',
+        code='MO',
+        name='Madhuradhipate Organics',
+        is_active=True,
+    )
+    db_session.add_all([cmp1, cmp2])
+    db_session.commit()
+
+    # 1. Test all identifier variants targeting CMP-0001 (MADHURADHIPATE_ORGANICS, inactive)
+    cmp1_identifiers = [
+        SeederOptions(company_code='MADHURADHIPATE_ORGANICS', auto_confirm=True),
+        SeederOptions(company_code='madhuradhipate_organics', auto_confirm=True),
+        SeederOptions(company_code='  MADHURADHIPATE_ORGANICS  ', auto_confirm=True),
+        SeederOptions(company_code='CMP-0001', auto_confirm=True),
+        SeederOptions(company_code='cmp-0001', auto_confirm=True),
+        SeederOptions(company_code='  CMP-0001  ', auto_confirm=True),
+        SeederOptions(company_id=cmp1_id, auto_confirm=True),
+        SeederOptions(company_code=str(cmp1_id), auto_confirm=True),
+        SeederOptions(company_code='Madhuradhipate Organics LLP', auto_confirm=True),
+        SeederOptions(company_code='madhuradhipate organics llp', auto_confirm=True),
+        SeederOptions(company_code='MADHURADHIPATE_ORGANICS', create_company=True, auto_confirm=True),
+    ]
+
+    for opt in cmp1_identifiers:
+        with pytest.raises(ValueError, match="strictly prohibited"):
+            seed_demo_data(db_session, opt)
+
+    # 2. Test all identifier variants targeting CMP-0002 (MO, active)
+    cmp2_identifiers = [
+        SeederOptions(company_code='MO', auto_confirm=True),
+        SeederOptions(company_code='mo', auto_confirm=True),
+        SeederOptions(company_code='  MO  ', auto_confirm=True),
+        SeederOptions(company_code='CMP-0002', auto_confirm=True),
+        SeederOptions(company_code='cmp-0002', auto_confirm=True),
+        SeederOptions(company_code='  CMP-0002  ', auto_confirm=True),
+        SeederOptions(company_id=cmp2_id, auto_confirm=True),
+        SeederOptions(company_code=str(cmp2_id), auto_confirm=True),
+        SeederOptions(company_code='Madhuradhipate Organics', auto_confirm=True),
+        SeederOptions(company_code='madhuradhipate organics', auto_confirm=True),
+        SeederOptions(company_code='MO', create_company=True, auto_confirm=True),
+    ]
+
+    for opt in cmp2_identifiers:
+        with pytest.raises(ValueError, match="strictly prohibited"):
+            seed_demo_data(db_session, opt)
+
+    # 3. Verify that zero records were created in either protected company
+    for target_id in (cmp1_id, cmp2_id):
+        assert db_session.scalar(select(func.count(Asset.id)).where(Asset.company_id == target_id)) == 0
+        assert db_session.scalar(select(func.count(PurchaseOrder.id)).where(PurchaseOrder.company_id == target_id)) == 0
+        assert db_session.scalar(select(func.count(GoodsReceipt.id)).where(GoodsReceipt.company_id == target_id)) == 0
+        assert db_session.scalar(select(func.count(AssetAlert.id)).where(AssetAlert.company_id == target_id)) == 0
+
+    # 4. Verify that company records remain in their original state
+    db_session.refresh(cmp1)
+    db_session.refresh(cmp2)
+    assert cmp1.is_active is False
+    assert cmp1.code == 'MADHURADHIPATE_ORGANICS'
+    assert cmp1.reference_number == 'CMP-0001'
+    assert cmp2.is_active is True
+    assert cmp2.code == 'MO'
+    assert cmp2.reference_number == 'CMP-0002'
+
+
+def test_seed_demo_data_dashboard_queries(db_session):
+    """Verifies that seeded records populate all dashboard KPI queries with meaningful results."""
+    company = _setup_target_company(db_session, 'SEED-DASH-1')
+    options = SeederOptions(company_id=company.id, dry_run=False, auto_confirm=True)
+
+    summary = seed_demo_data(db_session, options)
+    assert summary.total_created > 0
+
+    # 1. Executive General Dashboard
+    dash = get_dashboard(company_id=company.id, db=db_session)
+    assert dash.total_assets >= 15
+    assert set(dash.assets_by_status.keys()).issuperset({'in_stock', 'assigned', 'maintenance', 'disposed'})
+    assert len(dash.assets_by_category) >= 4
+    assert len(dash.assets_by_site) >= 3
+    assert len(dash.assets_by_department) >= 4
+    assert dash.expiring_contracts_count >= 1
+    assert len(dash.expiring_contracts) >= 1
+    assert dash.maintenance_summary.total_open_and_in_progress >= 2
+    assert dash.procurement_summary.total_purchase_orders == 3
+    assert dash.procurement_summary.total_goods_receipts == 2
+    assert dash.procurement_summary.total_items_received > 0
+    assert dash.procurement_summary.total_items_rejected >= 1
+    assert len(dash.recent_activity) >= 3
+
+    # 2. Executive Financial Dashboard
+    fin_dash = get_financial_dashboard_metrics(company_id=company.id, db=db_session)
+    assert fin_dash.total_capitalised_cost > Decimal('0.00')
+    assert fin_dash.total_accumulated_depreciation > Decimal('0.00')
+    assert fin_dash.total_net_book_value > Decimal('0.00')
+    assert fin_dash.fully_depreciated_active_count == 1
+    assert fin_dash.approaching_eol_count == 1
+    assert fin_dash.disposed_count == 1
+    assert fin_dash.total_disposal_proceeds == Decimal('250.00')
+    assert fin_dash.total_disposal_gain_loss == Decimal('50.00')
+
+
+def test_seed_demo_data_transaction_rollback_on_failure(db_session):
+    """Verifies that an unhandled error rolls back the database transaction without partial commits."""
+    company = _setup_target_company(db_session, 'SEED-ROLL-1')
+    options = SeederOptions(company_id=company.id, dry_run=False, auto_confirm=True)
+
+    with patch('app.cli.seed_demo_data.sync_company_alerts', side_effect=RuntimeError("Simulated alert sync failure")):
+        with pytest.raises(RuntimeError, match="Simulated alert sync failure"):
+            seed_demo_data(db_session, options)
+
+    db_session.rollback()
+
+    # Confirm that no purchase orders or assets remain committed
+    po_count = db_session.scalar(select(func.count(PurchaseOrder.id)).where(PurchaseOrder.company_id == company.id))
+    assert po_count == 0
+    asset_count = db_session.scalar(select(func.count(Asset.id)).where(Asset.company_id == company.id))
+    assert asset_count == 0
+
 

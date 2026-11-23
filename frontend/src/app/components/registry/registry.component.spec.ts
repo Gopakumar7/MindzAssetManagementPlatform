@@ -140,6 +140,22 @@ describe('RegistryComponent user access navigation', () => {
       'maintenanceRequests',
       'createMaintenanceRequest',
       'updateMaintenanceRequest',
+      'preventivePlans',
+      'preventivePlan',
+      'createPreventivePlan',
+      'updatePreventivePlan',
+      'setPreventivePlanStatus',
+      'planAssets',
+      'addPlanAssets',
+      'removePlanAsset',
+      'planChecklists',
+      'createPlanChecklist',
+      'deletePlanChecklist',
+      'preventiveSchedules',
+      'generateDueWorkOrders',
+      'workOrders',
+      'workOrderChecklist',
+      'respondChecklistItem',
       'dashboard',
       'reportAssetRegister',
       'reportAssetAllocation',
@@ -221,6 +237,22 @@ describe('RegistryComponent user access navigation', () => {
     registry.serviceContracts.and.returnValue(of([]));
     registry.maintenanceUsers.and.returnValue(of([]));
     registry.maintenanceRequests.and.returnValue(of([]));
+    registry.preventivePlans.and.returnValue(of([]));
+    registry.preventivePlan.and.returnValue(of({} as any));
+    registry.createPreventivePlan.and.returnValue(of({} as any));
+    registry.updatePreventivePlan.and.returnValue(of({} as any));
+    registry.setPreventivePlanStatus.and.returnValue(of({} as any));
+    registry.planAssets.and.returnValue(of([]));
+    registry.addPlanAssets.and.returnValue(of([]));
+    registry.removePlanAsset.and.returnValue(of(undefined as any));
+    registry.planChecklists.and.returnValue(of([]));
+    registry.createPlanChecklist.and.returnValue(of({} as any));
+    registry.deletePlanChecklist.and.returnValue(of(undefined as any));
+    registry.preventiveSchedules.and.returnValue(of([]));
+    registry.generateDueWorkOrders.and.returnValue(of([]));
+    registry.workOrders.and.returnValue(of([]));
+    registry.workOrderChecklist.and.returnValue(of([]));
+    registry.respondChecklistItem.and.returnValue(of({} as any));
     registry.dashboard.and.returnValue(of({
       total_assets: 0,
       assets_by_status: {},
@@ -1831,6 +1863,22 @@ describe('RegistryComponent Physical Asset Verification', () => {
       'maintenanceRequests',
       'createMaintenanceRequest',
       'updateMaintenanceRequest',
+      'preventivePlans',
+      'preventivePlan',
+      'createPreventivePlan',
+      'updatePreventivePlan',
+      'setPreventivePlanStatus',
+      'planAssets',
+      'addPlanAssets',
+      'removePlanAsset',
+      'planChecklists',
+      'createPlanChecklist',
+      'deletePlanChecklist',
+      'preventiveSchedules',
+      'generateDueWorkOrders',
+      'workOrders',
+      'workOrderChecklist',
+      'respondChecklistItem',
       'dashboard',
       'reportAssetRegister',
       'reportAssetAllocation',
@@ -1909,6 +1957,22 @@ describe('RegistryComponent Physical Asset Verification', () => {
     registry.serviceContracts.and.returnValue(of([]));
     registry.maintenanceUsers.and.returnValue(of([]));
     registry.maintenanceRequests.and.returnValue(of([]));
+    registry.preventivePlans.and.returnValue(of([]));
+    registry.preventivePlan.and.returnValue(of({} as any));
+    registry.createPreventivePlan.and.returnValue(of({} as any));
+    registry.updatePreventivePlan.and.returnValue(of({} as any));
+    registry.setPreventivePlanStatus.and.returnValue(of({} as any));
+    registry.planAssets.and.returnValue(of([]));
+    registry.addPlanAssets.and.returnValue(of([]));
+    registry.removePlanAsset.and.returnValue(of(undefined as any));
+    registry.planChecklists.and.returnValue(of([]));
+    registry.createPlanChecklist.and.returnValue(of({} as any));
+    registry.deletePlanChecklist.and.returnValue(of(undefined as any));
+    registry.preventiveSchedules.and.returnValue(of([]));
+    registry.generateDueWorkOrders.and.returnValue(of([]));
+    registry.workOrders.and.returnValue(of([]));
+    registry.workOrderChecklist.and.returnValue(of([]));
+    registry.respondChecklistItem.and.returnValue(of({} as any));
     registry.dashboard.and.returnValue(of({} as any));
     registry.reportAssetRegister.and.returnValue(of([]));
     registry.reportAssetAllocation.and.returnValue(of([]));
@@ -2794,6 +2858,22 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
       'serviceContracts',
       'maintenanceUsers',
       'maintenanceRequests',
+      'preventivePlans',
+      'preventivePlan',
+      'createPreventivePlan',
+      'updatePreventivePlan',
+      'setPreventivePlanStatus',
+      'planAssets',
+      'addPlanAssets',
+      'removePlanAsset',
+      'planChecklists',
+      'createPlanChecklist',
+      'deletePlanChecklist',
+      'preventiveSchedules',
+      'generateDueWorkOrders',
+      'workOrders',
+      'workOrderChecklist',
+      'respondChecklistItem',
       'dashboard',
       'reportAssetRegister',
       'reportAssetAllocation',
@@ -2872,6 +2952,22 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
     registry.serviceContracts.and.returnValue(of([]));
     registry.maintenanceUsers.and.returnValue(of([]));
     registry.maintenanceRequests.and.returnValue(of([]));
+    registry.preventivePlans.and.returnValue(of([]));
+    registry.preventivePlan.and.returnValue(of({} as any));
+    registry.createPreventivePlan.and.returnValue(of({} as any));
+    registry.updatePreventivePlan.and.returnValue(of({} as any));
+    registry.setPreventivePlanStatus.and.returnValue(of({} as any));
+    registry.planAssets.and.returnValue(of([]));
+    registry.addPlanAssets.and.returnValue(of([]));
+    registry.removePlanAsset.and.returnValue(of(undefined as any));
+    registry.planChecklists.and.returnValue(of([]));
+    registry.createPlanChecklist.and.returnValue(of({} as any));
+    registry.deletePlanChecklist.and.returnValue(of(undefined as any));
+    registry.preventiveSchedules.and.returnValue(of([]));
+    registry.generateDueWorkOrders.and.returnValue(of([]));
+    registry.workOrders.and.returnValue(of([]));
+    registry.workOrderChecklist.and.returnValue(of([]));
+    registry.respondChecklistItem.and.returnValue(of({} as any));
     registry.dashboard.and.returnValue(of({
       total_assets: 1,
       assets_by_status: { in_stock: 1 },
@@ -3183,6 +3279,22 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
       'serviceContracts',
       'maintenanceUsers',
       'maintenanceRequests',
+      'preventivePlans',
+      'preventivePlan',
+      'createPreventivePlan',
+      'updatePreventivePlan',
+      'setPreventivePlanStatus',
+      'planAssets',
+      'addPlanAssets',
+      'removePlanAsset',
+      'planChecklists',
+      'createPlanChecklist',
+      'deletePlanChecklist',
+      'preventiveSchedules',
+      'generateDueWorkOrders',
+      'workOrders',
+      'workOrderChecklist',
+      'respondChecklistItem',
       'dashboard',
       'reportAssetRegister',
       'reportAssetAllocation',
@@ -3261,6 +3373,22 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
     registry.serviceContracts.and.returnValue(of([]));
     registry.maintenanceUsers.and.returnValue(of([]));
     registry.maintenanceRequests.and.returnValue(of([]));
+    registry.preventivePlans.and.returnValue(of([]));
+    registry.preventivePlan.and.returnValue(of({} as any));
+    registry.createPreventivePlan.and.returnValue(of({} as any));
+    registry.updatePreventivePlan.and.returnValue(of({} as any));
+    registry.setPreventivePlanStatus.and.returnValue(of({} as any));
+    registry.planAssets.and.returnValue(of([]));
+    registry.addPlanAssets.and.returnValue(of([]));
+    registry.removePlanAsset.and.returnValue(of(undefined as any));
+    registry.planChecklists.and.returnValue(of([]));
+    registry.createPlanChecklist.and.returnValue(of({} as any));
+    registry.deletePlanChecklist.and.returnValue(of(undefined as any));
+    registry.preventiveSchedules.and.returnValue(of([]));
+    registry.generateDueWorkOrders.and.returnValue(of([]));
+    registry.workOrders.and.returnValue(of([]));
+    registry.workOrderChecklist.and.returnValue(of([]));
+    registry.respondChecklistItem.and.returnValue(of({} as any));
     registry.dashboard.and.returnValue(of({} as any));
     registry.reportAssetRegister.and.returnValue(of([]));
     registry.reportAssetAllocation.and.returnValue(of([]));
@@ -4722,6 +4850,152 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
       const inputEl: HTMLInputElement = fixture.nativeElement.querySelector('input[name="poNumber"]');
       expect(inputEl.value).toBe('SAP-PO-2026-9901');
       expect(inputEl.readOnly).toBeTrue();
+    });
+  });
+
+  describe('Preventive Maintenance Management', () => {
+    const mockPlan = {
+      id: 'plan-123',
+      company_id: company.id,
+      plan_reference: 'DEMO-PMP-00001',
+      title: 'HVAC Monthly Service',
+      description: 'Comprehensive filter cleaning',
+      maintenance_type: 'preventive_service' as const,
+      recurrence_type: 'monthly' as const,
+      interval_days: null,
+      priority: 'high' as const,
+      estimated_duration_minutes: 120,
+      effective_start_date: '2026-11-01',
+      effective_end_date: null,
+      status: 'active' as const,
+      default_assignee_id: null,
+      notes: null,
+      created_by_id: 'user-admin',
+      created_at: '2026-11-01T00:00:00Z',
+      updated_at: '2026-11-01T00:00:00Z',
+      asset_count: 2,
+      checklist_count: 3,
+    };
+
+    beforeEach(() => {
+      permissions = new Set(['company.read', 'asset.read', 'maintenance.read', 'maintenance.manage']);
+      component.companyId = company.id;
+    });
+
+    it('should switch between maintenance sub-tabs', () => {
+      component.activeView = 'maintenance';
+      expect(component.maintenanceSubTab).toBe('requests');
+      component.maintenanceSubTab = 'plans';
+      expect(component.maintenanceSubTab).toBe('plans');
+      component.maintenanceSubTab = 'schedules';
+      expect(component.maintenanceSubTab).toBe('schedules');
+    });
+
+    it('should load and select preventive maintenance plan', () => {
+      registry.preventivePlans.and.returnValue(of([mockPlan]));
+      registry.planAssets.and.returnValue(of([{ id: 'pa-1', company_id: company.id, plan_id: mockPlan.id, asset_id: 'ast-1', is_active: true, assigned_at: '2026-11-01' }]));
+      registry.planChecklists.and.returnValue(of([{ id: 'chk-1', company_id: company.id, plan_id: mockPlan.id, item_description: 'Check oil', response_type: 'pass_fail', is_critical: true, display_order: 1, created_at: '' }]));
+
+      component.loadPreventivePlans();
+      expect(registry.preventivePlans).toHaveBeenCalledWith(company.id);
+      expect(component.preventivePlans.length).toBe(1);
+
+      component.selectPreventivePlan(mockPlan);
+      expect(component.selectedPreventivePlan?.id).toBe(mockPlan.id);
+      expect(registry.planAssets).toHaveBeenCalledWith(company.id, mockPlan.id);
+      expect(registry.planChecklists).toHaveBeenCalledWith(company.id, mockPlan.id);
+    });
+
+    it('should create a new preventive maintenance plan', () => {
+      registry.createPreventivePlan.and.returnValue(of(mockPlan));
+      registry.preventivePlans.and.returnValue(of([mockPlan]));
+
+      component.planCreateForm.title = 'New Plan';
+      component.planCreateForm.recurrence_type = 'weekly';
+      component.createPreventivePlan();
+
+      expect(registry.createPreventivePlan).toHaveBeenCalled();
+      expect(component.successMessage).toContain('created');
+    });
+
+    it('should assign and remove assets from plan', () => {
+      component.selectedPreventivePlan = mockPlan;
+      component.selectedAssetIdsForPlan = ['ast-1', 'ast-2'];
+      registry.addPlanAssets.and.returnValue(of([]));
+      registry.planAssets.and.returnValue(of([]));
+      registry.preventivePlans.and.returnValue(of([mockPlan]));
+
+      component.addAssetsToPlan();
+      expect(registry.addPlanAssets).toHaveBeenCalledWith(company.id, mockPlan.id, ['ast-1', 'ast-2']);
+
+      registry.removePlanAsset.and.returnValue(of(undefined as any));
+      component.removeAssetFromPlan('ast-1');
+      expect(registry.removePlanAsset).toHaveBeenCalledWith(company.id, mockPlan.id, 'ast-1');
+    });
+
+    it('should add and remove template checklist items from plan', () => {
+      component.selectedPreventivePlan = mockPlan;
+      component.checklistAddForm = {
+        item_description: 'Inspect bearings',
+        response_type: 'pass_fail',
+        is_critical: true,
+        display_order: 1,
+      };
+      registry.createPlanChecklist.and.returnValue(of({} as any));
+      registry.planChecklists.and.returnValue(of([]));
+
+      component.addChecklistToPlan();
+      expect(registry.createPlanChecklist).toHaveBeenCalled();
+
+      registry.deletePlanChecklist.and.returnValue(of(undefined as any));
+      component.removeChecklistFromPlan('chk-123');
+      expect(registry.deletePlanChecklist).toHaveBeenCalledWith(company.id, mockPlan.id, 'chk-123');
+    });
+
+    it('should trigger generation of due work orders', () => {
+      registry.generateDueWorkOrders.and.returnValue(of([{ id: 'wo-1' } as any]));
+      registry.preventiveSchedules.and.returnValue(of([]));
+      registry.maintenanceRequests.and.returnValue(of([]));
+      registry.maintenanceUsers.and.returnValue(of([]));
+
+      component.triggerGenerateDueWorkOrders();
+      expect(registry.generateDueWorkOrders).toHaveBeenCalledWith(company.id, jasmine.any(String));
+      expect(component.successMessage).toContain('Generated 1 work order(s)');
+    });
+
+    it('should load work order checklist and submit response', () => {
+      const mockItem = {
+        id: 'chk-item-1',
+        company_id: company.id,
+        work_order_id: 'wo-1',
+        template_item_id: 'tmpl-1',
+        item_description: 'Pressure check',
+        response_type: 'pass_fail' as const,
+        is_critical: true,
+        display_order: 1,
+        response_value: null,
+        remarks: null,
+        is_completed: false,
+        completed_by_id: null,
+        completed_by_email: null,
+        completed_at: null,
+        created_at: '',
+      };
+      registry.workOrderChecklist.and.returnValue(of([mockItem]));
+      component.selectedMaintenanceRequest = { id: 'wo-1' } as any;
+
+      component.loadWorkOrderChecklist('wo-1');
+      expect(registry.workOrderChecklist).toHaveBeenCalledWith(company.id, 'wo-1');
+      expect(component.workOrderChecklistItems.length).toBe(1);
+
+      component.checklistResponseForm['chk-item-1'] = { response_value: 'pass', remarks: 'Good pressure' };
+      registry.respondChecklistItem.and.returnValue(of({ ...mockItem, is_completed: true, response_value: 'pass' }));
+
+      component.submitChecklistItemResponse('chk-item-1');
+      expect(registry.respondChecklistItem).toHaveBeenCalledWith(company.id, 'wo-1', 'chk-item-1', {
+        response_value: 'pass',
+        remarks: 'Good pressure'
+      });
     });
   });
 });

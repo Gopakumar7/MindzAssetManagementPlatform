@@ -22,10 +22,20 @@ import {
   GoodsReceipt,
   Invitation,
   MasterRecord,
+  MaintenanceChecklistItem,
   MaintenancePriority,
   MaintenanceReportItem,
   MaintenanceRequest,
   MaintenanceStatus,
+  MaintenanceWorkOrder,
+  PreventiveMaintenancePlan,
+  PreventiveMaintenanceSchedule,
+  PreventivePlanAsset,
+  PreventivePlanChecklist,
+  PMPlanStatus,
+  PMResponseFormat,
+  PMType,
+  RecurrenceType,
   AssetNumbering,
   NumberRule,
   ProcurementReportItem,
@@ -411,6 +421,39 @@ export class RegistryComponent implements OnInit, OnDestroy {
     completed_date: '',
     cost: null as number | null
   };
+
+  // Preventive Maintenance & Work Orders
+  maintenanceSubTab: 'requests' | 'plans' | 'schedules' = 'requests';
+  preventivePlans: PreventiveMaintenancePlan[] = [];
+  selectedPreventivePlan?: PreventiveMaintenancePlan;
+  planAssetsList: PreventivePlanAsset[] = [];
+  planChecklistsList: PreventivePlanChecklist[] = [];
+  preventiveSchedulesList: PreventiveMaintenanceSchedule[] = [];
+  workOrderChecklistItems: MaintenanceChecklistItem[] = [];
+  checklistResponseForm: Record<string, { response_value: string; remarks: string }> = {};
+
+  planCreateForm = {
+    title: '',
+    description: '',
+    maintenance_type: 'preventive_service' as PMType,
+    recurrence_type: 'monthly' as RecurrenceType,
+    interval_days: null as number | null,
+    priority: 'normal' as MaintenancePriority,
+    estimated_duration_minutes: 60 as number | null,
+    effective_start_date: this.today(),
+    effective_end_date: '' as string | null,
+    default_assignee_id: '',
+    notes: '',
+  };
+  checklistAddForm = {
+    item_description: '',
+    response_type: 'pass_fail' as PMResponseFormat,
+    is_critical: false,
+    display_order: 1,
+  };
+  selectedAssetIdsForPlan: string[] = [];
+  scheduleFilter = { plan_id: '', status: '', asset_id: '' };
+  pmGeneratingOrders = false;
   contractForm = {
     contract_type: 'warranty' as 'warranty' | 'amc',
     provider_name: '',
@@ -873,6 +916,8 @@ export class RegistryComponent implements OnInit, OnDestroy {
         this.maintenanceUsers = users;
         this.maintenanceAssets = assets.items;
         this.maintenanceLoading = false;
+        this.loadPreventivePlans();
+        this.loadPreventiveSchedules();
         if (this.selectedMaintenanceRequest) {
           this.selectedMaintenanceRequest = requests.find(
             (request) => request.id === this.selectedMaintenanceRequest?.id
@@ -904,6 +949,209 @@ export class RegistryComponent implements OnInit, OnDestroy {
       completed_date: request.completed_date ?? '',
       cost: request.cost === null ? null : Number(request.cost)
     };
+    this.loadWorkOrderChecklist(request.id);
+  }
+
+  loadWorkOrderChecklist(workOrderId: string): void {
+    if (!this.companyId) return;
+    this.registry.workOrderChecklist(this.companyId, workOrderId).subscribe({
+      next: (items) => {
+        this.workOrderChecklistItems = items;
+        this.checklistResponseForm = {};
+        for (const it of items) {
+          this.checklistResponseForm[it.id] = {
+            response_value: it.response_value || '',
+            remarks: it.remarks || '',
+          };
+        }
+      },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  submitChecklistItemResponse(itemId: string): void {
+    if (!this.companyId || !this.selectedMaintenanceRequest) return;
+    const form = this.checklistResponseForm[itemId];
+    if (!form || !form.response_value.trim()) {
+      this.errorMessage = 'Please provide a response value before submitting.';
+      return;
+    }
+    this.registry.respondChecklistItem(this.companyId, this.selectedMaintenanceRequest.id, itemId, {
+      response_value: form.response_value.trim(),
+      remarks: form.remarks ? form.remarks.trim() : undefined,
+    }).subscribe({
+      next: () => {
+        this.successMessage = 'Checklist item response recorded.';
+        this.errorMessage = '';
+        this.loadWorkOrderChecklist(this.selectedMaintenanceRequest!.id);
+      },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  loadPreventivePlans(): void {
+    if (!this.companyId || !this.can('maintenance.read')) return;
+    this.registry.preventivePlans(this.companyId).subscribe({
+      next: (plans) => {
+        this.preventivePlans = plans;
+        if (this.selectedPreventivePlan) {
+          this.selectedPreventivePlan = plans.find(p => p.id === this.selectedPreventivePlan?.id);
+        }
+      },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  selectPreventivePlan(plan: PreventiveMaintenancePlan): void {
+    this.selectedPreventivePlan = plan;
+    this.loadPlanAssets(plan.id);
+    this.loadPlanChecklists(plan.id);
+  }
+
+  createPreventivePlan(): void {
+    if (!this.companyId || this.saving || !this.can('maintenance.manage')) return;
+    this.saving = true;
+    this.registry.createPreventivePlan(this.companyId, {
+      ...this.planCreateForm,
+      title: this.planCreateForm.title.trim(),
+      description: this.planCreateForm.description ? this.planCreateForm.description.trim() : null,
+      effective_end_date: this.planCreateForm.effective_end_date || null,
+      default_assignee_id: this.planCreateForm.default_assignee_id || null,
+      notes: this.planCreateForm.notes ? this.planCreateForm.notes.trim() : null,
+    }).subscribe({
+      next: (plan) => {
+        this.saving = false;
+        this.successMessage = `Preventive maintenance plan ${plan.plan_reference} created.`;
+        this.errorMessage = '';
+        this.planCreateForm = {
+          title: '',
+          description: '',
+          maintenance_type: 'preventive_service',
+          recurrence_type: 'monthly',
+          interval_days: null,
+          priority: 'normal',
+          estimated_duration_minutes: 60,
+          effective_start_date: this.today(),
+          effective_end_date: '',
+          default_assignee_id: '',
+          notes: '',
+        };
+        this.loadPreventivePlans();
+      },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  setPlanStatus(planId: string, status: PMPlanStatus): void {
+    if (!this.companyId || !this.can('maintenance.manage')) return;
+    this.registry.setPreventivePlanStatus(this.companyId, planId, status).subscribe({
+      next: (updated) => {
+        this.successMessage = `Plan status changed to ${updated.status}.`;
+        this.errorMessage = '';
+        this.loadPreventivePlans();
+      },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  loadPlanAssets(planId: string): void {
+    if (!this.companyId) return;
+    this.registry.planAssets(this.companyId, planId).subscribe({
+      next: (assets) => { this.planAssetsList = assets; },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  addAssetsToPlan(): void {
+    if (!this.companyId || !this.selectedPreventivePlan || !this.selectedAssetIdsForPlan.length) return;
+    this.registry.addPlanAssets(this.companyId, this.selectedPreventivePlan.id, this.selectedAssetIdsForPlan).subscribe({
+      next: () => {
+        this.successMessage = 'Assets assigned to plan successfully.';
+        this.errorMessage = '';
+        this.selectedAssetIdsForPlan = [];
+        this.loadPlanAssets(this.selectedPreventivePlan!.id);
+        this.loadPreventivePlans();
+      },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  removeAssetFromPlan(assetId: string): void {
+    if (!this.companyId || !this.selectedPreventivePlan) return;
+    this.registry.removePlanAsset(this.companyId, this.selectedPreventivePlan.id, assetId).subscribe({
+      next: () => {
+        this.successMessage = 'Asset removed from plan.';
+        this.errorMessage = '';
+        this.loadPlanAssets(this.selectedPreventivePlan!.id);
+        this.loadPreventivePlans();
+      },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  loadPlanChecklists(planId: string): void {
+    if (!this.companyId) return;
+    this.registry.planChecklists(this.companyId, planId).subscribe({
+      next: (items) => { this.planChecklistsList = items; },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  addChecklistToPlan(): void {
+    if (!this.companyId || !this.selectedPreventivePlan || !this.checklistAddForm.item_description.trim()) return;
+    this.registry.createPlanChecklist(this.companyId, this.selectedPreventivePlan.id, {
+      item_description: this.checklistAddForm.item_description.trim(),
+      response_type: this.checklistAddForm.response_type,
+      is_critical: this.checklistAddForm.is_critical,
+      display_order: Number(this.checklistAddForm.display_order) || 1,
+    }).subscribe({
+      next: () => {
+        this.checklistAddForm = {
+          item_description: '',
+          response_type: 'pass_fail',
+          is_critical: false,
+          display_order: this.planChecklistsList.length + 2,
+        };
+        this.loadPlanChecklists(this.selectedPreventivePlan!.id);
+      },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  removeChecklistFromPlan(checklistId: string): void {
+    if (!this.companyId || !this.selectedPreventivePlan) return;
+    this.registry.deletePlanChecklist(this.companyId, this.selectedPreventivePlan.id, checklistId).subscribe({
+      next: () => {
+        this.loadPlanChecklists(this.selectedPreventivePlan!.id);
+      },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  loadPreventiveSchedules(): void {
+    if (!this.companyId || !this.can('maintenance.read')) return;
+    this.registry.preventiveSchedules(this.companyId, this.scheduleFilter).subscribe({
+      next: (schedules) => { this.preventiveSchedulesList = schedules; },
+      error: (err) => this.fail(err)
+    });
+  }
+
+  triggerGenerateDueWorkOrders(): void {
+    if (!this.companyId || this.pmGeneratingOrders || !this.can('maintenance.manage')) return;
+    this.pmGeneratingOrders = true;
+    this.registry.generateDueWorkOrders(this.companyId, this.today()).subscribe({
+      next: (orders) => {
+        this.pmGeneratingOrders = false;
+        this.successMessage = `Generated ${orders.length} work order(s) for due maintenance.`;
+        this.errorMessage = '';
+        this.loadPreventiveSchedules();
+        this.loadMaintenance();
+      },
+      error: (err) => {
+        this.pmGeneratingOrders = false;
+        this.fail(err);
+      }
+    });
   }
 
   createMaintenanceRequest(): void {

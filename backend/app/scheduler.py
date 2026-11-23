@@ -91,15 +91,30 @@ def evaluate_scheduled_alerts(engine: Engine) -> ScheduledJobExecution | None:
                     ).all()
 
                     for company in companies:
-                        sync_res = sync_company_alerts(db, company.id)
-                        NotificationService.process_alert_notifications(db, company.id)
+                        try:
+                            from app.preventive_maintenance_service import PreventiveMaintenanceService
+                            PreventiveMaintenanceService.generate_due_work_orders(db, company.id)
+                        except Exception as pm_err:
+                            db.rollback()
+                            logger.error(
+                                f"Preventive maintenance work order generation failed for company {company.id}: {pm_err}"
+                            )
 
-                        execution.total_companies_processed += 1
-                        execution.alerts_created += sync_res.created_count
-                        execution.alerts_updated += sync_res.updated_count
-                        execution.alerts_auto_resolved += sync_res.auto_resolved_count
-                        execution.last_heartbeat_at = _utc_now()
-                        db.commit()
+                        try:
+                            sync_res = sync_company_alerts(db, company.id)
+                            NotificationService.process_alert_notifications(db, company.id)
+
+                            execution.total_companies_processed += 1
+                            execution.alerts_created += sync_res.created_count
+                            execution.alerts_updated += sync_res.updated_count
+                            execution.alerts_auto_resolved += sync_res.auto_resolved_count
+                            execution.last_heartbeat_at = _utc_now()
+                            db.commit()
+                        except Exception as company_err:
+                            db.rollback()
+                            logger.error(
+                                f"Alert evaluation failed for company {company.id}: {company_err}"
+                            )
 
                     completed_time = _utc_now()
                     execution.status = 'completed'

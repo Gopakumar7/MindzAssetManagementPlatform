@@ -296,6 +296,10 @@ export interface AssetServiceContract {
 
 export type MaintenanceStatus = 'open' | 'in_progress' | 'resolved' | 'closed';
 export type MaintenancePriority = 'low' | 'normal' | 'high' | 'urgent';
+export type RecurrenceType = 'daily' | 'weekly' | 'monthly' | 'quarterly' | 'semi_annually' | 'yearly' | 'custom';
+export type PMPlanStatus = 'active' | 'inactive' | 'archived';
+export type PMType = 'inspection' | 'preventive_service' | 'calibration' | 'oil_grease' | 'safety_check' | 'overhaul';
+export type PMResponseFormat = 'pass_fail' | 'completed' | 'numeric' | 'text';
 
 export interface MaintenanceRequest {
   id: string;
@@ -306,6 +310,10 @@ export interface MaintenanceRequest {
   requester_email: string;
   assignee_id: string | null;
   assignee_email: string | null;
+  work_order_number?: string | null;
+  origin?: 'corrective' | 'preventive';
+  preventive_plan_id?: string | null;
+  schedule_occurrence_id?: string | null;
   title: string;
   issue_description: string;
   priority: MaintenancePriority;
@@ -318,6 +326,93 @@ export interface MaintenanceRequest {
   cost: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface PreventivePlanChecklist {
+  id: string;
+  company_id: string;
+  plan_id: string;
+  item_description: string;
+  response_type: PMResponseFormat;
+  is_critical: boolean;
+  display_order: number;
+  created_at: string;
+}
+
+export interface PreventivePlanAsset {
+  id: string;
+  company_id: string;
+  plan_id: string;
+  asset_id: string;
+  asset_number?: string | null;
+  asset_description?: string | null;
+  is_active: boolean;
+  assigned_at: string;
+}
+
+export interface PreventiveMaintenancePlan {
+  id: string;
+  company_id: string;
+  plan_reference: string;
+  title: string;
+  description: string | null;
+  maintenance_type: PMType;
+  recurrence_type: RecurrenceType;
+  interval_days: number | null;
+  priority: MaintenancePriority;
+  estimated_duration_minutes: number | null;
+  effective_start_date: string;
+  effective_end_date: string | null;
+  status: PMPlanStatus;
+  default_assignee_id: string | null;
+  default_assignee_email?: string | null;
+  notes: string | null;
+  created_by_id: string;
+  created_at: string;
+  updated_at: string;
+  asset_count?: number;
+  checklist_count?: number;
+}
+
+export interface PreventiveMaintenanceSchedule {
+  id: string;
+  company_id: string;
+  plan_id: string;
+  plan_reference?: string | null;
+  plan_title?: string | null;
+  asset_id: string;
+  asset_number?: string | null;
+  scheduled_date: string;
+  due_date: string;
+  status: 'scheduled' | 'work_order_generated' | 'completed' | 'skipped' | 'cancelled';
+  work_order_id: string | null;
+  work_order_number?: string | null;
+  created_at: string;
+}
+
+export interface MaintenanceChecklistItem {
+  id: string;
+  company_id: string;
+  work_order_id: string;
+  template_item_id: string | null;
+  item_description: string;
+  response_type: PMResponseFormat;
+  is_critical: boolean;
+  display_order: number;
+  response_value: string | null;
+  remarks: string | null;
+  is_completed: boolean;
+  completed_by_id: string | null;
+  completed_by_email: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export interface MaintenanceWorkOrder extends MaintenanceRequest {
+  preventive_plan_reference?: string | null;
+  checklist_total?: number;
+  checklist_completed?: number;
+  critical_pending?: number;
 }
 
 export interface CategoryMetric {
@@ -355,6 +450,11 @@ export interface MaintenanceSummaryMetric {
   resolved: number;
   closed: number;
   total_open_and_in_progress: number;
+  preventive_plans_active?: number;
+  preventive_work_orders_open?: number;
+  preventive_schedules_due_soon?: number;
+  preventive_schedules_overdue?: number;
+  preventive_compliance_rate?: number;
 }
 
 export interface ProcurementSummaryMetric {
@@ -894,6 +994,170 @@ export class RegistryService {
   }): Observable<MaintenanceRequest> {
     return this.http.patch<MaintenanceRequest>(
       `${this.base}/companies/${companyId}/maintenance-requests/${requestId}`,
+      payload
+    );
+  }
+
+  preventivePlans(companyId: string, status?: string): Observable<PreventiveMaintenancePlan[]> {
+    let params = new HttpParams();
+    if (status) params = params.set('status', status);
+    return this.http.get<PreventiveMaintenancePlan[]>(
+      `${this.base}/companies/${companyId}/preventive-plans`,
+      { params }
+    );
+  }
+
+  preventivePlan(companyId: string, planId: string): Observable<PreventiveMaintenancePlan> {
+    return this.http.get<PreventiveMaintenancePlan>(
+      `${this.base}/companies/${companyId}/preventive-plans/${planId}`
+    );
+  }
+
+  createPreventivePlan(companyId: string, payload: {
+    title: string;
+    description?: string | null;
+    maintenance_type?: string;
+    recurrence_type: RecurrenceType;
+    interval_days?: number | null;
+    priority?: MaintenancePriority;
+    estimated_duration_minutes?: number | null;
+    effective_start_date: string;
+    effective_end_date?: string | null;
+    default_assignee_id?: string | null;
+    notes?: string | null;
+    asset_ids?: string[];
+  }): Observable<PreventiveMaintenancePlan> {
+    return this.http.post<PreventiveMaintenancePlan>(
+      `${this.base}/companies/${companyId}/preventive-plans`,
+      payload
+    );
+  }
+
+  updatePreventivePlan(companyId: string, planId: string, payload: {
+    title?: string;
+    description?: string | null;
+    maintenance_type?: string;
+    recurrence_type?: RecurrenceType;
+    interval_days?: number | null;
+    priority?: MaintenancePriority;
+    estimated_duration_minutes?: number | null;
+    effective_start_date?: string;
+    effective_end_date?: string | null;
+    default_assignee_id?: string | null;
+    notes?: string | null;
+  }): Observable<PreventiveMaintenancePlan> {
+    return this.http.patch<PreventiveMaintenancePlan>(
+      `${this.base}/companies/${companyId}/preventive-plans/${planId}`,
+      payload
+    );
+  }
+
+  setPreventivePlanStatus(companyId: string, planId: string, status: PMPlanStatus): Observable<PreventiveMaintenancePlan> {
+    const params = new HttpParams().set('status', status);
+    return this.http.post<PreventiveMaintenancePlan>(
+      `${this.base}/companies/${companyId}/preventive-plans/${planId}/status`,
+      null,
+      { params }
+    );
+  }
+
+  planAssets(companyId: string, planId: string): Observable<PreventivePlanAsset[]> {
+    return this.http.get<PreventivePlanAsset[]>(
+      `${this.base}/companies/${companyId}/preventive-plans/${planId}/assets`
+    );
+  }
+
+  addPlanAssets(companyId: string, planId: string, assetIds: string[]): Observable<PreventivePlanAsset[]> {
+    return this.http.post<PreventivePlanAsset[]>(
+      `${this.base}/companies/${companyId}/preventive-plans/${planId}/assets`,
+      { asset_ids: assetIds }
+    );
+  }
+
+  removePlanAsset(companyId: string, planId: string, assetId: string): Observable<void> {
+    return this.http.delete<void>(
+      `${this.base}/companies/${companyId}/preventive-plans/${planId}/assets/${assetId}`
+    );
+  }
+
+  planChecklists(companyId: string, planId: string): Observable<PreventivePlanChecklist[]> {
+    return this.http.get<PreventivePlanChecklist[]>(
+      `${this.base}/companies/${companyId}/preventive-plans/${planId}/checklists`
+    );
+  }
+
+  createPlanChecklist(companyId: string, planId: string, payload: {
+    item_description: string;
+    response_type?: PMResponseFormat;
+    is_critical?: boolean;
+    display_order?: number;
+  }): Observable<PreventivePlanChecklist> {
+    return this.http.post<PreventivePlanChecklist>(
+      `${this.base}/companies/${companyId}/preventive-plans/${planId}/checklists`,
+      payload
+    );
+  }
+
+  deletePlanChecklist(companyId: string, planId: string, checklistId: string): Observable<void> {
+    return this.http.delete<void>(
+      `${this.base}/companies/${companyId}/preventive-plans/${planId}/checklists/${checklistId}`
+    );
+  }
+
+  preventiveSchedules(companyId: string, filters: {
+    plan_id?: string;
+    asset_id?: string;
+    status?: string;
+    start_date?: string;
+    end_date?: string;
+  } = {}): Observable<PreventiveMaintenanceSchedule[]> {
+    let params = new HttpParams();
+    if (filters.plan_id) params = params.set('plan_id', filters.plan_id);
+    if (filters.asset_id) params = params.set('asset_id', filters.asset_id);
+    if (filters.status) params = params.set('status', filters.status);
+    if (filters.start_date) params = params.set('start_date', filters.start_date);
+    if (filters.end_date) params = params.set('end_date', filters.end_date);
+    return this.http.get<PreventiveMaintenanceSchedule[]>(
+      `${this.base}/companies/${companyId}/preventive-schedules`,
+      { params }
+    );
+  }
+
+  generateDueWorkOrders(companyId: string, asOfDate?: string): Observable<MaintenanceRequest[]> {
+    let params = new HttpParams();
+    if (asOfDate) params = params.set('as_of_date', asOfDate);
+    return this.http.post<MaintenanceRequest[]>(
+      `${this.base}/companies/${companyId}/preventive-schedules/generate-work-orders`,
+      null,
+      { params }
+    );
+  }
+
+  workOrders(companyId: string, filters: {
+    origin?: string;
+    status?: string;
+  } = {}): Observable<MaintenanceWorkOrder[]> {
+    let params = new HttpParams();
+    if (filters.origin) params = params.set('origin', filters.origin);
+    if (filters.status) params = params.set('status', filters.status);
+    return this.http.get<MaintenanceWorkOrder[]>(
+      `${this.base}/companies/${companyId}/work-orders`,
+      { params }
+    );
+  }
+
+  workOrderChecklist(companyId: string, workOrderId: string): Observable<MaintenanceChecklistItem[]> {
+    return this.http.get<MaintenanceChecklistItem[]>(
+      `${this.base}/companies/${companyId}/work-orders/${workOrderId}/checklist`
+    );
+  }
+
+  respondChecklistItem(companyId: string, workOrderId: string, itemId: string, payload: {
+    response_value: string;
+    remarks?: string;
+  }): Observable<MaintenanceChecklistItem> {
+    return this.http.post<MaintenanceChecklistItem>(
+      `${this.base}/companies/${companyId}/work-orders/${workOrderId}/checklist/${itemId}/respond`,
       payload
     );
   }

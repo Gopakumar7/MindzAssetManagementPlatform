@@ -67,13 +67,57 @@ from app.models import (
 from app.notification_service import NotificationService
 from app.security_seed import seed_security_defaults
 from app.services import INITIAL_CATEGORIES, next_asset_number
-from app.reference_service import ReferenceNumberService, normalize_company_prefix_base
+from app.reference_service import (
+    DEFAULT_ENTITY_CONFIGS,
+    ReferenceNumberService,
+    normalize_company_prefix_base,
+)
 
 logger = logging.getLogger('demo_seeder')
 
 DEMO_COMPANY_CODE = 'DEMO-CORP'
 DEMO_COMPANY_NAME = 'MindZen Demonstration Corp'
-DEMO_PREFIX = 'MZ'
+PROTECTED_COMPANY_CODES = {'MO', 'MADHURADHIPATE_ORGANICS', 'CMP-0001', 'CMP-0002'}
+PROTECTED_COMPANY_REFERENCES = {'CMP-0001', 'CMP-0002'}
+PROTECTED_NAME_KEYWORDS = {
+    'madhuradhipate organics',
+    'madhuradhipate organics llp',
+    'mindzen operations',
+}
+
+
+def is_protected_company_record(company: Company | None) -> bool:
+    """Evaluates whether a resolved Company database record is a protected production company."""
+    if not company:
+        return False
+
+    code = (company.code or "").strip().upper()
+    if code in PROTECTED_COMPANY_CODES:
+        return True
+
+    ref = (company.reference_number or "").strip().upper()
+    if ref in PROTECTED_COMPANY_REFERENCES:
+        return True
+
+    name = (company.name or "").strip().lower()
+    if any(keyword in name for keyword in PROTECTED_NAME_KEYWORDS):
+        return True
+
+    return False
+
+
+def is_protected_identifier(raw_identifier: str | None) -> bool:
+    """Checks whether an input string identifier matches any protected production company code, reference, or name."""
+    if not raw_identifier:
+        return False
+    clean = raw_identifier.strip()
+    upper = clean.upper()
+    lower = clean.lower()
+    if upper in PROTECTED_COMPANY_CODES or upper in PROTECTED_COMPANY_REFERENCES:
+        return True
+    if any(kw in lower for kw in PROTECTED_NAME_KEYWORDS):
+        return True
+    return False
 
 
 @dataclass
@@ -139,71 +183,91 @@ def _new_demo_company(db: Session) -> Company:
 
 
 def _resolve_target_company(db: Session, options: SeederOptions) -> tuple[Company, bool]:
-    """Resolves target company or safely provisions the demo company."""
+    """Resolves target company or safely provisions the demo company with strict tenant isolation.
+    
+    Resolves the requested identifier (code, reference, ID, or name) to the actual database
+    Company record and strictly blocks targeting any production/protected company record,
+    whether active or inactive.
+    """
+    company: Company | None = None
+
     if options.company_id:
         company = db.get(Company, options.company_id)
         if not company:
             raise ValueError(f"Company with ID '{options.company_id}' not found.")
+        if is_protected_company_record(company):
+            raise ValueError(
+                f"Seeding demonstration data into production / protected company '{company.code}' "
+                f"({company.reference_number}) is strictly prohibited."
+            )
+        if not company.is_active:
+            raise ValueError(
+                f"Target company '{company.code}' ({company.reference_number}) is inactive and cannot be seeded."
+            )
         return company, False
 
-    if options.company_code:
-        company = db.scalar(select(Company).where(Company.code == options.company_code.strip()))
-        if company:
-            return company, False
-        if options.create_company or options.company_code.strip() == DEMO_COMPANY_CODE:
-            company = Company(
-                reference_number=ReferenceNumberService.allocate_company_reference(db),
-                code=options.company_code.strip(),
-                name=f"{options.company_code.strip()} (MindZen ALCM)",
-                is_active=True,
+    target_input = (options.company_code or DEMO_COMPANY_CODE).strip()
+
+    # Pre-emptively block attempts to provision or target protected identifiers
+    if is_protected_identifier(target_input):
+        existing = db.scalar(
+            select(Company).where(
+                (Company.code == target_input)
+                | (func.upper(Company.code) == target_input.upper())
+                | (func.upper(Company.reference_number) == target_input.upper())
+                | (func.lower(Company.name) == target_input.lower())
             )
-            db.add(company)
-            db.flush()
-            return company, True
+        )
+        comp_label = f"'{existing.code}' ({existing.reference_number})" if existing else f"'{target_input}'"
         raise ValueError(
-            f"Company with code '{options.company_code}' does not exist. "
-            "Use --create-company to provision it."
+            f"Seeding demonstration data into production / protected company {comp_label} is strictly prohibited."
         )
 
-    # No code or ID specified: check existing companies
-    existing_demo = db.scalar(select(Company).where(Company.code == DEMO_COMPANY_CODE))
-    if existing_demo:
-        return existing_demo, False
-
-    active_companies = db.scalars(select(Company).where(Company.is_active == True).order_by(Company.created_at)).all()
-    if len(active_companies) == 1:
-        return active_companies[0], False
-
-    if len(active_companies) > 1:
-        codes = [c.code for c in active_companies]
-        if not options.interactive or options.auto_confirm:
-            raise ValueError(
-                f"Multiple active companies exist: {codes}. "
-                "Specify target company with --company-code <code>."
-            )
-        print("\nAvailable Companies in Database:")
-        for idx, comp in enumerate(active_companies, 1):
-            print(f"  [{idx}] {comp.code} - {comp.name} (ID: {comp.id})")
-        print(f"  [0] Create dedicated demo company ({DEMO_COMPANY_CODE})")
-        choice = input(f"Select company to populate [1-{len(active_companies)}] or 0: ").strip()
-        if choice == '0':
-            company = _new_demo_company(db)
-            db.add(company)
-            db.flush()
-            return company, True
+    # Resolve against database by code, reference number, name, or UUID
+    company = db.scalar(
+        select(Company).where(
+            (Company.code == target_input)
+            | (func.upper(Company.code) == target_input.upper())
+            | (func.upper(Company.reference_number) == target_input.upper())
+            | (func.lower(Company.name) == target_input.lower())
+        )
+    )
+    if not company:
         try:
-            chosen_idx = int(choice) - 1
-            if 0 <= chosen_idx < len(active_companies):
-                return active_companies[chosen_idx], False
-        except ValueError:
+            parsed_uuid = UUID(target_input)
+            company = db.get(Company, parsed_uuid)
+        except (ValueError, AttributeError):
             pass
-        raise ValueError("Invalid company selection.")
 
-    # No companies in database at all
-    company = _new_demo_company(db)
-    db.add(company)
-    db.flush()
-    return company, True
+    if company:
+        if is_protected_company_record(company):
+            raise ValueError(
+                f"Seeding demonstration data into production / protected company '{company.code}' "
+                f"({company.reference_number}) is strictly prohibited."
+            )
+        if not company.is_active:
+            raise ValueError(
+                f"Target company '{company.code}' ({company.reference_number}) is inactive and cannot be seeded."
+            )
+        return company, False
+
+    # Company record not found in database: require explicit --create-company
+    if options.create_company:
+        comp_name = DEMO_COMPANY_NAME if target_input.upper() == DEMO_COMPANY_CODE else f"{target_input} (MindZen ALCM)"
+        company = Company(
+            reference_number=ReferenceNumberService.allocate_company_reference(db),
+            code=target_input,
+            name=comp_name,
+            is_active=True,
+        )
+        db.add(company)
+        db.flush()
+        return company, True
+
+    raise ValueError(
+        f"Company with code '{target_input}' does not exist. "
+        "Use --create-company to provision it."
+    )
 
 
 def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
@@ -245,14 +309,25 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
     else:
         summary.record('Asset Number Rule', created=False)
 
-    ref_seq = db.scalar(
-        select(ReferenceSequence).where(
-            ReferenceSequence.company_id == company.id,
-            ReferenceSequence.entity_type == 'asset',
-            ReferenceSequence.fiscal_year == 'PERMANENT',
+    # Ensure all required standard reference sequences exist for this company without modifying existing ones
+    current_fy = ReferenceNumberService.get_fiscal_year()
+    missing_any_seq = False
+    for ent_type, cfg in DEFAULT_ENTITY_CONFIGS.items():
+        if cfg.get('scope') == 'system' or ent_type == 'company':
+            continue
+        fy_token = 'PERMANENT' if cfg.get('is_permanent', False) else current_fy
+        exists = db.scalar(
+            select(ReferenceSequence.id).where(
+                ReferenceSequence.company_id == company.id,
+                ReferenceSequence.entity_type == ent_type,
+                ReferenceSequence.fiscal_year == fy_token,
+            )
         )
-    )
-    if not ref_seq:
+        if not exists:
+            missing_any_seq = True
+            break
+
+    if missing_any_seq:
         ReferenceNumberService.provision_company_sequences(db, company.id, prefix_base=company_prefix)
         db.flush()
         summary.record('Reference Sequence', created=True)
@@ -438,13 +513,26 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
 
     # 9. Procurement: Purchase Orders and Goods Receipts
     # PO 1: Dell Hardware (Received in full)
-    po1 = db.scalar(select(PurchaseOrder).where(PurchaseOrder.company_id == company.id, PurchaseOrder.order_number == 'DEMO-PO-2026-001'))
+    po1 = db.scalar(
+        select(PurchaseOrder).where(
+            PurchaseOrder.company_id == company.id,
+            (PurchaseOrder.notes == 'Annual engineering laptop and datacenter server bulk order.')
+            | (PurchaseOrder.order_number == 'DEMO-PO-2026-001'),
+        )
+    )
     po1_lines: dict[str, PurchaseOrderLine] = {}
     if not po1:
+        po1_order_number = ReferenceNumberService.allocate(
+            db,
+            company.id,
+            'purchase_order',
+            business_date=today - timedelta(days=180),
+            is_permanent=False,
+        )
         po1 = PurchaseOrder(
             company_id=company.id,
             supplier_id=supplier_map['DEMO-DELL'].id,
-            order_number='DEMO-PO-2026-001',
+            order_number=po1_order_number,
             origin='INTERNAL',
             status='received',
             ordered_date=today - timedelta(days=180),
@@ -454,6 +542,15 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
         db.add(po1)
         db.flush()
         summary.record('Purchase Order', created=True)
+        record_security_event(
+            db,
+            action='procurement.order_created',
+            entity_type='PurchaseOrder',
+            entity_id=str(po1.id),
+            actor_id=primary_actor.id,
+            company_id=company.id,
+            changes={'order_number': po1.order_number, 'supplier': 'DEMO-DELL', 'status': 'received'},
+        )
 
         l1 = PurchaseOrderLine(
             company_id=company.id,
@@ -488,13 +585,27 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             summary.record('Purchase Order Line', created=False)
 
     # GRN 1 for PO 1
-    grn1 = db.scalar(select(GoodsReceipt).where(GoodsReceipt.company_id == company.id, GoodsReceipt.receipt_number == 'DEMO-GRN-2026-001'))
+    grn1 = db.scalar(
+        select(GoodsReceipt).where(
+            GoodsReceipt.company_id == company.id,
+            GoodsReceipt.purchase_order_id == po1.id,
+            (GoodsReceipt.delivery_reference == 'DEL-BOL-994821')
+            | (GoodsReceipt.receipt_number == 'DEMO-GRN-2026-001'),
+        )
+    )
     grn1_lines: dict[str, GoodsReceiptLine] = {}
     if not grn1:
+        grn1_receipt_number = ReferenceNumberService.allocate(
+            db,
+            company.id,
+            'goods_receipt',
+            business_date=today - timedelta(days=165),
+            is_permanent=False,
+        )
         grn1 = GoodsReceipt(
             company_id=company.id,
             purchase_order_id=po1.id,
-            receipt_number='DEMO-GRN-2026-001',
+            receipt_number=grn1_receipt_number,
             received_date=today - timedelta(days=165),
             delivery_reference='DEL-BOL-994821',
             notes='All items verified against bill of lading in perfect condition.',
@@ -502,6 +613,15 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
         db.add(grn1)
         db.flush()
         summary.record('Goods Receipt', created=True)
+        record_security_event(
+            db,
+            action='procurement.goods_receipt_created',
+            entity_type='GoodsReceipt',
+            entity_id=str(grn1.id),
+            actor_id=primary_actor.id,
+            company_id=company.id,
+            changes={'receipt_number': grn1.receipt_number, 'order_number': po1.order_number},
+        )
 
         gl1 = GoodsReceiptLine(
             company_id=company.id,
@@ -536,13 +656,26 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             summary.record('Goods Receipt Line', created=False)
 
     # PO 2: Apple Hardware (Partially received with 1 damaged display rejected)
-    po2 = db.scalar(select(PurchaseOrder).where(PurchaseOrder.company_id == company.id, PurchaseOrder.order_number == 'DEMO-PO-2026-002'))
+    po2 = db.scalar(
+        select(PurchaseOrder).where(
+            PurchaseOrder.company_id == company.id,
+            (PurchaseOrder.notes == 'Design & product executive workstation refresh.')
+            | (PurchaseOrder.order_number == 'DEMO-PO-2026-002'),
+        )
+    )
     po2_lines: dict[str, PurchaseOrderLine] = {}
     if not po2:
+        po2_order_number = ReferenceNumberService.allocate(
+            db,
+            company.id,
+            'purchase_order',
+            business_date=today - timedelta(days=60),
+            is_permanent=False,
+        )
         po2 = PurchaseOrder(
             company_id=company.id,
             supplier_id=supplier_map['DEMO-APPLE'].id,
-            order_number='DEMO-PO-2026-002',
+            order_number=po2_order_number,
             origin='INTERNAL',
             status='partially_received',
             ordered_date=today - timedelta(days=60),
@@ -552,6 +685,15 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
         db.add(po2)
         db.flush()
         summary.record('Purchase Order', created=True)
+        record_security_event(
+            db,
+            action='procurement.order_created',
+            entity_type='PurchaseOrder',
+            entity_id=str(po2.id),
+            actor_id=primary_actor.id,
+            company_id=company.id,
+            changes={'order_number': po2.order_number, 'supplier': 'DEMO-APPLE', 'status': 'partially_received'},
+        )
 
         l1 = PurchaseOrderLine(
             company_id=company.id,
@@ -585,13 +727,27 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             summary.record('Purchase Order Line', created=False)
 
     # GRN 2 for PO 2
-    grn2 = db.scalar(select(GoodsReceipt).where(GoodsReceipt.company_id == company.id, GoodsReceipt.receipt_number == 'DEMO-GRN-2026-002'))
+    grn2 = db.scalar(
+        select(GoodsReceipt).where(
+            GoodsReceipt.company_id == company.id,
+            GoodsReceipt.purchase_order_id == po2.id,
+            (GoodsReceipt.delivery_reference == 'APL-SHP-55201')
+            | (GoodsReceipt.receipt_number == 'DEMO-GRN-2026-002'),
+        )
+    )
     grn2_lines: dict[str, GoodsReceiptLine] = {}
     if not grn2:
+        grn2_receipt_number = ReferenceNumberService.allocate(
+            db,
+            company.id,
+            'goods_receipt',
+            business_date=today - timedelta(days=45),
+            is_permanent=False,
+        )
         grn2 = GoodsReceipt(
             company_id=company.id,
             purchase_order_id=po2.id,
-            receipt_number='DEMO-GRN-2026-002',
+            receipt_number=grn2_receipt_number,
             received_date=today - timedelta(days=45),
             delivery_reference='APL-SHP-55201',
             notes='Partial shipment; 1 display unit rejected due to packaging puncture & hairline screen fissure.',
@@ -599,6 +755,15 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
         db.add(grn2)
         db.flush()
         summary.record('Goods Receipt', created=True)
+        record_security_event(
+            db,
+            action='procurement.goods_receipt_created',
+            entity_type='GoodsReceipt',
+            entity_id=str(grn2.id),
+            actor_id=primary_actor.id,
+            company_id=company.id,
+            changes={'receipt_number': grn2.receipt_number, 'order_number': po2.order_number},
+        )
 
         gl1 = GoodsReceiptLine(
             company_id=company.id,
@@ -633,12 +798,25 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             summary.record('Goods Receipt Line', created=False)
 
     # PO 3: Cisco Switches (Overdue delivery -> triggers alert)
-    po3 = db.scalar(select(PurchaseOrder).where(PurchaseOrder.company_id == company.id, PurchaseOrder.order_number == 'DEMO-PO-2026-003'))
+    po3 = db.scalar(
+        select(PurchaseOrder).where(
+            PurchaseOrder.company_id == company.id,
+            (PurchaseOrder.notes == 'Datacenter switch expansion and campus Wi-Fi upgrade.')
+            | (PurchaseOrder.order_number == 'DEMO-PO-2026-003'),
+        )
+    )
     if not po3:
+        po3_order_number = ReferenceNumberService.allocate(
+            db,
+            company.id,
+            'purchase_order',
+            business_date=today - timedelta(days=25),
+            is_permanent=False,
+        )
         po3 = PurchaseOrder(
             company_id=company.id,
             supplier_id=supplier_map['DEMO-CISCO'].id,
-            order_number='DEMO-PO-2026-003',
+            order_number=po3_order_number,
             origin='INTERNAL',
             status='open',
             ordered_date=today - timedelta(days=25),
@@ -648,6 +826,15 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
         db.add(po3)
         db.flush()
         summary.record('Purchase Order', created=True)
+        record_security_event(
+            db,
+            action='procurement.order_created',
+            entity_type='PurchaseOrder',
+            entity_id=str(po3.id),
+            actor_id=primary_actor.id,
+            company_id=company.id,
+            changes={'order_number': po3.order_number, 'supplier': 'DEMO-CISCO', 'status': 'open'},
+        )
 
         l1 = PurchaseOrderLine(
             company_id=company.id,
@@ -1052,6 +1239,18 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             db.add(asset)
             db.flush()
             summary.record('Asset', created=True)
+
+            history = AssetHistory(
+                company_id=company.id,
+                asset_id=asset.id,
+                event_type='created',
+                field_name='status',
+                old_value=None,
+                new_value=spec['status'],
+                occurred_at=datetime.combine(spec['acq_date'], datetime.min.time(), tzinfo=timezone.utc),
+            )
+            db.add(history)
+            db.flush()
         else:
             summary.record('Asset', created=False)
         asset_map[spec['serial']] = asset
@@ -1065,7 +1264,8 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             'status': 'active',
             'dept': 'DEMO-ENG',
             'location': 'DEMO-HQ-ENG',
-            'ref': 'DEMO-ASG-001',
+            'ref': f'{company_prefix}-ASG-001',
+            'legacy_ref': 'DEMO-ASG-001',
             'handover_date': today - timedelta(days=45),
             'handover_condition': 'excellent',
             'included_items': '96W USB-C Power Adapter, MagSafe 3 Cable, Laptop Sleeve',
@@ -1078,7 +1278,8 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             'status': 'active',
             'dept': 'DEMO-ENG',
             'location': 'DEMO-TECH-LAB',
-            'ref': 'DEMO-ASG-002',
+            'ref': f'{company_prefix}-ASG-002',
+            'legacy_ref': 'DEMO-ASG-002',
             'handover_date': today - timedelta(days=40),
             'handover_condition': 'good',
             'included_items': '140W USB-C Power Adapter, Thunderbolt 4 Cable',
@@ -1091,7 +1292,8 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             'status': 'active',
             'dept': 'DEMO-IT',
             'location': 'DEMO-HQ-DESK',
-            'ref': 'DEMO-ASG-003',
+            'ref': f'{company_prefix}-ASG-003',
+            'legacy_ref': 'DEMO-ASG-003',
             'handover_date': today - timedelta(days=150),
             'handover_condition': 'good',
             'ack': 'Standard IT staff deployment.',
@@ -1103,7 +1305,8 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             'status': 'active',
             'dept': 'DEMO-SALES',
             'location': 'DEMO-HQ-F2',
-            'ref': 'DEMO-ASG-004',
+            'ref': f'{company_prefix}-ASG-004',
+            'legacy_ref': 'DEMO-ASG-004',
             'handover_date': today - timedelta(days=140),
             'handover_condition': 'good',
             'ack': 'Sales field representative laptop kit.',
@@ -1115,7 +1318,8 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             'status': 'active',
             'dept': 'DEMO-FIN',
             'location': 'DEMO-HQ-F2',
-            'ref': 'DEMO-ASG-005',
+            'ref': f'{company_prefix}-ASG-005',
+            'legacy_ref': 'DEMO-ASG-005',
             'handover_date': today - timedelta(days=250),
             'handover_condition': 'good',
             'ack': 'Corporate finance workstation deployment.',
@@ -1128,7 +1332,8 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             'status': 'returned',
             'dept': 'DEMO-SALES',
             'location': 'DEMO-HQ-F2',
-            'ref': 'DEMO-ASG-006-RET',
+            'ref': f'{company_prefix}-ASG-006-RET',
+            'legacy_ref': 'DEMO-ASG-006-RET',
             'handover_date': today - timedelta(days=150),
             'handover_condition': 'good',
             'ended_at': now - timedelta(days=15),
@@ -1145,7 +1350,8 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             'status': 'active',
             'dept': 'DEMO-ENG',
             'location': 'DEMO-HQ-ENG',
-            'ref': 'DEMO-ASG-007-TXF',
+            'ref': f'{company_prefix}-ASG-007-TXF',
+            'legacy_ref': 'DEMO-ASG-007-TXF',
             'handover_date': today - timedelta(days=60),
             'handover_condition': 'good',
             'transfer_reason': 'Transferred to Lead Systems Architect for Project Apollo CAD benchmarking.',
@@ -1159,7 +1365,8 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             select(AssetAssignment).where(
                 AssetAssignment.company_id == company.id,
                 AssetAssignment.asset_id == target_asset.id,
-                AssetAssignment.reference == aspec['ref'],
+                (AssetAssignment.reference == aspec['ref'])
+                | (AssetAssignment.reference == aspec['legacy_ref']),
             )
         )
         if not asg:
@@ -1447,6 +1654,53 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             else:
                 summary.record('Depreciation Entry', created=False)
 
+    # Post depreciation entries for HPE ProLiant DL380 Gen11 (approaching EOL: useful life 36m, 34m posted -> 2m remaining)
+    hp_asset = asset_map['DEMO-SN-HPDL-001']
+    hp_fin = db.scalar(select(AssetFinancial).where(AssetFinancial.company_id == company.id, AssetFinancial.asset_id == hp_asset.id))
+    if hp_fin:
+        hp_monthly = calculate_monthly_depreciation(hp_fin.capitalised_cost, hp_fin.residual_value, hp_fin.useful_life_months)
+        hp_accum = Decimal('0.00')
+        cur_y = today.year
+        cur_m = today.month
+        for offset in range(34, 0, -1):
+            total_m = cur_y * 12 + cur_m - 1 - offset
+            y = total_m // 12
+            m = (total_m % 12) + 1
+            p_str = f"{y:04d}-{m:02d}"
+            p_start = date(y, m, 1)
+            next_m = date(y + (m // 12), (m % 12) + 1, 1) if m < 12 else date(y + 1, 1, 1)
+            p_end = next_m - timedelta(days=1)
+            hp_accum += hp_monthly
+            hp_book = hp_fin.capitalised_cost - hp_accum
+            h_entry = db.scalar(
+                select(AssetDepreciationEntry).where(
+                    AssetDepreciationEntry.company_id == company.id,
+                    AssetDepreciationEntry.asset_id == hp_asset.id,
+                    AssetDepreciationEntry.period == p_str,
+                )
+            )
+            if not h_entry:
+                h_entry = AssetDepreciationEntry(
+                    company_id=company.id,
+                    asset_id=hp_asset.id,
+                    period=p_str,
+                    period_start_date=p_start,
+                    period_end_date=p_end,
+                    depreciation_amount=hp_monthly,
+                    accumulated_depreciation_after=hp_accum,
+                    book_value_after=hp_book,
+                    method='straight_line',
+                    posted_by_id=primary_actor.id,
+                    notes='Historical monthly straight-line batch run.',
+                )
+                db.add(h_entry)
+                db.flush()
+                hp_fin.accumulated_depreciation = hp_accum
+                hp_fin.current_book_value = hp_book
+                summary.record('Depreciation Entry', created=True)
+            else:
+                summary.record('Depreciation Entry', created=False)
+
     # Disposed Asset Record
     disp_asset = asset_map['DEMO-SN-OPT7-DISP']
     disposal = db.scalar(select(AssetDisposal).where(AssetDisposal.company_id == company.id, AssetDisposal.asset_id == disp_asset.id))
@@ -1473,13 +1727,21 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
     camp = db.scalar(
         select(VerificationCampaign).where(
             VerificationCampaign.company_id == company.id,
-            VerificationCampaign.campaign_reference == 'DEMO-CAMP-2026-Q1',
+            (VerificationCampaign.name == 'Q1 2026 Physical IT Asset Verification')
+            | (VerificationCampaign.campaign_reference == 'DEMO-CAMP-2026-Q1'),
         )
     )
     if not camp:
+        camp_ref = ReferenceNumberService.allocate(
+            db,
+            company.id,
+            'verification_campaign',
+            business_date=today - timedelta(days=18),
+            is_permanent=False,
+        )
         camp = VerificationCampaign(
             company_id=company.id,
-            campaign_reference='DEMO-CAMP-2026-Q1',
+            campaign_reference=camp_ref,
             name='Q1 2026 Physical IT Asset Verification',
             description='Comprehensive verification of datacenter racks and headquarters engineering inventory.',
             status='in_progress',
@@ -1491,6 +1753,15 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
         db.add(camp)
         db.flush()
         summary.record('Verification Campaign', created=True)
+        record_security_event(
+            db,
+            action='verification.campaign_started',
+            entity_type='VerificationCampaign',
+            entity_id=str(camp.id),
+            actor_id=primary_actor.id,
+            company_id=company.id,
+            changes={'campaign_reference': camp.campaign_reference, 'status': 'in_progress'},
+        )
     else:
         summary.record('Verification Campaign', created=False)
 
@@ -1751,7 +2022,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Populate PostgreSQL database with realistic sample data for MindZen ALCM/ITAM demonstrations.",
     )
-    parser.add_argument('--company-code', help='Target company code (e.g. DEMO-CORP)')
+    parser.add_argument('--company-code', default=DEMO_COMPANY_CODE, help='Target company code (default: DEMO-CORP)')
     parser.add_argument('--company-id', type=UUID, help='Target company UUID')
     parser.add_argument('--create-company', action='store_true', help='Create the company if it does not already exist')
     parser.add_argument('--dry-run', action='store_true', help='Preview planned changes without writing to database')

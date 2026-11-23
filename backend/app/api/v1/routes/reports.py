@@ -20,6 +20,8 @@ from app.models import (
     GoodsReceiptLine,
     Location,
     MaintenanceRequest,
+    PreventiveMaintenancePlan,
+    PreventiveMaintenanceSchedule,
     PurchaseOrder,
     PurchaseOrderLine,
     Site,
@@ -168,12 +170,77 @@ def get_dashboard(
     m_map = {row[0]: row[1] for row in m_rows}
     open_c = m_map.get('open', 0)
     in_prog_c = m_map.get('in_progress', 0)
+
+    # Preventive maintenance metrics
+    active_plans_c = db.scalar(
+        select(func.count(PreventiveMaintenancePlan.id)).where(
+            PreventiveMaintenancePlan.company_id == company_id,
+            PreventiveMaintenancePlan.status == 'active',
+        )
+    ) or 0
+    open_pm_wos_c = db.scalar(
+        select(func.count(MaintenanceRequest.id)).where(
+            MaintenanceRequest.company_id == company_id,
+            MaintenanceRequest.origin == 'preventive',
+            MaintenanceRequest.status.in_(['open', 'in_progress']),
+        )
+    ) or 0
+    due_soon_c = db.scalar(
+        select(func.count(PreventiveMaintenanceSchedule.id)).where(
+            PreventiveMaintenanceSchedule.company_id == company_id,
+            PreventiveMaintenanceSchedule.status.in_(['scheduled', 'generated']),
+            PreventiveMaintenanceSchedule.scheduled_date >= today,
+            PreventiveMaintenanceSchedule.scheduled_date <= today + timedelta(days=7),
+        )
+    ) or 0
+    overdue_pm_c = db.scalar(
+        select(func.count(PreventiveMaintenanceSchedule.id))
+        .outerjoin(
+            MaintenanceRequest,
+            (MaintenanceRequest.company_id == PreventiveMaintenanceSchedule.company_id)
+            & (MaintenanceRequest.id == PreventiveMaintenanceSchedule.work_order_id),
+        )
+        .where(
+            PreventiveMaintenanceSchedule.company_id == company_id,
+            PreventiveMaintenanceSchedule.scheduled_date < today,
+            or_(
+                # Scheduled occurrences past due that have not been generated
+                PreventiveMaintenanceSchedule.status == 'scheduled',
+                # Generated occurrences past due whose linked work orders remain incomplete
+                (
+                    (PreventiveMaintenanceSchedule.status == 'generated')
+                    & (MaintenanceRequest.id.is_not(None))
+                    & (MaintenanceRequest.status.in_(['open', 'in_progress']))
+                ),
+            ),
+        )
+    ) or 0
+    total_pm_wos = db.scalar(
+        select(func.count(MaintenanceRequest.id)).where(
+            MaintenanceRequest.company_id == company_id,
+            MaintenanceRequest.origin == 'preventive',
+        )
+    ) or 0
+    completed_pm_wos = db.scalar(
+        select(func.count(MaintenanceRequest.id)).where(
+            MaintenanceRequest.company_id == company_id,
+            MaintenanceRequest.origin == 'preventive',
+            MaintenanceRequest.status.in_(['resolved', 'closed']),
+        )
+    ) or 0
+    compliance_rate = round((completed_pm_wos / total_pm_wos * 100.0), 1) if total_pm_wos > 0 else 100.0
+
     maintenance_summary = MaintenanceSummaryMetric(
         open=open_c,
         in_progress=in_prog_c,
         resolved=m_map.get('resolved', 0),
         closed=m_map.get('closed', 0),
         total_open_and_in_progress=open_c + in_prog_c,
+        preventive_plans_active=active_plans_c,
+        preventive_work_orders_open=open_pm_wos_c,
+        preventive_schedules_due_soon=due_soon_c,
+        preventive_schedules_overdue=overdue_pm_c,
+        preventive_compliance_rate=compliance_rate,
     )
 
     # 7. Procurement summary

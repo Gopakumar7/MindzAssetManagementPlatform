@@ -549,7 +549,7 @@ def test_provision_company_sequences_explicit(db_session: Session):
     )
     db_session.commit()
 
-    assert len(sequences) == 9
+    assert len(sequences) == 10
     seq_map = {s.entity_type: s for s in sequences}
 
     assert seq_map["asset"].prefix == "ACME-AST"
@@ -563,6 +563,10 @@ def test_provision_company_sequences_explicit(db_session: Session):
     assert seq_map["goods_return"].prefix == "ACME-GRR"
     assert seq_map["goods_return"].padding == 5
     assert seq_map["goods_return"].fiscal_year == ReferenceNumberService.get_fiscal_year()
+
+    assert seq_map["preventive_plan"].prefix == "ACME-PMP"
+    assert seq_map["preventive_plan"].padding == 5
+    assert seq_map["preventive_plan"].fiscal_year == ReferenceNumberService.get_fiscal_year()
 
     # Verify allocations work immediately after explicit provisioning
     asset_ref = ReferenceNumberService.allocate(db_session, company.id, "asset")

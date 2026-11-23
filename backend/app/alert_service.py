@@ -18,6 +18,8 @@ from app.models import (
     AssetServiceContract,
     CompanyMembership,
     MaintenanceRequest,
+    PreventiveMaintenancePlan,
+    PreventiveMaintenanceSchedule,
     PurchaseOrder,
     User,
     VerificationCampaign,
@@ -310,6 +312,71 @@ def sync_company_alerts(
             'responsible_user_id': None,
             'target_route': 'procurement',
         }
+
+    # 9. Preventive Maintenance Overdue / Approaching Due
+    pm_schedules = db.execute(
+        select(
+            PreventiveMaintenanceSchedule,
+            PreventiveMaintenancePlan.title,
+            PreventiveMaintenancePlan.plan_reference,
+            PreventiveMaintenancePlan.default_assignee_id,
+            Asset.asset_number,
+        )
+        .join(
+            PreventiveMaintenancePlan,
+            (PreventiveMaintenancePlan.company_id == PreventiveMaintenanceSchedule.company_id)
+            & (PreventiveMaintenancePlan.id == PreventiveMaintenanceSchedule.plan_id),
+        )
+        .join(
+            Asset,
+            (Asset.company_id == PreventiveMaintenanceSchedule.company_id)
+            & (Asset.id == PreventiveMaintenanceSchedule.asset_id),
+        )
+        .where(
+            PreventiveMaintenanceSchedule.company_id == company_id,
+            PreventiveMaintenanceSchedule.status.in_(['scheduled', 'generated']),
+            PreventiveMaintenancePlan.status == 'active',
+            Asset.status != 'reversed',
+        )
+    ).all()
+
+    for sch, plan_title, plan_ref, assignee_id, ast_num in pm_schedules:
+        days_overdue = (today - sch.due_date).days
+        days_until_due = (sch.due_date - today).days
+
+        if days_overdue > 0:
+            severity = 'critical' if days_overdue > 7 else 'warning'
+            key = ('pm_schedule_overdue', 'preventive_schedule', sch.id)
+            candidate_map[key] = {
+                'alert_type': 'pm_schedule_overdue',
+                'severity': severity,
+                'title': f"Preventive Maintenance Overdue: {plan_title} ({ast_num})",
+                'description': f"Preventive maintenance schedule for asset {ast_num} under plan {plan_ref} was due on {sch.due_date.isoformat()} and is overdue by {days_overdue} days.",
+                'entity_type': 'preventive_schedule',
+                'entity_id': sch.id,
+                'entity_reference': f"{plan_ref} - {ast_num}",
+                'asset_id': sch.asset_id,
+                'due_date': sch.due_date,
+                'days_overdue': days_overdue,
+                'responsible_user_id': assignee_id,
+                'target_route': 'maintenance',
+            }
+        elif 0 <= days_until_due <= 2:
+            key = ('pm_schedule_due', 'preventive_schedule', sch.id)
+            candidate_map[key] = {
+                'alert_type': 'pm_schedule_due',
+                'severity': 'info' if days_until_due > 0 else 'warning',
+                'title': f"Preventive Maintenance Due {'Today' if days_until_due == 0 else f'in {days_until_due} Day(s)'}: {plan_title} ({ast_num})",
+                'description': f"Preventive maintenance for asset {ast_num} under plan {plan_ref} is scheduled for {sch.due_date.isoformat()}.",
+                'entity_type': 'preventive_schedule',
+                'entity_id': sch.id,
+                'entity_reference': f"{plan_ref} - {ast_num}",
+                'asset_id': sch.asset_id,
+                'due_date': sch.due_date,
+                'days_overdue': 0,
+                'responsible_user_id': assignee_id,
+                'target_route': 'maintenance',
+            }
 
     # Fetch existing active alerts for reconciliation
     active_alerts = db.scalars(

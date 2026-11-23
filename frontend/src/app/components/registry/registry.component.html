@@ -2055,9 +2055,24 @@
       <button type="button" class="secondary" (click)="loadMaintenance()"
         [disabled]="maintenanceLoading">Refresh</button>
     </div>
+
+    <div class="tabs" style="margin-bottom: 1.5rem;">
+      <button type="button" [class.active]="maintenanceSubTab === 'requests'" (click)="maintenanceSubTab = 'requests'">
+        Maintenance Requests & Work Orders
+      </button>
+      <button type="button" [class.active]="maintenanceSubTab === 'plans'" (click)="maintenanceSubTab = 'plans'">
+        Preventive Plans ({{ preventivePlans.length }})
+      </button>
+      <button type="button" [class.active]="maintenanceSubTab === 'schedules'" (click)="maintenanceSubTab = 'schedules'">
+        Schedules & Due Work Orders ({{ preventiveSchedulesList.length }})
+      </button>
+    </div>
+
     @if (maintenanceLoading) {
-    <div class="loading">Loading maintenance history…</div>
+    <div class="loading">Loading maintenance data…</div>
     }
+
+    @if (maintenanceSubTab === 'requests') {
     @if (can('maintenance.manage')) {
     <form class="form-grid" (ngSubmit)="createMaintenanceRequest()">
       <h3 class="wide">Create maintenance request</h3>
@@ -2119,23 +2134,28 @@
       <table>
         <thead>
           <tr>
-            <th>Request</th>
+            <th>Work Order / Origin</th>
+            <th>Title & Scope</th>
             <th>Asset</th>
             <th>Reported</th>
             <th>Priority</th>
             <th>Status</th>
-            <th>Requester / assignee</th>
+            <th>Requester / Assignee</th>
             <th></th>
           </tr>
         </thead>
         <tbody>
           @for (request of maintenanceRequests; track request.id) {
           <tr>
+            <td>
+              <strong>{{ request.work_order_number || '—' }}</strong><br>
+              <span class="status-pill status-{{ request.origin || 'corrective' }}">{{ request.origin || 'corrective' }}</span>
+            </td>
             <td><strong>{{ request.title }}</strong><br><span class="muted">{{ request.issue_description }}</span></td>
             <td>{{ request.asset_number }}</td>
             <td>{{ request.reported_date }}</td>
             <td><span class="status-pill">{{ request.priority }}</span></td>
-            <td><span class="status-pill">{{ request.status }}</span></td>
+            <td><span class="status-pill status-{{ request.status }}">{{ request.status }}</span></td>
             <td>{{ request.requester_email }}<br><span class="muted">{{ request.assignee_email || 'Unassigned' }}</span>
             </td>
             <td><button type="button" class="link-button" (click)="selectMaintenanceRequest(request)">Details</button>
@@ -2145,7 +2165,7 @@
           }
           @if (!maintenanceLoading && maintenanceRequests.length === 0) {
           <tr>
-            <td colspan="7" class="empty">No maintenance requests match this company and filter.</td>
+            <td colspan="8" class="empty">No maintenance requests match this company and filter.</td>
           </tr>
           }
         </tbody>
@@ -2155,14 +2175,93 @@
     <section class="maintenance-detail">
       <div class="section-heading">
         <div>
-          <p class="eyebrow">Service request</p>
-          <h3>{{ request.title }}</h3>
+          <p class="eyebrow">Service work order details</p>
+          <h3>{{ request.work_order_number || request.title }}</h3>
         </div>
         <button type="button" class="secondary" (click)="selectedMaintenanceRequest = undefined">Close details</button>
       </div>
-      <p><strong>{{ request.asset_number }}</strong> · {{ request.priority }} · reported {{ request.reported_date }} by
-        {{ request.requester_email }}</p>
+      <p>
+        <strong>Asset: {{ request.asset_number }}</strong> · Origin: <span class="status-pill">{{ request.origin || 'corrective' }}</span> · Priority: {{ request.priority }} · Reported: {{ request.reported_date }} by {{ request.requester_email }}
+      </p>
       <p>{{ request.issue_description }}</p>
+
+      @if (workOrderChecklistItems.length > 0) {
+      <div class="work-order-checklist" style="margin: 1.5rem 0; padding: 1.25rem; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+          <h4 style="margin: 0;">Operational Checklist & Inspection ({{ workOrderChecklistItems.length }} tasks)</h4>
+          <span class="muted" style="font-size: 0.85rem;">Critical checklist items must be completed before resolving this work order.</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Task / Inspection Description</th>
+                <th>Type</th>
+                <th>Status</th>
+                <th>Recorded Value / Remarks</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (item of workOrderChecklistItems; track item.id) {
+              <tr>
+                <td>{{ item.display_order }}</td>
+                <td>
+                  <strong>{{ item.item_description }}</strong>
+                  @if (item.is_critical) {
+                    <span class="status-pill status-urgent" style="margin-left: 0.5rem; font-size: 0.72rem;">CRITICAL</span>
+                  }
+                </td>
+                <td><span class="muted">{{ item.response_type }}</span></td>
+                <td>
+                  @if (item.is_completed) {
+                    <span class="status-pill status-active">✓ Completed</span>
+                  } @else {
+                    <span class="status-pill status-pending">Pending</span>
+                  }
+                </td>
+                <td>
+                  @if (item.is_completed) {
+                    <span><strong>{{ item.response_value }}</strong></span>
+                    @if (item.remarks) {
+                      <br><small class="muted">{{ item.remarks }}</small>
+                    }
+                  } @else if (can('maintenance.manage')) {
+                    <div style="display: flex; gap: 0.5rem; align-items: center;">
+                      @if (item.response_type === 'pass_fail') {
+                        <select [(ngModel)]="checklistResponseForm[item.id].response_value" [name]="'resp_' + item.id" style="padding: 0.3rem;">
+                          <option value="">Select…</option>
+                          <option value="pass">Pass</option>
+                          <option value="fail">Fail</option>
+                        </select>
+                      } @else if (item.response_type === 'completed') {
+                        <select [(ngModel)]="checklistResponseForm[item.id].response_value" [name]="'resp_' + item.id" style="padding: 0.3rem;">
+                          <option value="">Select…</option>
+                          <option value="completed">Completed</option>
+                        </select>
+                      } @else {
+                        <input type="text" [(ngModel)]="checklistResponseForm[item.id].response_value" [name]="'resp_' + item.id" placeholder="Reading or text…" style="padding: 0.3rem; max-width: 140px;">
+                      }
+                      <input type="text" [(ngModel)]="checklistResponseForm[item.id].remarks" [name]="'rem_' + item.id" placeholder="Remarks (optional)" style="padding: 0.3rem; max-width: 160px;">
+                    </div>
+                  }
+                </td>
+                <td>
+                  @if (!item.is_completed && can('maintenance.manage')) {
+                    <button type="button" class="secondary" (click)="submitChecklistItemResponse(item.id)">Save</button>
+                  } @else if (item.is_completed) {
+                    <small class="muted">{{ item.completed_at?.slice(0, 10) }}</small>
+                  }
+                </td>
+              </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+      }
+
       @if (can('maintenance.manage')) {
       <form class="form-grid" (ngSubmit)="saveMaintenanceRequest()">
         <label>Status
@@ -2214,6 +2313,295 @@
       </dl>
       }
     </section>
+    }
+    }
+
+    @if (maintenanceSubTab === 'plans') {
+    <div class="plans-management">
+      @if (can('maintenance.manage')) {
+      <form class="form-grid" (ngSubmit)="createPreventivePlan()" style="margin-bottom: 2rem;">
+        <h3 class="wide">Create Preventive Maintenance Plan</h3>
+        <label>Plan Title (required)
+          <input name="planTitle" [(ngModel)]="planCreateForm.title" required maxlength="200" placeholder="e.g. Monthly Generator Overhaul">
+        </label>
+        <label>Maintenance Type (required)
+          <select name="planMntType" [(ngModel)]="planCreateForm.maintenance_type" required>
+            <option value="inspection">Inspection</option>
+            <option value="preventive_service">Preventive Service</option>
+            <option value="calibration">Calibration</option>
+            <option value="oil_grease">Oil & Lubrication</option>
+            <option value="safety_check">Safety Check</option>
+            <option value="overhaul">Major Overhaul</option>
+          </select>
+        </label>
+        <label>Recurrence Schedule (required)
+          <select name="planRecurrence" [(ngModel)]="planCreateForm.recurrence_type" required>
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly">Monthly</option>
+            <option value="quarterly">Quarterly (3 Months)</option>
+            <option value="semi_annually">Semi-Annually (6 Months)</option>
+            <option value="yearly">Yearly (12 Months)</option>
+            <option value="custom">Custom Days Interval</option>
+          </select>
+        </label>
+        @if (planCreateForm.recurrence_type === 'custom') {
+        <label>Interval Days (required for custom)
+          <input type="number" name="planIntervalDays" [(ngModel)]="planCreateForm.interval_days" min="1" max="3650" required placeholder="e.g. 45">
+        </label>
+        }
+        <label>Priority
+          <select name="planPriority" [(ngModel)]="planCreateForm.priority">
+            <option value="low">Low</option>
+            <option value="normal">Normal</option>
+            <option value="high">High</option>
+            <option value="urgent">Urgent</option>
+          </select>
+        </label>
+        <label>Estimated Duration (Minutes)
+          <input type="number" name="planDuration" [(ngModel)]="planCreateForm.estimated_duration_minutes" min="1" max="10080" placeholder="e.g. 60">
+        </label>
+        <label>Effective Start Date (required)
+          <input type="date" name="planEffectiveStart" [(ngModel)]="planCreateForm.effective_start_date" required>
+        </label>
+        <label>Effective End Date (optional)
+          <input type="date" name="planEffectiveEnd" [(ngModel)]="planCreateForm.effective_end_date">
+        </label>
+        <label>Default Assigned Support User
+          <select name="planAssignee" [(ngModel)]="planCreateForm.default_assignee_id">
+            <option value="">Unassigned</option>
+            @for (user of maintenanceUsers; track user.id) { <option [value]="user.id">{{ user.email }}</option> }
+          </select>
+        </label>
+        <label class="wide">Plan Scope & Description
+          <textarea name="planDescription" [(ngModel)]="planCreateForm.description" rows="2" maxlength="4000" placeholder="Detailed service description..."></textarea>
+        </label>
+        <div class="form-actions">
+          <button class="primary" type="submit" [disabled]="saving || !planCreateForm.title.trim() || !planCreateForm.effective_start_date">
+            Create Plan
+          </button>
+        </div>
+      </form>
+      }
+
+      <h3>Active & Configured Preventive Plans</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Plan Reference</th>
+              <th>Title & Type</th>
+              <th>Recurrence</th>
+              <th>Priority</th>
+              <th>Status</th>
+              <th>Effective Window</th>
+              <th>Assigned Assets</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (plan of preventivePlans; track plan.id) {
+            <tr>
+              <td><strong>{{ plan.plan_reference }}</strong></td>
+              <td><strong>{{ plan.title }}</strong><br><span class="muted">{{ plan.maintenance_type }}</span></td>
+              <td>
+                <span class="status-pill">{{ plan.recurrence_type }}</span>
+                @if (plan.recurrence_type === 'custom') { <small class="muted"> ({{ plan.interval_days }}d)</small> }
+              </td>
+              <td><span class="status-pill">{{ plan.priority }}</span></td>
+              <td><span class="status-pill status-{{ plan.status }}">{{ plan.status }}</span></td>
+              <td>{{ plan.effective_start_date }} <span class="muted">to</span> {{ plan.effective_end_date || 'Ongoing' }}</td>
+              <td>{{ plan.asset_count || 0 }} assets</td>
+              <td>
+                <button type="button" class="link-button" (click)="selectPreventivePlan(plan)">Manage</button>
+                @if (can('maintenance.manage')) {
+                  @if (plan.status === 'active') {
+                    <button type="button" class="link-button" (click)="setPlanStatus(plan.id, 'inactive')">Deactivate</button>
+                  } @else if (plan.status === 'inactive') {
+                    <button type="button" class="link-button" (click)="setPlanStatus(plan.id, 'active')">Activate</button>
+                    <button type="button" class="link-button" (click)="setPlanStatus(plan.id, 'archived')">Archive</button>
+                  }
+                }
+              </td>
+            </tr>
+            }
+            @if (preventivePlans.length === 0) {
+            <tr><td colspan="8" class="empty">No preventive maintenance plans found.</td></tr>
+            }
+          </tbody>
+        </table>
+      </div>
+
+      @if (selectedPreventivePlan; as plan) {
+      <section class="maintenance-detail" style="margin-top: 2rem;">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Plan Details & Configuration</p>
+            <h3>{{ plan.plan_reference }} — {{ plan.title }}</h3>
+          </div>
+          <button type="button" class="secondary" (click)="selectedPreventivePlan = undefined">Close Details</button>
+        </div>
+
+        <!-- Assigned Assets Management -->
+        <div style="margin: 1.5rem 0; padding: 1.25rem; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+            <h4 style="margin: 0;">Associated Assets ({{ planAssetsList.length }})</h4>
+          </div>
+          @if (can('maintenance.manage') && plan.status !== 'archived') {
+          <div style="display: flex; gap: 0.75rem; align-items: center; margin-bottom: 1rem;">
+            <select [(ngModel)]="selectedAssetIdsForPlan" multiple style="min-width: 250px; height: 90px; padding: 0.4rem;">
+              @for (asset of maintenanceAssets; track asset.id) {
+              <option [value]="asset.id">{{ asset.asset_number }} · {{ asset.model || categoryName(asset.category_id) }}</option>
+              }
+            </select>
+            <button type="button" class="primary" (click)="addAssetsToPlan()" [disabled]="!selectedAssetIdsForPlan.length">
+              Assign Assets
+            </button>
+          </div>
+          }
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Asset Number</th>
+                  <th>Description</th>
+                  <th>Status</th>
+                  <th>Assigned Date</th>
+                  @if (can('maintenance.manage')) { <th></th> }
+                </tr>
+              </thead>
+              <tbody>
+                @for (pa of planAssetsList; track pa.id) {
+                <tr>
+                  <td><strong>{{ pa.asset_number }}</strong></td>
+                  <td>{{ pa.asset_description || '—' }}</td>
+                  <td><span class="status-pill">{{ pa.is_active ? 'Active' : 'Inactive' }}</span></td>
+                  <td>{{ pa.assigned_at?.slice(0, 10) }}</td>
+                  @if (can('maintenance.manage') && plan.status !== 'archived') {
+                  <td><button type="button" class="link-button" (click)="removeAssetFromPlan(pa.asset_id)">Remove</button></td>
+                  }
+                </tr>
+                }
+                @if (planAssetsList.length === 0) {
+                <tr><td colspan="5" class="empty">No assets associated with this plan.</td></tr>
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Template Checklist Management -->
+        <div style="margin: 1.5rem 0; padding: 1.25rem; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+            <h4 style="margin: 0;">Inspection & Maintenance Checklist Template ({{ planChecklistsList.length }} items)</h4>
+          </div>
+          @if (can('maintenance.manage') && plan.status !== 'archived') {
+          <form (ngSubmit)="addChecklistToPlan()" style="display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin-bottom: 1rem;">
+            <input type="text" [(ngModel)]="checklistAddForm.item_description" name="newChkDesc" placeholder="Inspection task description..." required style="flex: 1; min-width: 200px;">
+            <select [(ngModel)]="checklistAddForm.response_type" name="newChkType">
+              <option value="pass_fail">Pass / Fail</option>
+              <option value="completed">Completed (Checkbox)</option>
+              <option value="numeric">Numeric Reading</option>
+              <option value="text">Observation Text</option>
+            </select>
+            <label style="display: flex; align-items: center; gap: 0.3rem;">
+              <input type="checkbox" [(ngModel)]="checklistAddForm.is_critical" name="newChkCrit"> Critical
+            </label>
+            <input type="number" [(ngModel)]="checklistAddForm.display_order" name="newChkOrder" min="1" style="max-width: 70px;">
+            <button type="submit" class="primary" [disabled]="!checklistAddForm.item_description.trim()">Add Item</button>
+          </form>
+          }
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Inspection Item</th>
+                  <th>Response Format</th>
+                  <th>Critical</th>
+                  @if (can('maintenance.manage')) { <th></th> }
+                </tr>
+              </thead>
+              <tbody>
+                @for (chk of planChecklistsList; track chk.id) {
+                <tr>
+                  <td>{{ chk.display_order }}</td>
+                  <td><strong>{{ chk.item_description }}</strong></td>
+                  <td><span class="muted">{{ chk.response_type }}</span></td>
+                  <td>
+                    @if (chk.is_critical) {
+                      <span class="status-pill status-urgent">CRITICAL</span>
+                    } @else {
+                      <span class="muted">No</span>
+                    }
+                  </td>
+                  @if (can('maintenance.manage') && plan.status !== 'archived') {
+                  <td><button type="button" class="link-button" (click)="removeChecklistFromPlan(chk.id)">Delete</button></td>
+                  }
+                </tr>
+                }
+                @if (planChecklistsList.length === 0) {
+                <tr><td colspan="5" class="empty">No checklist items defined for this plan.</td></tr>
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+      }
+    </div>
+    }
+
+    @if (maintenanceSubTab === 'schedules') {
+    <div class="schedules-management">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
+        <div>
+          <h3>Planned Maintenance Schedules & Forecast</h3>
+          <p class="muted">Occurrences calculated deterministically based on active recurrence rules.</p>
+        </div>
+        @if (can('maintenance.manage')) {
+        <button type="button" class="primary" (click)="triggerGenerateDueWorkOrders()" [disabled]="pmGeneratingOrders">
+          {{ pmGeneratingOrders ? 'Generating Work Orders…' : '⚡ Generate Due Work Orders Now' }}
+        </button>
+        }
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Scheduled Date</th>
+              <th>Due Date</th>
+              <th>Plan Reference</th>
+              <th>Asset</th>
+              <th>Status</th>
+              <th>Work Order Number</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (sch of preventiveSchedulesList; track sch.id) {
+            <tr>
+              <td><strong>{{ sch.scheduled_date }}</strong></td>
+              <td>{{ sch.due_date }}</td>
+              <td>{{ sch.plan_reference || '—' }}</td>
+              <td>{{ sch.asset_number || '—' }}</td>
+              <td><span class="status-pill status-{{ sch.status }}">{{ sch.status }}</span></td>
+              <td>
+                @if (sch.work_order_number) {
+                  <strong>{{ sch.work_order_number }}</strong>
+                } @else {
+                  <span class="muted">—</span>
+                }
+              </td>
+            </tr>
+            }
+            @if (preventiveSchedulesList.length === 0) {
+            <tr><td colspan="6" class="empty">No maintenance schedules found.</td></tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
     }
   </section>
   }

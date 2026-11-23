@@ -32,6 +32,7 @@ DEFAULT_ENTITY_CONFIGS: dict[str, dict[str, Any]] = {
     "asset_transfer": {"suffix": "TRF", "padding": 5, "is_permanent": False},
     "asset_disposal": {"suffix": "DSP", "padding": 5, "is_permanent": False},
     "goods_return": {"suffix": "GRR", "padding": 5, "is_permanent": False},
+    "preventive_plan": {"suffix": "PMP", "padding": 5, "is_permanent": False},
 }
 
 MAX_COMPANY_CODE_LENGTH = 24
@@ -133,6 +134,7 @@ ENTITY_REFERENCE_TARGETS: dict[str, dict[str, str]] = {
     "asset_transfer": {"table": "asset_assignments", "column": "reference"},
     "asset_disposal": {"table": "asset_disposals", "column": "disposal_reference"},
     "goods_return": {"table": "goods_returns", "column": "return_number"},
+    "preventive_plan": {"table": "preventive_maintenance_plans", "column": "plan_reference"},
 }
 
 
