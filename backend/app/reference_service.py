@@ -131,7 +131,7 @@ ENTITY_REFERENCE_TARGETS: dict[str, dict[str, str]] = {
     "verification_campaign": {"table": "verification_campaigns", "column": "campaign_reference"},
     "service_request": {"table": "maintenance_requests", "column": "request_number"},
     "maintenance_work_order": {"table": "maintenance_requests", "column": "work_order_number"},
-    "asset_transfer": {"table": "asset_assignments", "column": "reference"},
+    "asset_transfer": {"table": "asset_transfers", "column": "transfer_number"},
     "asset_disposal": {"table": "asset_disposals", "column": "disposal_reference"},
     "goods_return": {"table": "goods_returns", "column": "return_number"},
     "preventive_plan": {"table": "preventive_maintenance_plans", "column": "plan_reference"},

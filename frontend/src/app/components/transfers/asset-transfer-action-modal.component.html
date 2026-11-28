@@ -1,0 +1,136 @@
+<div class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="transfer-action-modal-title">
+  <div class="modal-content">
+    <div class="modal-header" [class.header-danger]="isDangerAction">
+      <h3 id="transfer-action-modal-title">{{ title }}</h3>
+      <button type="button" class="close-btn" (click)="onClose()" [disabled]="submitting" aria-label="Close modal">×</button>
+    </div>
+
+    <div class="modal-body">
+      @if (error) {
+        <div class="error-banner" role="alert">{{ error }}</div>
+      }
+
+      <div class="summary-details">
+        <p><strong>Transfer:</strong> {{ transfer.transfer_number }}</p>
+        @if (assetLabel) {
+          <p><strong>Asset:</strong> {{ assetLabel }}</p>
+        }
+      </div>
+
+      @if (action === 'dispatch') {
+        <div class="impact-box impact-warning" role="note">
+          <strong>Asset Status Impact:</strong>
+          Dispatching this transfer sets the asset status to <strong>In Transit</strong> and closes any active custodian assignment.
+          Incompatible operations (such as maintenance or new assignments) will be blocked while in transit.
+        </div>
+      }
+
+      @if (action === 'receive') {
+        <div class="impact-box impact-info" role="note">
+          <strong>Asset Status Impact:</strong>
+          Receiving at destination updates the asset's site, location, and organisational attributes and sets its status to <strong>In Stock</strong>.
+          Custodian assignment is independent and will <strong>not</strong> be created automatically.
+        </div>
+      }
+
+      @if (action === 'return_to_source') {
+        <div class="impact-box impact-warning" role="note">
+          <strong>Return to Source Impact:</strong>
+          The asset will revert to its original source site, location, department, and cost centre with status <strong>In Stock</strong>.
+          Custody remains unassigned until manually reassigned.
+        </div>
+      }
+
+      @if (action === 'reject' || action === 'cancel') {
+        <div class="impact-box impact-danger" role="note">
+          <strong>Terminal Action:</strong>
+          This action permanently marks the transfer as <strong>{{ action === 'reject' ? 'Rejected' : 'Cancelled' }}</strong>.
+        </div>
+      }
+
+      @if (requiresReason) {
+        <div class="form-group">
+          <label for="transfer-action-reason">{{ reasonLabel }} <span class="required">*</span></label>
+          <textarea
+            id="transfer-action-reason"
+            class="form-control"
+            rows="3"
+            [(ngModel)]="reason"
+            [disabled]="submitting"
+            placeholder="Enter a clear business reason..."
+          ></textarea>
+        </div>
+      }
+
+      @if (action === 'dispatch') {
+        <div class="form-row">
+          <div class="form-group">
+            <label for="carrier-reference">Carrier Reference</label>
+            <input
+              id="carrier-reference"
+              type="text"
+              class="form-control"
+              maxlength="120"
+              [(ngModel)]="carrierReference"
+              [disabled]="submitting"
+              placeholder="e.g. DHL-98765"
+            />
+          </div>
+          <div class="form-group">
+            <label for="gate-pass-number">Gate Pass Number</label>
+            <input
+              id="gate-pass-number"
+              type="text"
+              class="form-control"
+              maxlength="80"
+              [(ngModel)]="gatePassNumber"
+              [disabled]="submitting"
+              placeholder="e.g. GP-2026-01"
+            />
+          </div>
+        </div>
+      }
+
+      @if (action === 'receive' || action === 'return_to_source') {
+        <div class="form-group">
+          <label for="received-condition">Received Condition</label>
+          <input
+            id="received-condition"
+            type="text"
+            class="form-control"
+            maxlength="80"
+            [(ngModel)]="receivedCondition"
+            [disabled]="submitting"
+            placeholder="e.g. Good, Minor scratch, Damaged"
+          />
+        </div>
+      }
+
+      @if (!requiresReason) {
+        <div class="form-group">
+          <label for="transfer-action-notes">Notes (optional)</label>
+          <textarea
+            id="transfer-action-notes"
+            class="form-control"
+            rows="3"
+            [(ngModel)]="notes"
+            [disabled]="submitting"
+            placeholder="Add any relevant handover, transit, or verification notes..."
+          ></textarea>
+        </div>
+      }
+    </div>
+
+    <div class="modal-footer">
+      <button type="button" class="secondary" (click)="onClose()" [disabled]="submitting">Close</button>
+      <button
+        type="button"
+        [class]="isDangerAction ? 'danger' : 'primary'"
+        (click)="onSubmit()"
+        [disabled]="!isFormValid"
+      >
+        {{ confirmLabel }}
+      </button>
+    </div>
+  </div>
+</div>

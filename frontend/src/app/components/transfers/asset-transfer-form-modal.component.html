@@ -1,0 +1,179 @@
+<div class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="transfer-form-title">
+  <div class="modal-content">
+    <div class="modal-header">
+      <h3 id="transfer-form-title">
+        {{ isEditMode ? 'Edit Draft Transfer — ' + editingTransfer?.transfer_number : 'Create Asset Transfer' }}
+      </h3>
+      <button type="button" class="close-btn" (click)="onClose()" [disabled]="submitting" aria-label="Close modal">×</button>
+    </div>
+
+    <div class="modal-body">
+      @if (partialDraftNotice) {
+        <div class="validation-hint" role="status">{{ partialDraftNotice }}</div>
+      }
+      @if (error) {
+        <div class="error-banner" role="alert">{{ error }}</div>
+      }
+
+      @if (!isEditMode) {
+        <div class="form-group">
+          <label for="transfer-asset">Eligible Asset <span class="required">*</span></label>
+          <select
+            id="transfer-asset"
+            class="form-control"
+            [(ngModel)]="assetId"
+            (ngModelChange)="onAssetChange()"
+            [disabled]="submitting"
+          >
+            <option value="">Select an asset (In Stock or Assigned)…</option>
+            @for (a of eligibleAssets; track a.id) {
+              <option [value]="a.id">
+                {{ a.asset_number }}{{ a.model ? ' — ' + a.model : '' }} ({{ a.status.replace('_', ' ') }})
+              </option>
+            }
+          </select>
+          @if (ineligibleAssetCount > 0) {
+            <small class="form-hint">
+              {{ ineligibleAssetCount }} asset(s) currently in transit, under maintenance, disposed, or reversed are excluded.
+            </small>
+          }
+          @if (isAssetPoolTruncated) {
+            <small class="form-hint" id="asset-limit-notice">
+              Showing up to {{ assets.length }}{{ assetPoolTotal > assets.length ? ' of ' + assetPoolTotal : '+' }} assets. If an asset is not listed, open it in the Assets tab and click Transfer Asset.
+            </small>
+          }
+        </div>
+      }
+
+      @if (selectedAsset || editingTransfer) {
+        <div class="source-card">
+          <div class="source-title">Current Source Snapshot (Read-Only)</div>
+          <div class="source-grid">
+            <div><span>Status:</span> <strong>{{ (editingTransfer?.source_status || selectedAsset?.status || '').replace('_', ' ') }}</strong></div>
+            <div><span>Custodian:</span> <strong>{{ editingTransfer?.source_custodian_name || selectedAsset?.custodian_name || 'Unassigned' }}</strong></div>
+            <div><span>Site:</span> <strong>{{ siteName(editingTransfer ? editingTransfer.source_site_id : selectedAsset?.site_id) }}</strong></div>
+            <div><span>Location:</span> <strong>{{ locationName(editingTransfer ? editingTransfer.source_location_id : selectedAsset?.location_id) }}</strong></div>
+            <div><span>Department:</span> <strong>{{ departmentName(editingTransfer ? editingTransfer.source_department_id : selectedAsset?.responsible_department_id) }}</strong></div>
+            <div><span>Cost Centre:</span> <strong>{{ costCenterName(editingTransfer ? editingTransfer.source_cost_center_id : selectedAsset?.cost_center_id) }}</strong></div>
+          </div>
+        </div>
+      }
+
+      <div class="form-group">
+        <label for="transfer-type">Transfer Type <span class="required">*</span></label>
+        <select
+          id="transfer-type"
+          class="form-control"
+          [(ngModel)]="transferType"
+          [disabled]="submitting"
+        >
+          @for (t of transferTypes; track t.value) {
+            <option [value]="t.value">{{ t.label }}</option>
+          }
+        </select>
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="dest-site">Destination Site <span class="required">*</span></label>
+          <select
+            id="dest-site"
+            class="form-control"
+            [ngModel]="destinationSiteId"
+            (ngModelChange)="onSiteChange($event)"
+            [disabled]="submitting"
+          >
+            <option value="">Select destination site…</option>
+            @for (s of activeSites; track s.id) {
+              <option [value]="s.id">{{ s.name }} ({{ s.code }})</option>
+            }
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label for="dest-location">Destination Location <span class="required">*</span></label>
+          <select
+            id="dest-location"
+            class="form-control"
+            [(ngModel)]="destinationLocationId"
+            [disabled]="submitting || !destinationSiteId || loadingLocations"
+          >
+            <option value="">{{ loadingLocations ? 'Loading locations…' : 'Select destination location…' }}</option>
+            @for (loc of siteLocations; track loc.id) {
+              <option [value]="loc.id">{{ loc.name }} ({{ loc.code }})</option>
+            }
+          </select>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="dest-dept">Destination Department</label>
+          <select
+            id="dest-dept"
+            class="form-control"
+            [(ngModel)]="destinationDepartmentId"
+            [disabled]="submitting"
+          >
+            <option value="">Keep current / None</option>
+            @for (d of activeDepartments; track d.id) {
+              <option [value]="d.id">{{ d.name }} ({{ d.code }})</option>
+            }
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label for="dest-cc">Destination Cost Centre</label>
+          <select
+            id="dest-cc"
+            class="form-control"
+            [(ngModel)]="destinationCostCenterId"
+            [disabled]="submitting"
+          >
+            <option value="">Keep current / None</option>
+            @for (cc of activeCostCenters; track cc.id) {
+              <option [value]="cc.id">{{ cc.name }} ({{ cc.code }})</option>
+            }
+          </select>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="transfer-reason">Reason for Transfer <span class="required">*</span></label>
+        <textarea
+          id="transfer-reason"
+          class="form-control"
+          rows="3"
+          [(ngModel)]="reason"
+          [disabled]="submitting"
+          placeholder="Explain why this asset is being transferred..."
+        ></textarea>
+      </div>
+
+      @if (validationError && (assetId || isEditMode) && destinationSiteId) {
+        <div class="validation-hint" role="status">{{ validationError }}</div>
+      }
+    </div>
+
+    <div class="modal-footer">
+      <button type="button" class="secondary" (click)="onClose()" [disabled]="submitting">Cancel</button>
+      @if (isEditMode) {
+        <button type="button" class="secondary" (click)="saveDraft()" [disabled]="!canSubmitForm">
+          {{ submitting ? 'Saving…' : 'Save Draft Changes' }}
+        </button>
+        @if (createdDraftInSession) {
+          <button type="button" class="primary" (click)="saveAndSubmit()" [disabled]="!canSubmitForm">
+            {{ submitting ? 'Submitting…' : 'Retry Submit for Approval' }}
+          </button>
+        }
+      } @else {
+        <button type="button" class="secondary" (click)="saveDraft()" [disabled]="!canSubmitForm">
+          {{ submitting ? 'Saving…' : 'Save as Draft' }}
+        </button>
+        <button type="button" class="primary" (click)="saveAndSubmit()" [disabled]="!canSubmitForm">
+          {{ submitting ? 'Submitting…' : 'Save & Submit for Approval' }}
+        </button>
+      }
+    </div>
+  </div>
+</div>

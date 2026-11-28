@@ -2,7 +2,7 @@ import { HttpErrorResponse, provideHttpClient } from '@angular/common/http';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { signal } from '@angular/core';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
-import { BehaviorSubject, of, throwError } from 'rxjs';
+import { BehaviorSubject, Subject, of, throwError } from 'rxjs';
 
 import { AuthService, CurrentUser } from '../../services/auth.service';
 import {
@@ -4996,6 +4996,129 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
         response_value: 'pass',
         remarks: 'Good pressure'
       });
+    });
+  });
+
+  describe('Asset Transfer Registry Integration & Race Guards', () => {
+    const baseAsset: Asset = {
+      id: 'ast-trf-1',
+      company_id: company.id,
+      category_id: 'cat-1',
+      asset_number: 'ACME-AST-000010',
+      serial_number: 'SN-10',
+      manufacturer: 'Dell',
+      model: 'Latitude',
+      acquisition_date: null,
+      acquisition_cost: null,
+      status: 'in_stock',
+      site_id: 'site-1',
+      location_id: 'loc-1',
+      responsible_department_id: 'dept-1',
+      cost_center_id: 'cc-1',
+      custodian_name: null,
+      vendor_reference: null,
+      invoice_reference: null,
+      warranty_start: null,
+      warranty_end: null,
+      notes: null,
+    };
+
+    beforeEach(() => {
+      permissions = new Set(['company.read', 'asset.read', 'asset.update', 'asset.assignment.manage']);
+      component.companyId = company.id;
+      component.activeView = 'assets';
+      component.assignmentHistory = [];
+    });
+
+    it('disables status, custodian, site, location, department, and cost centre fields and hides transfer initiation when asset is in_transit', async () => {
+      component.selectedAsset = { ...baseAsset, status: 'in_transit' };
+      component.assetEditForm = {
+        category_id: 'cat-1',
+        status: 'in_transit',
+        serial_number: 'SN-10',
+        manufacturer: 'Dell',
+        model: 'Latitude',
+        acquisition_date: '',
+        acquisition_cost: '',
+        site_id: 'site-1',
+        location_id: 'loc-1',
+        responsible_department_id: 'dept-1',
+        cost_center_id: 'cc-1',
+        custodian_name: '',
+        vendor_reference: '',
+        invoice_reference: '',
+        warranty_start: '',
+        warranty_end: '',
+        notes: '',
+      };
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      const el: HTMLElement = fixture.nativeElement;
+      expect(component.isSelectedAssetInTransit).toBeTrue();
+      expect(component.canInitiateTransferForSelectedAsset).toBeFalse();
+
+      // Banner visible
+      expect(el.textContent).toContain('In Transit:');
+
+      // All 6 restricted controls must be disabled
+      for (const name of ['editStatus', 'editCustodian', 'editSite', 'editLocation', 'editDepartment', 'editCostCenter']) {
+        const ctrl = el.querySelector(`[name="${name}"]`) as HTMLInputElement | HTMLSelectElement | null;
+        expect(ctrl).withContext(`Control [name="${name}"] should exist`).not.toBeNull();
+        expect(ctrl!.disabled).withContext(`Control [name="${name}"] should be disabled while in_transit`).toBeTrue();
+      }
+
+      // Transfer Asset button unavailable, Transfer History available & navigates
+      const buttons = Array.from(el.querySelectorAll('.asset-detail .heading-actions button')).map((b) => b.textContent?.trim());
+      expect(buttons).not.toContain('Transfer Asset');
+      expect(buttons).toContain('Transfer History');
+
+      component.viewTransfersForSelectedAsset();
+      expect(component.activeView).toBe('transfers');
+      expect(component.transferAssetIdFilter).toBe('ast-trf-1');
+    });
+
+    it('keeps asset edit controls enabled and allows transfer initiation for an in_stock asset', async () => {
+      component.selectedAsset = { ...baseAsset, status: 'in_stock' };
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      const el: HTMLElement = fixture.nativeElement;
+      expect(component.isSelectedAssetInTransit).toBeFalse();
+      expect(component.canInitiateTransferForSelectedAsset).toBeTrue();
+
+      for (const name of ['editStatus', 'editCustodian', 'editSite', 'editLocation', 'editDepartment', 'editCostCenter']) {
+        const ctrl = el.querySelector(`[name="${name}"]`) as HTMLInputElement | HTMLSelectElement | null;
+        expect(ctrl).not.toBeNull();
+        expect(ctrl!.disabled).withContext(`Control [name="${name}"] should be enabled for in_stock asset`).toBeFalse();
+      }
+    });
+
+    it('ignores stale Company A transferAssetsPool response after rapid switch to Company B', () => {
+      const compA$ = new Subject<{ items: Asset[]; total: number; page: number; page_size: number }>();
+      const compB$ = new Subject<{ items: Asset[]; total: number; page: number; page_size: number }>();
+      registry.listAssets.and.callFake((cid) => (cid === 'company-1' ? compA$ : compB$));
+
+      component.companyId = 'company-1';
+      component.loadTransfersContext();
+
+      // Rapidly switch to Company B before Company A resolves
+      component.companyId = 'company-2';
+      component.loadTransfersContext();
+
+      const compBAssets = [{ ...baseAsset, id: 'ast-b', company_id: 'company-2', asset_number: 'B-001' }];
+      const compAAssets = [{ ...baseAsset, id: 'ast-a', company_id: 'company-1', asset_number: 'A-001' }];
+
+      // Company B resolves first, then stale Company A resolves afterwards
+      compB$.next({ items: compBAssets, total: 1, page: 1, page_size: 100 });
+      compB$.complete();
+      compA$.next({ items: compAAssets, total: 1, page: 1, page_size: 100 });
+      compA$.complete();
+
+      expect(component.transferAssetsPool).toEqual(compBAssets);
+      expect(component.transferAssetsTotal).toBe(1);
     });
   });
 });

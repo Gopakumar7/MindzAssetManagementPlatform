@@ -309,6 +309,16 @@ def read_asset(company_id: UUID, asset_id: UUID, db: Session = Depends(get_db)):
     return get_scoped(db, Asset, company_id, asset_id, 'Asset')
 
 
+IN_TRANSIT_PROTECTED_FIELDS: frozenset[str] = frozenset({
+    'status',
+    'site_id',
+    'location_id',
+    'responsible_department_id',
+    'cost_center_id',
+    'custodian_name',
+})
+
+
 @router.patch('/{asset_id}', response_model=AssetRead, dependencies=[Depends(require_permission('asset.update'))])
 def edit_asset(company_id: UUID, asset_id: UUID, payload: AssetUpdate, db: Session = Depends(get_db)):
     asset = lock_asset(db, company_id, asset_id)
@@ -318,6 +328,26 @@ def edit_asset(company_id: UUID, asset_id: UUID, payload: AssetUpdate, db: Sessi
             detail='Reversed assets are protected and cannot be modified or returned to operational stock',
         )
     changes = payload.model_dump(exclude_unset=True)
+    if asset.status == 'in_transit':
+        blocked = [
+            field
+            for field in IN_TRANSIT_PROTECTED_FIELDS
+            if field in changes and changes[field] != getattr(asset, field)
+        ]
+        if blocked:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    'In-transit assets cannot modify status, site, location, department, cost centre, '
+                    'or custodian through direct asset editing; complete receipt or return-to-source '
+                    'via the Asset Transfer workflow'
+                ),
+            )
+    elif changes.get('status') == 'in_transit':
+        raise HTTPException(
+            status_code=409,
+            detail="Asset status 'in_transit' can only be set through the Asset Transfer dispatch workflow",
+        )
     current_assignment = active_assignment(db, asset.id)
     if current_assignment is not None:
         if 'custodian_name' in changes and changes['custodian_name'] != asset.custodian_name:

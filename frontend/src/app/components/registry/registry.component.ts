@@ -85,8 +85,12 @@ import { GoodsReturnsListComponent } from '../procurement/goods-returns/goods-re
 import { GoodsReturnCreateModalComponent } from '../procurement/goods-returns/goods-return-create-modal.component';
 import { GoodsReturnDetailComponent } from '../procurement/goods-returns/goods-return-detail.component';
 import { GoodsReceiptReversalRead, GoodsReturn } from '../../services/goods-return.service';
+import { AssetTransfer } from '../../services/asset-transfer.service';
+import { AssetTransfersListComponent } from '../transfers/asset-transfers-list.component';
+import { AssetTransferDetailComponent } from '../transfers/asset-transfer-detail.component';
+import { AssetTransferFormModalComponent } from '../transfers/asset-transfer-form-modal.component';
 
-type ViewName = 'dashboard' | 'alerts' | 'assets' | 'reports' | 'departments' | 'sites' | 'categories' | 'cost-centers' | 'company' | 'users-access' | 'procurement' | 'maintenance' | 'verification';
+type ViewName = 'dashboard' | 'alerts' | 'assets' | 'transfers' | 'reports' | 'departments' | 'sites' | 'categories' | 'cost-centers' | 'company' | 'users-access' | 'procurement' | 'maintenance' | 'verification';
 type MasterKind = 'departments' | 'sites' | 'categories' | 'cost-centers';
 export type ReportType = 'asset-register' | 'asset-allocation' | 'warranty-expiry' | 'maintenance' | 'procurement' | 'verification-campaigns' | 'verification-discrepancies' | 'asset-depreciation' | 'asset-disposals';
 
@@ -149,6 +153,9 @@ export function serializeCsvCell(value: unknown): string {
     GoodsReturnsListComponent,
     GoodsReturnCreateModalComponent,
     GoodsReturnDetailComponent,
+    AssetTransfersListComponent,
+    AssetTransferDetailComponent,
+    AssetTransferFormModalComponent,
   ],
   changeDetection: ChangeDetectionStrategy.Eager,
   templateUrl: './registry.component.html'
@@ -160,6 +167,16 @@ export class RegistryComponent implements OnInit, OnDestroy {
   showLabelModal = false;
   labelAssets: Asset[] = [];
   selectedAssetIds = new Set<string>();
+
+  // Asset Transfer Management state
+  selectedTransfer: AssetTransfer | null = null;
+  creatingTransfer = false;
+  transferPreselectedAssetId: string | null = null;
+  transferAssetIdFilter: string | null = null;
+  transferRefreshToken = 0;
+  transferAssetsPool: Asset[] = [];
+  transferAssetsTotal = 0;
+  private transferAssetsReqSeq = 0;
 
   private queryParamsSub?: Subscription;
   private pendingLookupCode: string | null = null;
@@ -626,6 +643,95 @@ export class RegistryComponent implements OnInit, OnDestroy {
     return this.selectedAsset?.status === 'in_stock' && !this.currentAssignment;
   }
 
+  get currentUserId(): string | null {
+    return this.auth.currentUser()?.id ?? null;
+  }
+
+  get isSelectedAssetInTransit(): boolean {
+    return this.selectedAsset?.status === 'in_transit';
+  }
+
+  get canInitiateTransferForSelectedAsset(): boolean {
+    if (!this.selectedAsset || !this.can('asset.assignment.manage')) return false;
+    return this.selectedAsset.status === 'in_stock' || this.selectedAsset.status === 'assigned';
+  }
+
+  loadTransfersContext(): void {
+    if (!this.companyId || !this.can('asset.read')) return;
+    const reqCompanyId = this.companyId;
+    const reqSeq = ++this.transferAssetsReqSeq;
+    this.loadAllLocations();
+    this.registry.listAssets(reqCompanyId, { page: 1, page_size: 100 }).subscribe({
+      next: (page) => {
+        if (this.companyId !== reqCompanyId || reqSeq !== this.transferAssetsReqSeq) return;
+        this.transferAssetsPool = page.items || [];
+        this.transferAssetsTotal = page.total ?? this.transferAssetsPool.length;
+      },
+      error: () => {
+        if (this.companyId !== reqCompanyId || reqSeq !== this.transferAssetsReqSeq) return;
+        this.transferAssetsPool = this.assets;
+        this.transferAssetsTotal = this.totalAssets || this.assets.length;
+      }
+    });
+    if (!this.assignmentRecipients.length && this.can('asset.assignment.manage')) {
+      this.loadAssignmentRecipients();
+    }
+  }
+
+  openCreateTransferModal(assetId?: string | null): void {
+    if (!this.can('asset.assignment.manage')) return;
+    this.transferPreselectedAssetId = assetId ?? null;
+    this.loadTransfersContext();
+    this.creatingTransfer = true;
+  }
+
+  onTransferSaved(event: { transfer: AssetTransfer; submitted: boolean }): void {
+    this.creatingTransfer = false;
+    this.transferPreselectedAssetId = null;
+    this.transferRefreshToken++;
+    this.successMessage = event.submitted
+      ? `Transfer ${event.transfer.transfer_number} created and submitted for approval.`
+      : `Draft transfer ${event.transfer.transfer_number} saved.`;
+    this.selectedTransfer = event.transfer;
+    if (this.activeView !== 'transfers') {
+      this.activeView = 'transfers';
+    }
+    this.loadAssets();
+  }
+
+  onTransferUpdated(transfer: AssetTransfer): void {
+    this.transferRefreshToken++;
+    this.loadAssets();
+    this.loadTransfersContext();
+    if (this.selectedAsset && this.selectedAsset.id === transfer.asset_id) {
+      this.openAsset(this.selectedAsset);
+    }
+  }
+
+  viewTransfersForSelectedAsset(): void {
+    if (!this.selectedAsset || !this.can('asset.read')) return;
+    this.transferAssetIdFilter = this.selectedAsset.id;
+    this.selectedTransfer = null;
+    this.setView('transfers');
+  }
+
+  openAssetFromTransfer(assetId: string): void {
+    if (!this.companyId || !this.can('asset.read')) return;
+    const local = this.assets.find((a) => a.id === assetId) || this.transferAssetsPool.find((a) => a.id === assetId);
+    if (local) {
+      this.activeView = 'assets';
+      this.openAsset(local);
+      return;
+    }
+    this.registry.getAsset(this.companyId, assetId).subscribe({
+      next: (asset) => {
+        this.activeView = 'assets';
+        this.openAsset(asset);
+      },
+      error: (err) => this.fail(err)
+    });
+  }
+
   get pageCount(): number {
     return Math.max(1, Math.ceil(this.totalAssets / this.pageSize));
   }
@@ -655,6 +761,13 @@ export class RegistryComponent implements OnInit, OnDestroy {
       this.purchaseOrders = [];
       this.goodsReceipts = [];
       this.selectedGoodsReturn = null;
+      this.selectedTransfer = null;
+      this.creatingTransfer = false;
+      this.transferPreselectedAssetId = null;
+      this.transferAssetIdFilter = null;
+      this.transferAssetsPool = [];
+      this.transferAssetsTotal = 0;
+      this.transferAssetsReqSeq++;
       this.procurementLoading = false;
       this.serviceContracts = [];
       this.maintenanceRequests = [];
@@ -743,6 +856,8 @@ export class RegistryComponent implements OnInit, OnDestroy {
           this.loadMaintenance();
         } else if (this.activeView === 'verification') {
           this.loadVerification();
+        } else if (this.activeView === 'transfers') {
+          this.loadTransfersContext();
         } else if (this.activeView === 'alerts') {
           this.loadAlerts();
         }
@@ -839,6 +954,8 @@ export class RegistryComponent implements OnInit, OnDestroy {
       this.loadActiveReport();
     } else if (view === 'assets') {
       this.loadAssets();
+    } else if (view === 'transfers') {
+      this.loadTransfersContext();
     } else if (view === 'procurement') {
       this.loadProcurement();
     } else if (view === 'maintenance') {
@@ -2959,6 +3076,7 @@ export class RegistryComponent implements OnInit, OnDestroy {
     const statusColorMap: Record<string, string> = {
       in_stock: '#16a34a',     // Emerald/Green
       assigned: '#2563eb',     // Blue
+      in_transit: '#7c3aed',   // Violet
       maintenance: '#f59e0b',  // Amber/Orange
       disposed: '#64748b',     // Slate/Gray
     };

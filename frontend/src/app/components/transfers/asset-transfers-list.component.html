@@ -1,0 +1,191 @@
+<div class="transfers-container">
+  @if (!canRead) {
+    <div class="notice warning" role="alert">
+      You do not have permission to view Asset Transfers for this company.
+    </div>
+  } @else {
+    <div class="kpi-grid">
+      <div class="kpi-card" [class.active-kpi]="statusFilter === ''" (click)="selectStatusCard('')" role="button" tabindex="0">
+        <span class="kpi-label">Total Transfers</span>
+        <span class="kpi-value">{{ summaryTransfers.length }}{{ isSummaryTruncated ? '+' : '' }}</span>
+      </div>
+      <div class="kpi-card" [class.active-kpi]="statusFilter === 'draft'" (click)="selectStatusCard('draft')" role="button" tabindex="0">
+        <span class="kpi-label">Draft</span>
+        <span class="kpi-value">{{ countByStatus('draft') }}</span>
+      </div>
+      <div class="kpi-card" [class.active-kpi]="statusFilter === 'pending_approval'" (click)="selectStatusCard('pending_approval')" role="button" tabindex="0">
+        <span class="kpi-label">Pending Approval</span>
+        <span class="kpi-value">{{ countByStatus('pending_approval') }}</span>
+      </div>
+      <div class="kpi-card" [class.active-kpi]="statusFilter === 'approved'" (click)="selectStatusCard('approved')" role="button" tabindex="0">
+        <span class="kpi-label">Approved</span>
+        <span class="kpi-value">{{ countByStatus('approved') }}</span>
+      </div>
+      <div class="kpi-card" [class.active-kpi]="statusFilter === 'dispatched'" (click)="selectStatusCard('dispatched')" role="button" tabindex="0">
+        <span class="kpi-label">In Transit</span>
+        <span class="kpi-value">{{ countByStatus('dispatched') }}</span>
+      </div>
+      <div class="kpi-card" [class.active-kpi]="statusFilter === 'completed'" (click)="selectStatusCard('completed')" role="button" tabindex="0">
+        <span class="kpi-label">Completed</span>
+        <span class="kpi-value">{{ countByStatus('completed') }}</span>
+      </div>
+    </div>
+
+    @if (assetIdFilter) {
+      <div class="asset-filter-banner">
+        <span>Showing transfer history for asset: <strong>{{ filteredAssetBannerLabel }}</strong></span>
+        <button type="button" class="secondary small-btn" (click)="clearAssetFilter.emit()">Show all assets</button>
+      </div>
+    }
+
+    <div class="toolbar">
+      <div class="filter-controls">
+        <input
+          type="search"
+          class="filter-input"
+          [(ngModel)]="searchTerm"
+          (ngModelChange)="currentPage = 1"
+          placeholder="Search transfer #, asset, reason, initiator…"
+          aria-label="Search asset transfers"
+        />
+
+        <select class="filter-select" [(ngModel)]="statusFilter" (ngModelChange)="onFilterChange()" aria-label="Filter by status">
+          @for (opt of statusOptions; track opt.value) {
+            <option [value]="opt.value">{{ opt.label }}</option>
+          }
+        </select>
+
+        <select class="filter-select" [(ngModel)]="typeFilter" (ngModelChange)="onFilterChange()" aria-label="Filter by transfer type">
+          @for (opt of typeOptions; track opt.value) {
+            <option [value]="opt.value">{{ opt.label }}</option>
+          }
+        </select>
+
+        <select class="filter-select" [(ngModel)]="sourceSiteFilter" (ngModelChange)="onFilterChange()" aria-label="Filter by source site">
+          <option value="">All Source Sites</option>
+          @for (s of sites; track s.id) {
+            <option [value]="s.id">{{ s.name }}</option>
+          }
+        </select>
+
+        <select class="filter-select" [(ngModel)]="destinationSiteFilter" (ngModelChange)="onFilterChange()" aria-label="Filter by destination site">
+          <option value="">All Destination Sites</option>
+          @for (s of sites; track s.id) {
+            <option [value]="s.id">{{ s.name }}</option>
+          }
+        </select>
+
+        <label class="date-label">
+          From
+          <input type="date" class="filter-select" [(ngModel)]="dateFrom" (ngModelChange)="onFilterChange()" />
+        </label>
+        <label class="date-label">
+          To
+          <input type="date" class="filter-select" [(ngModel)]="dateTo" (ngModelChange)="onFilterChange()" />
+        </label>
+
+        <button type="button" class="secondary small-btn" (click)="loadTransfers(true)" [disabled]="loading">Refresh</button>
+      </div>
+
+      @if (canManage) {
+        <button type="button" class="primary" id="btn-create-transfer" (click)="createTransfer.emit()">
+          + New Transfer
+        </button>
+      }
+    </div>
+
+    @if (loading) {
+      <div class="loading">Loading asset transfers…</div>
+    }
+
+    @if (error) {
+      <div class="notice error" role="alert">
+        {{ error }}
+        @if (!hasInvalidDateRange) {
+          <button type="button" class="secondary small-btn" (click)="loadTransfers()">Retry</button>
+        }
+      </div>
+    }
+
+    @if (!loading && !error) {
+      @if (isTransferListTruncated) {
+        <div class="asset-filter-banner" id="transfer-limit-notice" role="status">
+          <span>Showing the latest {{ fetchLimit }} matching transfers. Additional records may exist — narrow your filters (status, site, or date range) to view older transfers.</span>
+        </div>
+      }
+      @if (filteredTransfers.length === 0) {
+        <div class="empty-state">
+          <p>No asset transfers match the selected criteria.</p>
+          @if (searchTerm || statusFilter || typeFilter || sourceSiteFilter || destinationSiteFilter || dateFrom || dateTo || assetIdFilter) {
+            <button type="button" class="secondary small-btn" (click)="resetFilters()">Reset Filters</button>
+          } @else if (canManage) {
+            <button type="button" class="primary small-btn" (click)="createTransfer.emit()">Create First Transfer</button>
+          }
+        </div>
+      } @else {
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="sortable" (click)="toggleSort('transfer_number')">Transfer #</th>
+                <th>Asset</th>
+                <th>Type</th>
+                <th>Source</th>
+                <th>Destination</th>
+                <th class="sortable" (click)="toggleSort('status')">Status</th>
+                <th>Initiator</th>
+                <th class="sortable" (click)="toggleSort('created_at')">Created</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (t of paginatedTransfers; track t.id) {
+                <tr>
+                  <td><strong>{{ t.transfer_number }}</strong></td>
+                  <td>{{ assetLabel(t.asset_id) }}</td>
+                  <td>{{ typeLabel(t.transfer_type) }}</td>
+                  <td>
+                    <div>{{ siteName(t.source_site_id) }}</div>
+                    @if (locationName(t.source_location_id)) {
+                      <small class="sub-text">{{ locationName(t.source_location_id) }}</small>
+                    }
+                  </td>
+                  <td>
+                    <div>{{ siteName(t.destination_site_id) }}</div>
+                    @if (locationName(t.destination_location_id)) {
+                      <small class="sub-text">{{ locationName(t.destination_location_id) }}</small>
+                    }
+                  </td>
+                  <td>
+                    <span class="status-pill pill-{{ t.status }}">
+                      {{ statusLabel(t.status) }}
+                    </span>
+                    @if (t.is_returned_to_source) {
+                      <small class="sub-text">Returned to source</small>
+                    }
+                  </td>
+                  <td>{{ userLabel(t.created_by_id) }}</td>
+                  <td>{{ t.created_at | date: 'mediumDate' }}</td>
+                  <td>
+                    <button type="button" class="secondary small-btn" (click)="selectTransfer.emit(t)">
+                      View Details
+                    </button>
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+
+        <div class="pagination-bar">
+          <span>Showing {{ paginatedTransfers.length }} of {{ filteredTransfers.length }} transfer(s)</span>
+          <div class="pagination-btns">
+            <button type="button" class="secondary small-btn" (click)="prevPage()" [disabled]="currentPage <= 1">Previous</button>
+            <span>Page {{ currentPage }} of {{ totalPages }}</span>
+            <button type="button" class="secondary small-btn" (click)="nextPage()" [disabled]="currentPage >= totalPages">Next</button>
+          </div>
+        </div>
+      }
+    }
+  }
+</div>

@@ -1996,3 +1996,108 @@ class ReturnEligibleAssetItem(BaseModel):
     is_eligible: bool = True
     ineligibility_reason: str | None = None
 
+
+# ---------------------------------------------------------------------------
+# Asset Transfer Schemas
+# ---------------------------------------------------------------------------
+
+class AssetTransferCreate(BaseModel):
+    asset_id: UUID
+    transfer_type: str = Field(pattern=r'^(relocation|inter_site|department_reallocation)$')
+    destination_site_id: UUID
+    destination_location_id: UUID
+    destination_department_id: UUID | None = None
+    destination_cost_center_id: UUID | None = None
+    reason: str = Field(min_length=1)
+
+
+class AssetTransferUpdate(BaseModel):
+    transfer_type: str | None = Field(default=None, pattern=r'^(relocation|inter_site|department_reallocation)$')
+    destination_site_id: UUID | None = None
+    destination_location_id: UUID | None = None
+    destination_department_id: UUID | None = None
+    destination_cost_center_id: UUID | None = None
+    reason: str | None = Field(default=None, min_length=1)
+
+
+class AssetTransferSubmit(BaseModel):
+    notes: str | None = None
+
+
+class AssetTransferApprove(BaseModel):
+    approval_notes: str | None = None
+
+
+class AssetTransferReject(BaseModel):
+    rejection_reason: str = Field(min_length=1)
+
+
+class AssetTransferDispatch(BaseModel):
+    dispatch_notes: str | None = None
+    carrier_reference: str | None = Field(default=None, max_length=120)
+    gate_pass_number: str | None = Field(default=None, max_length=80)
+
+
+class AssetTransferReceive(BaseModel):
+    receipt_notes: str | None = None
+    received_condition: str | None = Field(default=None, max_length=80)
+    is_returned_to_source: bool = False
+
+
+class AssetTransferCancel(BaseModel):
+    cancellation_reason: str = Field(min_length=1)
+
+
+class AssetTransferRead(Record):
+    id: UUID
+    company_id: UUID
+    transfer_number: str
+    transfer_type: str
+    status: str
+    asset_id: UUID
+
+    source_site_id: UUID | None = None
+    source_location_id: UUID | None = None
+    source_department_id: UUID | None = None
+    source_cost_center_id: UUID | None = None
+    source_custodian_id: UUID | None = None
+    source_custodian_name: str | None = None
+    source_status: str
+
+    destination_site_id: UUID
+    destination_location_id: UUID
+    destination_department_id: UUID | None = None
+    destination_cost_center_id: UUID | None = None
+
+    reason: str
+    created_by_id: UUID
+    created_at: datetime
+    updated_at: datetime
+
+    approved_by_id: UUID | None = None
+    approved_at: datetime | None = None
+    approval_notes: str | None = None
+
+    dispatched_by_id: UUID | None = None
+    dispatched_at: datetime | None = None
+    dispatch_notes: str | None = None
+    carrier_reference: str | None = None
+    gate_pass_number: str | None = None
+
+    received_by_id: UUID | None = None
+    received_at: datetime | None = None
+    receipt_notes: str | None = None
+    received_condition: str | None = None
+    is_returned_to_source: bool = False
+
+    rejected_by_id: UUID | None = None
+    rejected_at: datetime | None = None
+    rejection_reason: str | None = None
+
+    cancelled_by_id: UUID | None = None
+    cancelled_at: datetime | None = None
+    cancellation_reason: str | None = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+

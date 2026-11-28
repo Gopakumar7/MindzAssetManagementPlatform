@@ -1,0 +1,181 @@
+<div class="transfer-detail-wrap">
+  <div class="detail-topbar">
+    <button type="button" class="secondary small-btn" (click)="back.emit()">← Back to Transfers</button>
+    <button type="button" class="secondary small-btn" (click)="loadTransfer()" [disabled]="loading">Refresh</button>
+  </div>
+
+  @if (loading) {
+    <div class="loading">Loading transfer details…</div>
+  }
+
+  @if (error) {
+    <div class="notice error" role="alert">{{ error }}</div>
+  }
+
+  @if (actionMessage) {
+    <div class="notice success" role="status">{{ actionMessage }}</div>
+  }
+
+  @if (transfer && !loading) {
+    <header class="detail-header">
+      <div>
+        <p class="eyebrow">Asset Transfer · {{ typeLabel(transfer.transfer_type) }}</p>
+        <h2>
+          {{ transfer.transfer_number }}
+          <span class="status-pill pill-{{ transfer.status }}">{{ statusLabel(transfer.status) }}</span>
+          @if (transfer.is_returned_to_source) {
+            <span class="status-pill pill-returned">Returned to Source</span>
+          }
+        </h2>
+        <p class="meta-line">
+          Asset:
+          <button type="button" class="link-btn" (click)="openAsset.emit(transfer.asset_id)">{{ assetLabel }}</button>
+          · Initiated by <strong>{{ userLabel(transfer.created_by_id) }}</strong>
+          on {{ transfer.created_at | date: 'medium' }}
+        </p>
+      </div>
+
+      <div class="action-bar">
+        @if (canEditDraft) {
+          <button type="button" class="secondary" (click)="showEditModal = true">Edit Draft</button>
+        }
+        @if (canSubmit) {
+          <button type="button" class="primary" (click)="openActionModal('submit')">Submit for Approval</button>
+        }
+        @if (canApproveOrReject) {
+          <button type="button" class="primary" (click)="openActionModal('approve')">Approve</button>
+          <button type="button" class="danger" (click)="openActionModal('reject')">Reject</button>
+        }
+        @if (canDispatch) {
+          <button type="button" class="primary" (click)="openActionModal('dispatch')">Dispatch Asset</button>
+        }
+        @if (canReceiveOrReturn) {
+          <button type="button" class="primary" (click)="openActionModal('receive')">Receive at Destination</button>
+          <button type="button" class="secondary" (click)="openActionModal('return_to_source')">Return to Source</button>
+        }
+        @if (canCancel) {
+          <button type="button" class="danger" (click)="openActionModal('cancel')">Cancel Transfer</button>
+        }
+      </div>
+    </header>
+
+    @if (isSelfDecisionBlocked) {
+      <div class="sod-notice" role="note">
+        <strong>Separation of Duties:</strong> You initiated this transfer, so another authorised manager must approve or reject it.
+      </div>
+    }
+
+    <section class="timeline-card" aria-label="Transfer lifecycle timeline">
+      <h3>Lifecycle Timeline</h3>
+      <ol class="timeline">
+        @for (step of timelineSteps; track step.key) {
+          <li class="timeline-step step-{{ step.state }}">
+            <div class="step-dot"></div>
+            <div class="step-body">
+              <strong>{{ step.label }}</strong>
+              @if (step.timestamp) {
+                <span class="step-meta">{{ step.timestamp | date: 'short' }} · {{ userLabel(step.actorId) }}</span>
+              }
+              @if (step.detail) {
+                <span class="step-detail">{{ step.detail }}</span>
+              }
+            </div>
+          </li>
+        }
+      </ol>
+    </section>
+
+    <div class="comparison-grid">
+      <section class="info-card">
+        <h3>Source Snapshot (Captured at Initiation)</h3>
+        <dl class="kv-list">
+          <dt>Site</dt><dd>{{ siteName(transfer.source_site_id) }}</dd>
+          <dt>Location</dt><dd>{{ locationName(transfer.source_location_id) }}</dd>
+          <dt>Department</dt><dd>{{ departmentName(transfer.source_department_id) }}</dd>
+          <dt>Cost Centre</dt><dd>{{ costCenterName(transfer.source_cost_center_id) }}</dd>
+          <dt>Source Status</dt><dd>{{ transfer.source_status.replace('_', ' ') }}</dd>
+          <dt>Custodian at Initiation</dt><dd>{{ transfer.source_custodian_name || 'Unassigned' }}</dd>
+        </dl>
+      </section>
+
+      <section class="info-card">
+        <h3>Destination</h3>
+        <dl class="kv-list">
+          <dt>Site</dt><dd>{{ siteName(transfer.destination_site_id) }}</dd>
+          <dt>Location</dt><dd>{{ locationName(transfer.destination_location_id) }}</dd>
+          <dt>Department</dt><dd>{{ departmentName(transfer.destination_department_id) }}</dd>
+          <dt>Cost Centre</dt><dd>{{ costCenterName(transfer.destination_cost_center_id) }}</dd>
+          <dt>Reason</dt><dd>{{ transfer.reason }}</dd>
+        </dl>
+      </section>
+    </div>
+
+    <div class="comparison-grid">
+      @if (transfer.approved_at || transfer.rejected_at || transfer.cancelled_at) {
+        <section class="info-card">
+          <h3>Decision & Governance</h3>
+          <dl class="kv-list">
+            @if (transfer.approved_at) {
+              <dt>Approved By</dt><dd>{{ userLabel(transfer.approved_by_id) }} ({{ transfer.approved_at | date: 'medium' }})</dd>
+              <dt>Approval Notes</dt><dd>{{ transfer.approval_notes || '—' }}</dd>
+            }
+            @if (transfer.rejected_at) {
+              <dt>Rejected By</dt><dd>{{ userLabel(transfer.rejected_by_id) }} ({{ transfer.rejected_at | date: 'medium' }})</dd>
+              <dt>Rejection Reason</dt><dd>{{ transfer.rejection_reason }}</dd>
+            }
+            @if (transfer.cancelled_at) {
+              <dt>Cancelled By</dt><dd>{{ userLabel(transfer.cancelled_by_id) }} ({{ transfer.cancelled_at | date: 'medium' }})</dd>
+              <dt>Cancellation Reason</dt><dd>{{ transfer.cancellation_reason }}</dd>
+            }
+          </dl>
+        </section>
+      }
+
+      @if (transfer.dispatched_at || transfer.received_at) {
+        <section class="info-card">
+          <h3>Dispatch & Receipt</h3>
+          <dl class="kv-list">
+            @if (transfer.dispatched_at) {
+              <dt>Dispatched By</dt><dd>{{ userLabel(transfer.dispatched_by_id) }} ({{ transfer.dispatched_at | date: 'medium' }})</dd>
+              <dt>Carrier Reference</dt><dd>{{ transfer.carrier_reference || '—' }}</dd>
+              <dt>Gate Pass</dt><dd>{{ transfer.gate_pass_number || '—' }}</dd>
+              <dt>Dispatch Notes</dt><dd>{{ transfer.dispatch_notes || '—' }}</dd>
+            }
+            @if (transfer.received_at) {
+              <dt>{{ transfer.is_returned_to_source ? 'Returned By' : 'Received By' }}</dt>
+              <dd>{{ userLabel(transfer.received_by_id) }} ({{ transfer.received_at | date: 'medium' }})</dd>
+              <dt>Received Condition</dt><dd>{{ transfer.received_condition || '—' }}</dd>
+              <dt>Receipt Notes</dt><dd>{{ transfer.receipt_notes || '—' }}</dd>
+            }
+          </dl>
+        </section>
+      }
+    </div>
+  }
+
+  @if (activeModalAction && transfer) {
+    <app-asset-transfer-action-modal
+      [companyId]="companyId"
+      [transfer]="transfer"
+      [action]="activeModalAction"
+      [assetLabel]="assetLabel"
+      (completed)="onActionCompleted($event)"
+      (conflict)="onActionConflict()"
+      (close)="activeModalAction = null"
+    ></app-asset-transfer-action-modal>
+  }
+
+  @if (showEditModal && transfer) {
+    <app-asset-transfer-form-modal
+      [companyId]="companyId"
+      [assets]="assets"
+      [sites]="sites"
+      [allLocations]="allLocations"
+      [departments]="departments"
+      [costCenters]="costCenters"
+      [editingTransfer]="transfer"
+      (saved)="onDraftUpdated($event)"
+      (close)="showEditModal = false"
+    ></app-asset-transfer-form-modal>
+  }
+</div>

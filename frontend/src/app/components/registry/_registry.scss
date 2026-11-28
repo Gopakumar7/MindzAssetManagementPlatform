@@ -39,8 +39,11 @@ h3 { margin: 1.5rem 0 0.7rem; font-size: 1rem; }
 .status-pill.pill-partially-reversed { background: #fef3c7; color: #92400e; }
 .status-pill.pill-completed { background: #dcfce7; color: #166534; }
 .status-pill.pill-draft { background: #f1f5f9; color: #475569; }
+.status-pill.pill-pending_approval { background: #fef3c7; color: #92400e; }
 .status-pill.pill-approved { background: #e0f2fe; color: #0369a1; }
 .status-pill.pill-dispatched { background: #ede9fe; color: #6d28d9; }
+.status-pill.pill-rejected { background: #fee2e2; color: #991b1b; }
+.status-pill.pill-returned { background: #ffedd5; color: #9a3412; }
 .status-pill.pill-partially_returned_to_warehouse { background: #fef3c7; color: #92400e; }
 .status-pill.pill-returned_to_warehouse { background: #fef9c3; color: #854d0e; }
 .status-pill.pill-cancelled { background: #fee2e2; color: #991b1b; }
@@ -712,6 +715,11 @@ footer a { color: #1d4ed8; }
   &.status-assigned, &.status-in_progress, &.status-partially_received {
     background: #dbeafe;
     color: #1d4ed8;
+  }
+
+  &.status-in_transit {
+    background: #ede9fe;
+    color: #6d28d9;
   }
 
   &.status-open, &.status-upcoming {

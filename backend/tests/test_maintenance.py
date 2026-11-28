@@ -289,3 +289,26 @@ def test_maintenance_read_only_role_cannot_create_request(client, db_session):
     assert client.get(
         f"{url}/assets/{asset['id']}/service-contracts"
     ).status_code == 200
+
+
+def test_create_maintenance_request_rejects_in_transit_asset(client, db_session):
+    from app.models import Asset
+    company, asset_dict = company_asset(client, 'MNT5')
+    asset_obj = db_session.get(Asset, UUID(asset_dict['id']))
+    asset_obj.status = 'in_transit'
+    db_session.commit()
+
+    base_url = f"/api/v1/companies/{company['id']}"
+    response = client.post(
+        f'{base_url}/maintenance-requests',
+        json={
+            'asset_id': asset_dict['id'],
+            'title': 'Attempt repair while moving',
+            'issue_description': 'Should fail because asset is in_transit',
+            'priority': 'normal',
+            'reported_date': date.today().isoformat(),
+        },
+    )
+    assert response.status_code == 409
+    assert 'in transit' in response.json()['detail'].lower()
+

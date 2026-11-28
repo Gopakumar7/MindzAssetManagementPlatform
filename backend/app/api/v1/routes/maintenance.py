@@ -337,12 +337,16 @@ def create_maintenance_request(
 ):
     get_company(db, company_id, active=True)
     asset = db.scalar(
-        select(Asset).where(Asset.company_id == company_id, Asset.id == payload.asset_id)
+        select(Asset)
+        .where(Asset.company_id == company_id, Asset.id == payload.asset_id)
+        .with_for_update()
     )
     if asset is None:
         raise HTTPException(status_code=404, detail='Asset not found in this company')
     if asset.status == 'reversed':
         raise HTTPException(status_code=409, detail='Reversed assets cannot be submitted for maintenance')
+    if asset.status == 'in_transit':
+        raise HTTPException(status_code=409, detail='Assets currently in transit cannot be submitted for maintenance')
     if payload.assignee_id is not None:
         validate_active_member(db, company_id, payload.assignee_id)
     request = MaintenanceRequest(

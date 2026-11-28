@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from app.api.v1.routes import (
     alerts,
+    asset_transfers,
     assets,
     auth,
     finance,
@@ -22,6 +23,7 @@ router.include_router(auth.router)
 router.include_router(security_admin.router)
 router.include_router(organization.router)
 router.include_router(assets.router)
+router.include_router(asset_transfers.router)
 router.include_router(procurement.router)
 router.include_router(goods_returns.router)
 router.include_router(maintenance.router)

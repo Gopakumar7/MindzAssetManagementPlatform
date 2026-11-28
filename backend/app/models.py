@@ -20,6 +20,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    and_,
     func,
     text,
 )
@@ -224,6 +225,13 @@ class Asset(Base):
     notes: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+    transfers: Mapped[list['AssetTransfer']] = relationship(
+        'AssetTransfer',
+        back_populates='asset',
+        foreign_keys='[AssetTransfer.company_id, AssetTransfer.asset_id]',
+        primaryjoin='and_(Asset.company_id == AssetTransfer.company_id, Asset.id == AssetTransfer.asset_id)',
+        overlaps='company',
+    )
 
 
 class AssetDepartmentUsage(Base):
@@ -327,6 +335,163 @@ class AssetAssignment(Base):
     @property
     def recipient_email(self) -> str:
         return self.recipient.email
+
+
+class AssetTransfer(Base):
+    __tablename__ = 'asset_transfers'
+    __table_args__ = (
+        UniqueConstraint('company_id', 'transfer_number', name='uq_asset_transfers_company_number'),
+        UniqueConstraint('company_id', 'id', name='uq_asset_transfers_company_id'),
+        CheckConstraint(
+            "status IN ('draft', 'pending_approval', 'approved', 'dispatched', 'completed', 'cancelled', 'rejected')",
+            name='ck_asset_transfers_status',
+        ),
+        CheckConstraint(
+            "transfer_type IN ('relocation', 'inter_site', 'department_reallocation')",
+            name='ck_asset_transfers_type',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'asset_id'],
+            ['assets.company_id', 'assets.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_transfers_company_asset',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'source_site_id'],
+            ['sites.company_id', 'sites.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_transfers_source_site',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'source_location_id'],
+            ['locations.company_id', 'locations.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_transfers_source_location',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'source_department_id'],
+            ['departments.company_id', 'departments.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_transfers_source_department',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'source_cost_center_id'],
+            ['cost_centers.company_id', 'cost_centers.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_transfers_source_cost_center',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'destination_site_id'],
+            ['sites.company_id', 'sites.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_transfers_dest_site',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'destination_location_id'],
+            ['locations.company_id', 'locations.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_transfers_dest_location',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'destination_department_id'],
+            ['departments.company_id', 'departments.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_transfers_dest_department',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'destination_cost_center_id'],
+            ['cost_centers.company_id', 'cost_centers.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_transfers_dest_cost_center',
+        ),
+        Index('ix_asset_transfers_company_status', 'company_id', 'status'),
+        Index('ix_asset_transfers_company_asset', 'company_id', 'asset_id'),
+        Index(
+            'uq_asset_active_transfer',
+            'company_id',
+            'asset_id',
+            unique=True,
+            postgresql_where=text("status IN ('draft', 'pending_approval', 'approved', 'dispatched')"),
+            sqlite_where=text("status IN ('draft', 'pending_approval', 'approved', 'dispatched')"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False, index=True)
+    transfer_number: Mapped[str] = mapped_column(String(80), nullable=False)
+    transfer_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default='draft')
+    asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+
+    # Source snapshot fields
+    source_site_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    source_location_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    source_department_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    source_cost_center_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    source_custodian_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    source_custodian_name: Mapped[str | None] = mapped_column(String(160))
+    source_status: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    # Destination target fields
+    destination_site_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    destination_location_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    destination_department_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    destination_cost_center_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+
+    # Workflow tracking fields
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+    approved_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approval_notes: Mapped[str | None] = mapped_column(Text)
+
+    dispatched_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dispatch_notes: Mapped[str | None] = mapped_column(Text)
+    carrier_reference: Mapped[str | None] = mapped_column(String(120))
+    gate_pass_number: Mapped[str | None] = mapped_column(String(80))
+
+    received_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    receipt_notes: Mapped[str | None] = mapped_column(Text)
+    received_condition: Mapped[str | None] = mapped_column(String(80))
+    is_returned_to_source: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    rejected_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rejection_reason: Mapped[str | None] = mapped_column(Text)
+
+    cancelled_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancellation_reason: Mapped[str | None] = mapped_column(Text)
+
+    # Relationships
+    company: Mapped['Company'] = relationship('Company', foreign_keys=[company_id])
+    asset: Mapped['Asset'] = relationship(
+        'Asset',
+        back_populates='transfers',
+        foreign_keys=[company_id, asset_id],
+        primaryjoin='and_(AssetTransfer.company_id == Asset.company_id, AssetTransfer.asset_id == Asset.id)',
+        overlaps='company',
+    )
+    created_by: Mapped['User'] = relationship('User', foreign_keys=[created_by_id])
+    approved_by: Mapped['User | None'] = relationship('User', foreign_keys=[approved_by_id])
+    dispatched_by: Mapped['User | None'] = relationship('User', foreign_keys=[dispatched_by_id])
+    received_by: Mapped['User | None'] = relationship('User', foreign_keys=[received_by_id])
+    rejected_by: Mapped['User | None'] = relationship('User', foreign_keys=[rejected_by_id])
+    cancelled_by: Mapped['User | None'] = relationship('User', foreign_keys=[cancelled_by_id])
+    source_custodian: Mapped['User | None'] = relationship('User', foreign_keys=[source_custodian_id])
+    source_site: Mapped['Site | None'] = relationship('Site', foreign_keys=[company_id, source_site_id], primaryjoin='and_(AssetTransfer.company_id == Site.company_id, AssetTransfer.source_site_id == Site.id)', viewonly=True)
+    source_location: Mapped['Location | None'] = relationship('Location', foreign_keys=[company_id, source_location_id], primaryjoin='and_(AssetTransfer.company_id == Location.company_id, AssetTransfer.source_location_id == Location.id)', viewonly=True)
+    source_department: Mapped['Department | None'] = relationship('Department', foreign_keys=[company_id, source_department_id], primaryjoin='and_(AssetTransfer.company_id == Department.company_id, AssetTransfer.source_department_id == Department.id)', viewonly=True)
+    source_cost_center: Mapped['CostCenter | None'] = relationship('CostCenter', foreign_keys=[company_id, source_cost_center_id], primaryjoin='and_(AssetTransfer.company_id == CostCenter.company_id, AssetTransfer.source_cost_center_id == CostCenter.id)', viewonly=True)
+    destination_site: Mapped['Site'] = relationship('Site', foreign_keys=[company_id, destination_site_id], primaryjoin='and_(AssetTransfer.company_id == Site.company_id, AssetTransfer.destination_site_id == Site.id)', viewonly=True)
+    destination_location: Mapped['Location'] = relationship('Location', foreign_keys=[company_id, destination_location_id], primaryjoin='and_(AssetTransfer.company_id == Location.company_id, AssetTransfer.destination_location_id == Location.id)', viewonly=True)
+    destination_department: Mapped['Department | None'] = relationship('Department', foreign_keys=[company_id, destination_department_id], primaryjoin='and_(AssetTransfer.company_id == Department.company_id, AssetTransfer.destination_department_id == Department.id)', viewonly=True)
+    destination_cost_center: Mapped['CostCenter | None'] = relationship('CostCenter', foreign_keys=[company_id, destination_cost_center_id], primaryjoin='and_(AssetTransfer.company_id == CostCenter.company_id, AssetTransfer.destination_cost_center_id == CostCenter.id)', viewonly=True)
 
 
 class Supplier(Base):
