@@ -101,8 +101,15 @@ def calculate_depreciation_schedule(
     asset_id: UUID,
 ) -> list[DepreciationScheduleItem]:
     """Generates the straight-line monthly depreciation schedule (posted and projected entries)."""
-    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
-    financial = get_or_create_financial(db, company_id, asset)
+    get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    financial = db.scalar(
+        select(AssetFinancial).where(
+            AssetFinancial.company_id == company_id,
+            AssetFinancial.asset_id == asset_id,
+        )
+    )
+    if financial is None:
+        raise HTTPException(status_code=404, detail='Asset financial profile is not configured')
 
     posted_entries = {
         entry.period: entry
@@ -118,10 +125,14 @@ def calculate_depreciation_schedule(
 
     schedule: list[DepreciationScheduleItem] = []
     depreciable_basis = financial.capitalised_cost - financial.residual_value
-    monthly_rate = calculate_monthly_depreciation(
-        financial.capitalised_cost,
-        financial.residual_value,
-        financial.useful_life_months,
+    remaining_pending_months = max(0, financial.useful_life_months - len(posted_entries))
+    remaining_basis_after_posted = max(Decimal('0.00'), depreciable_basis - financial.accumulated_depreciation)
+    prospective_monthly_rate = (
+        (remaining_basis_after_posted / Decimal(remaining_pending_months)).quantize(
+            Decimal('0.01'), rounding=ROUND_HALF_UP
+        )
+        if remaining_pending_months > 0 and remaining_basis_after_posted > Decimal('0.00')
+        else Decimal('0.00')
     )
 
     start_date = financial.depreciation_start_date
@@ -157,11 +168,11 @@ def calculate_depreciation_schedule(
             remaining_basis = depreciable_basis - running_accumulated
             if remaining_basis <= Decimal('0.00'):
                 amount = Decimal('0.00')
-            elif month_index == financial.useful_life_months - 1 or monthly_rate > remaining_basis:
+            elif month_index == financial.useful_life_months - 1 or prospective_monthly_rate >= remaining_basis:
                 # Final month absorbs any rounding residuals
                 amount = remaining_basis
             else:
-                amount = monthly_rate
+                amount = prospective_monthly_rate
 
             running_accumulated += amount
             book_value = financial.capitalised_cost - running_accumulated
@@ -184,18 +195,18 @@ def _calculate_period_depreciation(
     financial: AssetFinancial,
     posted_count: int,
 ) -> tuple[Decimal, Decimal, Decimal]:
-    """Helper calculating (period_amount, accumulated_after, book_value_after)."""
+    """Helper calculating prospective (period_amount, accumulated_after, book_value_after)."""
     depreciable_basis = financial.capitalised_cost - financial.residual_value
     remaining_basis = depreciable_basis - financial.accumulated_depreciation
     if remaining_basis <= Decimal('0.00'):
         return Decimal('0.00'), financial.accumulated_depreciation, financial.current_book_value
 
-    monthly = calculate_monthly_depreciation(
-        financial.capitalised_cost,
-        financial.residual_value,
-        financial.useful_life_months,
-    )
-    is_final_period = (posted_count + 1 >= financial.useful_life_months) or (monthly > remaining_basis)
+    remaining_months = financial.useful_life_months - posted_count
+    if remaining_months <= 0:
+        return Decimal('0.00'), financial.accumulated_depreciation, financial.current_book_value
+
+    monthly = (remaining_basis / Decimal(remaining_months)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    is_final_period = (remaining_months == 1) or (monthly >= remaining_basis)
     period_amount = remaining_basis if is_final_period else monthly
 
     accumulated_after = financial.accumulated_depreciation + period_amount
@@ -254,7 +265,7 @@ def post_single_depreciation(
             detail=f'Cannot post depreciation for period {period} prior to depreciation start date {financial.depreciation_start_date}',
         )
 
-    # Boundary check 2: Disposal cutoff
+    # Boundary check 2: Disposal cutoff (FIN-04: disposed assets cannot receive depreciation in disposal or subsequent periods)
     disposal = db.scalar(
         select(AssetDisposal).where(
             AssetDisposal.company_id == company_id,
@@ -263,11 +274,20 @@ def post_single_depreciation(
     )
     if disposal is not None:
         disposal_period = disposal.disposal_date.strftime('%Y-%m')
-        if period > disposal_period:
+        if period >= disposal_period:
             raise HTTPException(
                 status_code=422,
                 detail=f'Cannot post depreciation for period {period} because the asset was disposed on {disposal.disposal_date}',
             )
+        raise HTTPException(
+            status_code=422,
+            detail=f'Cannot post depreciation for a disposed asset (disposed on {disposal.disposal_date})',
+        )
+    if asset.status == 'disposed' or financial.financial_status == 'disposed':
+        raise HTTPException(
+            status_code=422,
+            detail='Cannot post depreciation for a disposed asset',
+        )
 
     # Boundary check 3: Duplicate posting prevention
     existing = db.scalar(
@@ -404,6 +424,24 @@ def post_batch_depreciation(
         if asset is None:
             continue
 
+        # FIN-04: Exclude reversed and disposed assets from batch depreciation
+        if asset.status == 'reversed':
+            skipped_count += 1
+            skipped_summary.append({
+                'asset_id': str(fin.asset_id),
+                'asset_number': asset.asset_number,
+                'reason': 'asset_reversed',
+            })
+            continue
+        if asset.status == 'disposed':
+            skipped_count += 1
+            skipped_summary.append({
+                'asset_id': str(fin.asset_id),
+                'asset_number': asset.asset_number,
+                'reason': 'asset_disposed',
+            })
+            continue
+
         # Check start date
         if period < fin.depreciation_start_date.strftime('%Y-%m'):
             skipped_count += 1
@@ -414,19 +452,20 @@ def post_batch_depreciation(
             })
             continue
 
-        # Check disposal cutoff
+        # Check disposal cutoff (FIN-04: exclude assets disposed in or prior to period)
         disposal = db.scalar(
             select(AssetDisposal).where(
                 AssetDisposal.company_id == company_id,
                 AssetDisposal.asset_id == fin.asset_id,
             )
         )
-        if disposal is not None and period > disposal.disposal_date.strftime('%Y-%m'):
+        if disposal is not None:
             skipped_count += 1
+            disposal_period = disposal.disposal_date.strftime('%Y-%m')
             skipped_summary.append({
                 'asset_id': str(fin.asset_id),
                 'asset_number': asset.asset_number,
-                'reason': 'disposed_prior_to_period',
+                'reason': 'disposed_in_or_prior_to_period' if period >= disposal_period else 'asset_disposed',
             })
             continue
 
@@ -498,8 +537,7 @@ def post_batch_depreciation(
         total_posted += period_amount
         posted_asset_ids.append(fin.asset_id)
 
-    db.commit()
-
+    # FIN-03: Persist batch audit event atomically inside the same transaction
     record_security_event(
         db,
         action='batch_depreciation_posted',
@@ -514,6 +552,12 @@ def post_batch_depreciation(
             'total_posted': str(total_posted),
         },
     )
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return BatchDepreciationResult(
         period=period,
@@ -714,24 +758,57 @@ def adjust_financial_profile(
         )
     ) or 0
 
+    effective_useful_life = (
+        payload.useful_life_months
+        if payload.useful_life_months is not None
+        else financial.useful_life_months
+    )
+    effective_residual = (
+        payload.residual_value
+        if payload.residual_value is not None
+        else financial.residual_value
+    )
+
+    if effective_useful_life < posted_count:
+        raise HTTPException(
+            status_code=422,
+            detail=f'Useful life ({effective_useful_life} months) cannot be less than already posted periods ({posted_count})',
+        )
+    if effective_residual > financial.current_book_value:
+        raise HTTPException(
+            status_code=422,
+            detail=f'Revised residual value ({effective_residual}) cannot exceed current net book value ({financial.current_book_value})',
+        )
+
+    # FIN-01 boundary: never allow useful_life_months == posted_count while depreciable basis remains
+    remaining_depreciable_basis = financial.current_book_value - effective_residual
+    if effective_useful_life == posted_count and remaining_depreciable_basis > Decimal('0.00'):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f'Cannot set useful life ({effective_useful_life} months) equal to already posted periods ({posted_count}) '
+                f'while depreciable basis remains (current book value {financial.current_book_value} exceeds residual value {effective_residual}). '
+                f'Keep at least {posted_count + 1} months of useful life or revise residual value to {financial.current_book_value}.'
+            ),
+        )
+
     changes = {}
     if payload.useful_life_months is not None:
-        if payload.useful_life_months < posted_count:
-            raise HTTPException(
-                status_code=422,
-                detail=f'Useful life ({payload.useful_life_months} months) cannot be less than already posted periods ({posted_count})',
-            )
         changes['useful_life_months'] = {'old': financial.useful_life_months, 'new': payload.useful_life_months}
         financial.useful_life_months = payload.useful_life_months
 
     if payload.residual_value is not None:
-        if payload.residual_value > financial.current_book_value:
-            raise HTTPException(
-                status_code=422,
-                detail=f'Revised residual value ({payload.residual_value}) cannot exceed current net book value ({financial.current_book_value})',
-            )
         changes['residual_value'] = {'old': str(financial.residual_value), 'new': str(payload.residual_value)}
         financial.residual_value = payload.residual_value
+
+    # FIN-01: Keep financial_status consistent after prospective estimate changes
+    old_status = financial.financial_status
+    if remaining_depreciable_basis <= Decimal('0.00'):
+        financial.financial_status = 'fully_depreciated'
+    else:
+        financial.financial_status = 'active'
+    if financial.financial_status != old_status:
+        changes['financial_status'] = {'old': old_status, 'new': financial.financial_status}
 
     record_security_event(
         db,

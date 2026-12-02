@@ -327,7 +327,17 @@ def edit_asset(company_id: UUID, asset_id: UUID, payload: AssetUpdate, db: Sessi
             status_code=409,
             detail='Reversed assets are protected and cannot be modified or returned to operational stock',
         )
+    if asset.status == 'disposed':
+        raise HTTPException(
+            status_code=409,
+            detail='Disposed assets are protected and cannot be modified through direct asset editing',
+        )
     changes = payload.model_dump(exclude_unset=True)
+    if changes.get('status') == 'disposed':
+        raise HTTPException(
+            status_code=409,
+            detail="Asset status 'disposed' can only be set through the Asset Disposal workflow",
+        )
     if asset.status == 'in_transit':
         blocked = [
             field

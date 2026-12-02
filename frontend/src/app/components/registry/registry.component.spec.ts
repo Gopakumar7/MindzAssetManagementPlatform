@@ -5121,4 +5121,63 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
       expect(component.transferAssetsTotal).toBe(1);
     });
   });
+
+  describe('Phase 0 FIN-02: Financial configuration state & UI', () => {
+    it('treats 404 from getAssetFinancial as unconfigured without surfacing an error and shows Configure Financials', () => {
+      spyOn(component, 'can').and.returnValue(true);
+      component.companyId = 'company-1';
+      component.activeView = 'assets';
+      component.selectedAsset = {
+        id: 'ast-unconfigured',
+        company_id: 'company-1',
+        category_id: 'cat-1',
+        asset_number: 'MZ-000900',
+        serial_number: 'SN-900',
+        manufacturer: 'Dell',
+        model: 'Latitude',
+        acquisition_date: '2026-01-15',
+        acquisition_cost: '100000.00',
+        status: 'in_stock',
+        site_id: null,
+        location_id: null,
+        responsible_department_id: null,
+        cost_center_id: null,
+        custodian_name: null,
+        vendor_reference: null,
+        invoice_reference: null,
+        warranty_start: null,
+        warranty_end: null,
+        notes: null
+      };
+      component.errorMessage = '';
+      registry.getAssetFinancial.and.returnValue(
+        throwError(() => ({ status: 404, error: { detail: 'Asset financial profile is not configured' } }))
+      );
+
+      component.loadAssetFinancial('ast-unconfigured');
+      fixture.detectChanges();
+
+      expect(component.activeAssetFinancial).toBeUndefined();
+      expect(component.financialLoading).toBeFalse();
+      expect(component.errorMessage).toBe('');
+      const el: HTMLElement = fixture.nativeElement;
+      const buttons = Array.from(el.querySelectorAll('.financial-section button')).map((b) => b.textContent?.trim());
+      expect(buttons).toContain('Configure Financials');
+      expect(buttons).not.toContain('Adjust Profile');
+    });
+
+    it('surfaces non-404 errors from getAssetFinancial', () => {
+      spyOn(component, 'can').and.returnValue(true);
+      component.companyId = 'company-1';
+      component.errorMessage = '';
+      registry.getAssetFinancial.and.returnValue(
+        throwError(() => ({ status: 500, error: { detail: 'Internal server error' } }))
+      );
+
+      component.loadAssetFinancial('ast-err');
+
+      expect(component.activeAssetFinancial).toBeUndefined();
+      expect(component.errorMessage).toContain('Internal server error');
+    });
+  });
 });

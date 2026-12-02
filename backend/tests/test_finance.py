@@ -50,15 +50,11 @@ def test_financial_profile_configuration_and_validation(client):
     assert asset_res.status_code == 201
     asset_id = asset_res.json()['id']
 
-    # Auto-derive default financial profile
-    get_res = client.get(f'/api/v1/companies/{company_id}/assets/{asset_id}/financial')
-    assert get_res.status_code == 200
-    fin_data = get_res.json()
-    assert Decimal(str(fin_data['capitalised_cost'])) == Decimal('2400.00')
-    assert fin_data['depreciation_start_date'] == '2026-01-15'
-    assert fin_data['financial_status'] == 'active'
-    assert Decimal(str(fin_data['current_book_value'])) == Decimal('2400.00')
-    assert Decimal(str(fin_data['accumulated_depreciation'])) == Decimal('0.00')
+    # FIN-02: Unconfigured asset must return 404 without silently creating a transient profile
+    get_unconfigured = client.get(f'/api/v1/companies/{company_id}/assets/{asset_id}/financial')
+    assert get_unconfigured.status_code == 404
+    sched_unconfigured = client.get(f'/api/v1/companies/{company_id}/assets/{asset_id}/depreciation-schedule')
+    assert sched_unconfigured.status_code == 404
 
     # Validation: residual value cannot exceed capitalised cost
     bad_res = client.put(
@@ -116,12 +112,9 @@ def test_financial_currency_defaults_to_inr_and_preserves_numeric_amounts(client
     assert asset_res.status_code == 201
     asset_id = asset_res.json()['id']
 
-    # 1. Verify auto-derived financial profile defaults to INR
+    # 1. FIN-02: Unconfigured asset returns 404 (no silent transient profile creation)
     fin_res = client.get(f'/api/v1/companies/{company_id}/assets/{asset_id}/financial')
-    assert fin_res.status_code == 200
-    fin_data = fin_res.json()
-    assert fin_data['currency'] == 'INR'
-    assert Decimal(str(fin_data['capitalised_cost'])) == Decimal('150000.50')
+    assert fin_res.status_code == 404
 
     # 2. Verify explicit put without currency retains default INR and preserves exact amount
     put_res = client.put(
@@ -593,3 +586,405 @@ def test_concurrent_depreciation_postings_prevent_duplicates(client):
     entries = entries_res.json()
     assert len(entries) == 1
     assert Decimal(str(entries[0]['depreciation_amount'])) == Decimal('100.00')
+
+
+def test_fin01_prospective_adjustment_recalculates_future_depreciation_and_status(client):
+    """FIN-01: Prospective adjustments recalculate strictly from remaining NBV / remaining life and update financial_status."""
+    company_id, category_id = _setup_company_and_category(client, 'FIN01-CO')
+    asset_res = client.post(
+        f'/api/v1/companies/{company_id}/assets',
+        json={'category_id': category_id, 'model': 'CNC Machine', 'acquisition_date': '2024-04-01', 'acquisition_cost': 120000.00},
+    )
+    asset_id = asset_res.json()['id']
+
+    cfg = client.put(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}/financial',
+        json={
+            'capitalised_cost': 120000.00,
+            'useful_life_months': 60,
+            'residual_value': 12000.00,
+            'depreciation_start_date': '2024-04-01',
+        },
+    )
+    assert cfg.status_code == 200
+
+    # Post 24 months (2024-04 through 2026-03) at 1800.00/mo -> accum=43200.00, NBV=76800.00
+    for idx in range(24):
+        y = 2024 + (3 + idx) // 12
+        m = ((3 + idx) % 12) + 1
+        res = client.post(
+            f'/api/v1/companies/{company_id}/assets/{asset_id}/depreciation-entries',
+            json={'period': f'{y:04d}-{m:02d}'},
+        )
+        assert res.status_code == 201
+        assert Decimal(str(res.json()['depreciation_amount'])) == Decimal('1800.00')
+
+    # Extend total useful life from 60 -> 72 months (remaining life = 48 months)
+    # Remaining depreciable = 76800 - 12000 = 64800 -> prospective monthly = 64800 / 48 = 1350.00
+    adj = client.post(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}/financial/adjust',
+        json={'useful_life_months': 72, 'notes': 'Extended remaining useful life to 48 months'},
+    )
+    assert adj.status_code == 200
+    assert adj.json()['financial_status'] == 'active'
+
+    # Schedule must project 1350.00 for pending months and preserve 1800.00 for posted months
+    sched = client.get(f'/api/v1/companies/{company_id}/assets/{asset_id}/depreciation-schedule').json()
+    assert len(sched) == 72
+    assert Decimal(str(sched[0]['depreciation_amount'])) == Decimal('1800.00')
+    assert sched[0]['status'] == 'posted'
+    assert Decimal(str(sched[24]['depreciation_amount'])) == Decimal('1350.00')
+    assert sched[24]['status'] == 'pending'
+    assert Decimal(str(sched[-1]['book_value'])) == Decimal('12000.00')
+
+    # Post month 25 (2026-04) -> must post 1350.00 (NOT 1500.00)
+    p25 = client.post(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}/depreciation-entries',
+        json={'period': '2026-04'},
+    )
+    assert p25.status_code == 201
+    assert Decimal(str(p25.json()['depreciation_amount'])) == Decimal('1350.00')
+    assert Decimal(str(p25.json()['book_value_after'])) == Decimal('75450.00')
+
+    # Raising residual value to current NBV (75450.00) must flip financial_status -> fully_depreciated
+    adj_full = client.post(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}/financial/adjust',
+        json={'residual_value': 75450.00, 'notes': 'Residual equals NBV'},
+    )
+    assert adj_full.status_code == 200
+    assert adj_full.json()['financial_status'] == 'fully_depreciated'
+
+    # Lowering residual value below NBV must flip financial_status back -> active
+    adj_reactivate = client.post(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}/financial/adjust',
+        json={'residual_value': 50000.00, 'notes': 'Revised residual downward'},
+    )
+    assert adj_reactivate.status_code == 200
+    assert adj_reactivate.json()['financial_status'] == 'active'
+
+
+def test_fin03_batch_depreciation_audit_atomicity(client, db_session, monkeypatch):
+    """FIN-03: Batch audit event commits atomically with entries and rolls back on failure."""
+    company_id, category_id = _setup_company_and_category(client, 'FIN03-CO')
+    asset_res = client.post(
+        f'/api/v1/companies/{company_id}/assets',
+        json={'category_id': category_id, 'model': 'Audit Test Asset', 'acquisition_date': '2026-01-01', 'acquisition_cost': 1200.00},
+    )
+    asset_id = asset_res.json()['id']
+    client.put(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}/financial',
+        json={'capitalised_cost': 1200.00, 'useful_life_months': 12, 'residual_value': 0.00, 'depreciation_start_date': '2026-01-01'},
+    )
+
+    # 1. Successful batch must persist batch_depreciation_posted audit event
+    batch_res = client.post(
+        f'/api/v1/companies/{company_id}/depreciation-entries/batch',
+        json={'period': '2026-01', 'notes': 'Jan batch'},
+    )
+    assert batch_res.status_code == 200
+    db_session.expire_all()
+    audit_events = db_session.scalars(
+        select(AuditEvent).where(
+            AuditEvent.company_id == UUID(company_id),
+            AuditEvent.action == 'batch_depreciation_posted',
+        )
+    ).all()
+    assert len(audit_events) == 1
+    assert audit_events[0].changes['period'] == '2026-01'
+    assert audit_events[0].changes['posted_count'] == 1
+
+    # 2. Simulated commit failure on 2026-02 must roll back both entries and audit event
+    from sqlalchemy.orm import Session as OrmSession
+
+    orig_commit = OrmSession.commit
+
+    def failing_commit(self):
+        raise RuntimeError('Simulated DB commit failure')
+
+    monkeypatch.setattr(OrmSession, 'commit', failing_commit)
+    with pytest.raises(RuntimeError, match='Simulated DB commit failure'):
+        client.post(
+            f'/api/v1/companies/{company_id}/depreciation-entries/batch',
+            json={'period': '2026-02', 'notes': 'Should roll back'},
+        )
+    monkeypatch.setattr(OrmSession, 'commit', orig_commit)
+
+    db_session.expire_all()
+    feb_entries = db_session.scalars(
+        select(AssetDepreciationEntry).where(
+            AssetDepreciationEntry.company_id == UUID(company_id),
+            AssetDepreciationEntry.period == '2026-02',
+        )
+    ).all()
+    assert len(feb_entries) == 0
+    all_batch_audits = db_session.scalars(
+        select(AuditEvent).where(
+            AuditEvent.company_id == UUID(company_id),
+            AuditEvent.action == 'batch_depreciation_posted',
+        )
+    ).all()
+    assert len(all_batch_audits) == 1  # Still only 2026-01
+
+
+def test_fin04_disposed_and_reversed_assets_excluded_from_depreciation(client, db_session):
+    """FIN-04: Disposed assets (same or later period) and reversed assets are excluded from depreciation."""
+    company_id, category_id = _setup_company_and_category(client, 'FIN04-CO')
+
+    def _create_configured(model_name):
+        a = client.post(
+            f'/api/v1/companies/{company_id}/assets',
+            json={'category_id': category_id, 'model': model_name, 'acquisition_date': '2026-01-01', 'acquisition_cost': 1200.00},
+        ).json()
+        client.put(
+            f'/api/v1/companies/{company_id}/assets/{a["id"]}/financial',
+            json={'capitalised_cost': 1200.00, 'useful_life_months': 12, 'residual_value': 0.00, 'depreciation_start_date': '2026-01-01'},
+        )
+        return a['id']
+
+    active_id = _create_configured('Active Asset')
+    disposed_id = _create_configured('Disposed Asset')
+    reversed_id = _create_configured('Reversed Asset')
+
+    # Dispose disposed_id on 2026-02-15
+    disp = client.post(
+        f'/api/v1/companies/{company_id}/assets/{disposed_id}/dispose',
+        json={'disposal_date': '2026-02-15', 'disposal_reason': 'sale', 'disposal_method': 'direct_sale', 'sale_proceeds': 1000.00},
+    )
+    assert disp.status_code == 201
+
+    # Single posting in disposal period (2026-02) and subsequent period (2026-03) must be rejected
+    assert client.post(
+        f'/api/v1/companies/{company_id}/assets/{disposed_id}/depreciation-entries',
+        json={'period': '2026-02'},
+    ).status_code == 422
+    assert client.post(
+        f'/api/v1/companies/{company_id}/assets/{disposed_id}/depreciation-entries',
+        json={'period': '2026-03'},
+    ).status_code == 422
+
+    # Mark reversed_id as reversed in DB while financial_status is still active
+    rev_asset = db_session.get(Asset, UUID(reversed_id))
+    rev_asset.status = 'reversed'
+    db_session.commit()
+
+    # Batch run for 2026-02 must post ONLY active_id and skip reversed_id
+    batch = client.post(
+        f'/api/v1/companies/{company_id}/depreciation-entries/batch',
+        json={'period': '2026-02'},
+    )
+    assert batch.status_code == 200
+    data = batch.json()
+    assert data['posted_count'] == 1
+    assert data['posted_asset_ids'] == [active_id]
+    assert any(s['asset_id'] == reversed_id and s['reason'] == 'asset_reversed' for s in data['skipped'])
+
+
+def test_fin05_direct_patch_cannot_set_or_modify_disposed_status(client):
+    """FIN-05: Direct PATCH cannot set status to 'disposed' or modify an already-disposed asset."""
+    company_id, category_id = _setup_company_and_category(client, 'FIN05-CO')
+    asset_id = client.post(
+        f'/api/v1/companies/{company_id}/assets',
+        json={'category_id': category_id, 'model': 'Guard Test Asset', 'acquisition_date': '2026-01-01', 'acquisition_cost': 1000.00},
+    ).json()['id']
+
+    # Direct PATCH to 'disposed' must be rejected with 409
+    bypass = client.patch(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}',
+        json={'status': 'disposed'},
+    )
+    assert bypass.status_code == 409
+    assert 'Asset Disposal workflow' in bypass.json()['detail']
+
+    # Legitimate status update still succeeds
+    legit = client.patch(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}',
+        json={'status': 'maintenance'},
+    )
+    assert legit.status_code == 200
+    assert legit.json()['status'] == 'maintenance'
+
+    # Dispose via designated workflow
+    client.put(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}/financial',
+        json={'capitalised_cost': 1000.00, 'useful_life_months': 10, 'residual_value': 0.00, 'depreciation_start_date': '2026-01-01'},
+    )
+    disp = client.post(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}/dispose',
+        json={'disposal_date': '2026-02-01', 'disposal_reason': 'scrap', 'disposal_method': 'recycled', 'sale_proceeds': 0.00},
+    )
+    assert disp.status_code == 201
+
+    # Direct PATCH on an already-disposed asset must be rejected with 409
+    post_disp_patch = client.patch(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}',
+        json={'notes': 'Trying to mutate disposed asset'},
+    )
+    assert post_disp_patch.status_code == 409
+    assert 'Disposed assets are protected' in post_disp_patch.json()['detail']
+
+
+def test_fin01_useful_life_boundary_with_remaining_depreciable_basis(client):
+    """FIN-01 hardening: reject useful_life_months == posted_count when depreciable basis remains."""
+    company_id, category_id = _setup_company_and_category(client, 'FIN01-BND')
+
+    def _make_asset_with_3_posted(model_name):
+        aid = client.post(
+            f'/api/v1/companies/{company_id}/assets',
+            json={'category_id': category_id, 'model': model_name, 'acquisition_date': '2026-01-01', 'acquisition_cost': 10000.00},
+        ).json()['id']
+        client.put(
+            f'/api/v1/companies/{company_id}/assets/{aid}/financial',
+            json={'capitalised_cost': 10000.00, 'useful_life_months': 10, 'residual_value': 1000.00, 'depreciation_start_date': '2026-01-01'},
+        )
+        for period in ('2026-01', '2026-02', '2026-03'):
+            res = client.post(f'/api/v1/companies/{company_id}/assets/{aid}/depreciation-entries', json={'period': period})
+            assert res.status_code == 201
+        return aid
+
+    # Asset A: 3 posted (accum=2700, NBV=7300, residual=1000 -> remaining basis=6300)
+    a_id = _make_asset_with_3_posted('Boundary Asset A')
+
+    # Reject useful_life_months == posted_count (3) while depreciable basis remains
+    reject_eq = client.post(
+        f'/api/v1/companies/{company_id}/assets/{a_id}/financial/adjust',
+        json={'useful_life_months': 3, 'notes': 'Should be rejected'},
+    )
+    assert reject_eq.status_code == 422
+    assert 'depreciable basis remains' in reject_eq.json()['detail']
+
+    # Asset remains active, life unchanged (10), historical entries untouched
+    fin_a = client.get(f'/api/v1/companies/{company_id}/assets/{a_id}/financial').json()
+    assert fin_a['financial_status'] == 'active'
+    assert fin_a['useful_life_months'] == 10
+    assert Decimal(str(fin_a['current_book_value'])) == Decimal('7300.00')
+
+    # Adjacent case: useful_life_months < posted_count (2) rejected
+    assert client.post(
+        f'/api/v1/companies/{company_id}/assets/{a_id}/financial/adjust',
+        json={'useful_life_months': 2},
+    ).status_code == 422
+
+    # Adjacent case: useful_life_months == posted_count + 1 (4) succeeds and absorbs remaining 6300 in month 4
+    ok_next = client.post(
+        f'/api/v1/companies/{company_id}/assets/{a_id}/financial/adjust',
+        json={'useful_life_months': 4, 'notes': 'One remaining month'},
+    )
+    assert ok_next.status_code == 200
+    assert ok_next.json()['financial_status'] == 'active'
+    p4 = client.post(
+        f'/api/v1/companies/{company_id}/assets/{a_id}/depreciation-entries',
+        json={'period': '2026-04'},
+    )
+    assert p4.status_code == 201
+    assert Decimal(str(p4.json()['depreciation_amount'])) == Decimal('6300.00')
+    assert Decimal(str(p4.json()['book_value_after'])) == Decimal('1000.00')
+
+    # Asset B: setting useful_life_months == posted_count (3) AND residual_value == current NBV (7300) is valid
+    b_id = _make_asset_with_3_posted('Boundary Asset B')
+    ok_zero_basis = client.post(
+        f'/api/v1/companies/{company_id}/assets/{b_id}/financial/adjust',
+        json={'useful_life_months': 3, 'residual_value': 7300.00, 'notes': 'Residual equals NBV at period 3'},
+    )
+    assert ok_zero_basis.status_code == 200
+    assert ok_zero_basis.json()['financial_status'] == 'fully_depreciated'
+
+    # Adjacent case: lowering residual on asset B without extending useful_life_months (> 3) must be rejected
+    reject_lower_res = client.post(
+        f'/api/v1/companies/{company_id}/assets/{b_id}/financial/adjust',
+        json={'residual_value': 5000.00},
+    )
+    assert reject_lower_res.status_code == 422
+    assert 'depreciable basis remains' in reject_lower_res.json()['detail']
+
+    # Lowering residual AND extending useful_life_months > posted_count succeeds and reactivates asset
+    ok_reactivate = client.post(
+        f'/api/v1/companies/{company_id}/assets/{b_id}/financial/adjust',
+        json={'useful_life_months': 5, 'residual_value': 5000.00},
+    )
+    assert ok_reactivate.status_code == 200
+    assert ok_reactivate.json()['financial_status'] == 'active'
+
+
+def test_fin02_concurrent_initial_configuration_handles_uniqueness_conflict(client, db_session, monkeypatch):
+    """FIN-02 hardening: uniqueness conflict on initial PUT /financial rolls back cleanly and returns 409."""
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import Session as OrmSession
+
+    company_id, category_id = _setup_company_and_category(client, 'FIN02-RACE')
+    asset_id = client.post(
+        f'/api/v1/companies/{company_id}/assets',
+        json={'category_id': category_id, 'model': 'Race Config Asset', 'acquisition_date': '2026-01-01', 'acquisition_cost': 2500.00},
+    ).json()['id']
+
+    orig_commit = OrmSession.commit
+
+    def conflicting_commit(self):
+        raise IntegrityError('INSERT INTO asset_financials', {}, Exception('uq_asset_financials_company_asset'))
+
+    monkeypatch.setattr(OrmSession, 'commit', conflicting_commit)
+    res = client.put(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}/financial',
+        json={'capitalised_cost': 2500.00, 'useful_life_months': 24, 'residual_value': 0.00, 'depreciation_start_date': '2026-01-01'},
+    )
+    monkeypatch.setattr(OrmSession, 'commit', orig_commit)
+
+    assert res.status_code == 409
+    assert 'concurrently configured' in res.json()['detail']
+
+    # Verify rollback left no corrupt/duplicate rows and subsequent configuration succeeds cleanly
+    db_session.expire_all()
+    rows = db_session.scalars(
+        select(AssetFinancial).where(
+            AssetFinancial.company_id == UUID(company_id),
+            AssetFinancial.asset_id == UUID(asset_id),
+        )
+    ).all()
+    assert len(rows) == 0
+
+    ok_res = client.put(
+        f'/api/v1/companies/{company_id}/assets/{asset_id}/financial',
+        json={'capitalised_cost': 2500.00, 'useful_life_months': 24, 'residual_value': 0.00, 'depreciation_start_date': '2026-01-01'},
+    )
+    assert ok_res.status_code == 200
+
+
+@pytest.mark.skipif(not os.getenv('TEST_DATABASE_URL'), reason='set TEST_DATABASE_URL to run PostgreSQL concurrency integration')
+def test_fin02_postgres_concurrent_initial_configuration_no_duplicates(client, db_session):
+    """FIN-02 PG16 concurrency: simultaneous initial PUT /financial requests never 500 or create duplicates."""
+    company_id, category_id = _setup_company_and_category(client, 'FIN02-PG')
+    asset_id = client.post(
+        f'/api/v1/companies/{company_id}/assets',
+        json={'category_id': category_id, 'model': 'PG Concurrent Config', 'acquisition_date': '2026-01-01', 'acquisition_cost': 5000.00},
+    ).json()['id']
+
+    url = f'/api/v1/companies/{company_id}/assets/{asset_id}/financial'
+    payload = {
+        'capitalised_cost': 5000.00,
+        'useful_life_months': 24,
+        'residual_value': 500.00,
+        'depreciation_start_date': '2026-01-01',
+    }
+    cookies = dict(client.cookies)
+    headers = dict(client.headers)
+
+    def put_financial():
+        from fastapi.testclient import TestClient
+        with TestClient(client.app, cookies=cookies, headers=headers) as tc:
+            return tc.put(url, json=payload)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+        futures = [executor.submit(put_financial) for _ in range(5)]
+        responses = [f.result() for f in futures]
+
+    status_codes = [r.status_code for r in responses]
+    assert all(code in (200, 409) for code in status_codes), f'Unexpected status codes: {status_codes}'
+    assert status_codes.count(200) >= 1
+
+    db_session.expire_all()
+    rows = db_session.scalars(
+        select(AssetFinancial).where(
+            AssetFinancial.company_id == UUID(company_id),
+            AssetFinancial.asset_id == UUID(asset_id),
+        )
+    ).all()
+    assert len(rows) == 1

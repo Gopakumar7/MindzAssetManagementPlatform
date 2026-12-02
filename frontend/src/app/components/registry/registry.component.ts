@@ -3740,12 +3740,15 @@ export class RegistryComponent implements OnInit, OnDestroy {
         }
         this.changeDetector.markForCheck();
       },
-      error: () => {
+      error: (err) => {
         this.financialLoading = false;
         this.activeAssetFinancial = undefined;
         this.activeAssetSchedule = [];
         this.activeAssetDeprecEntries = [];
         this.activeAssetDisposal = undefined;
+        if (err?.status !== 404) {
+          this.fail(err);
+        }
         this.changeDetector.markForCheck();
       }
     });

@@ -2,6 +2,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -50,7 +51,15 @@ def get_asset_financial(
 ):
     get_company(db, company_id)
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
-    return get_or_create_financial(db, company_id, asset)
+    financial = db.scalar(
+        select(AssetFinancial).where(
+            AssetFinancial.company_id == company_id,
+            AssetFinancial.asset_id == asset.id,
+        )
+    )
+    if financial is None:
+        raise HTTPException(status_code=404, detail='Asset financial profile is not configured')
+    return financial
 
 
 @router.put(
@@ -66,7 +75,13 @@ def configure_asset_financial(
     actor: CurrentActor = Depends(require_permission('finance.manage')),
 ):
     get_company(db, company_id, active=True)
-    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    asset = db.scalar(
+        select(Asset)
+        .where(Asset.company_id == company_id, Asset.id == asset_id)
+        .with_for_update()
+    )
+    if asset is None:
+        raise HTTPException(status_code=404, detail='Asset not found')
     existing = db.scalar(
         select(AssetFinancial).where(
             AssetFinancial.company_id == company_id,
@@ -74,10 +89,17 @@ def configure_asset_financial(
         )
     )
     if existing is None:
-        financial = get_or_create_financial(db, company_id, asset, defaults=payload)
-        db.commit()
-        db.refresh(financial)
-        return financial
+        try:
+            financial = get_or_create_financial(db, company_id, asset, defaults=payload)
+            db.commit()
+            db.refresh(financial)
+            return financial
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail='Asset financial profile was concurrently configured; refresh and retry',
+            ) from exc
     else:
         update_payload = AssetFinancialUpdate(**payload.model_dump())
         return update_financial_profile(db, company_id, asset_id, update_payload, actor.user.id)
