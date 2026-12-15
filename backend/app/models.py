@@ -1384,6 +1384,7 @@ class CompanyMembership(Base):
     __tablename__ = 'company_memberships'
     __table_args__ = (
         UniqueConstraint('company_id', 'user_id', name='uq_company_memberships_company_user'),
+        UniqueConstraint('company_id', 'id', name='uq_company_memberships_company_id_id'),
         CheckConstraint("status IN ('pending', 'active', 'revoked')", name='ck_company_memberships_status'),
     )
 
@@ -1402,16 +1403,23 @@ class CompanyMembershipScope(Base):
     __table_args__ = (
         UniqueConstraint('membership_id', 'site_id', name='uq_membership_scopes_membership_site'),
         ForeignKeyConstraint(
+            ['company_id', 'membership_id'],
+            ['company_memberships.company_id', 'company_memberships.id'],
+            ondelete='CASCADE',
+            name='fk_membership_scopes_company_membership',
+        ),
+        ForeignKeyConstraint(
             ['company_id', 'site_id'],
             ['sites.company_id', 'sites.id'],
             ondelete='RESTRICT',
             name='fk_membership_scopes_company_site',
         ),
+        Index('ix_company_membership_scopes_company_membership', 'company_id', 'membership_id'),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False, index=True)
-    membership_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('company_memberships.id', ondelete='CASCADE'), nullable=False, index=True)
+    membership_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
     site_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

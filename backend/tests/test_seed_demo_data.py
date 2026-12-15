@@ -39,6 +39,7 @@ from app.models import (
     VerificationObservation,
 )
 from app.api.v1.routes.reports import get_dashboard, get_financial_dashboard_metrics
+from app.security import CurrentActor
 
 
 def _setup_target_company(db_session, code: str = 'TEST-SEED-CO') -> Company:
@@ -536,7 +537,10 @@ def test_seed_demo_data_dashboard_queries(db_session):
     assert summary.total_created > 0
 
     # 1. Executive General Dashboard
-    dash = get_dashboard(company_id=company.id, db=db_session)
+    admin_user = db_session.scalar(select(User).where(User.email == 'test-admin@example.invalid'))
+    assert admin_user is not None
+    admin_actor = CurrentActor(user=admin_user, session=None)  # type: ignore[arg-type]
+    dash = get_dashboard(company_id=company.id, actor=admin_actor, db=db_session)
     assert dash.total_assets >= 15
     assert set(dash.assets_by_status.keys()).issuperset({'in_stock', 'assigned', 'maintenance', 'disposed'})
     assert len(dash.assets_by_category) >= 4
@@ -552,7 +556,7 @@ def test_seed_demo_data_dashboard_queries(db_session):
     assert len(dash.recent_activity) >= 3
 
     # 2. Executive Financial Dashboard
-    fin_dash = get_financial_dashboard_metrics(company_id=company.id, db=db_session)
+    fin_dash = get_financial_dashboard_metrics(company_id=company.id, actor=admin_actor, db=db_session)
     assert fin_dash.total_capitalised_cost > Decimal('0.00')
     assert fin_dash.total_accumulated_depreciation > Decimal('0.00')
     assert fin_dash.total_net_book_value > Decimal('0.00')

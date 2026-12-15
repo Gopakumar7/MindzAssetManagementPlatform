@@ -81,7 +81,7 @@ def _apply_member_site_scopes(
     membership: CompanyMembership,
     site_ids: list[UUID],
     actor: CurrentActor,
-) -> list[UUID]:
+) -> tuple[list[UUID], list[UUID]]:
     unique_ids = list(dict.fromkeys(site_ids))
     actor_scope = get_actor_site_scope(db, actor.user.id, company_id)
     if actor_scope is not None:
@@ -101,15 +101,25 @@ def _apply_member_site_scopes(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail='One or more site_ids do not belong to this company',
             )
-    db.execute(
-        delete(CompanyMembershipScope).where(
+    existing_rows = db.scalars(
+        select(CompanyMembershipScope).where(
             CompanyMembershipScope.company_id == company_id,
             CompanyMembershipScope.membership_id == membership.id,
         )
-    )
+    ).all()
+    existing_by_site = {row.site_id: row for row in existing_rows}
+    previous_ids = sorted(existing_by_site.keys(), key=str)
+    target_set = set(unique_ids)
+
+    for site_id, row in existing_by_site.items():
+        if site_id not in target_set:
+            db.delete(row)
+
     for sid in unique_ids:
-        db.add(CompanyMembershipScope(company_id=company_id, membership_id=membership.id, site_id=sid))
-    return sorted(unique_ids, key=str)
+        if sid not in existing_by_site:
+            db.add(CompanyMembershipScope(company_id=company_id, membership_id=membership.id, site_id=sid))
+
+    return previous_ids, sorted(unique_ids, key=str)
 
 
 @router.get('/companies/{company_id}/members', response_model=list[MemberRead])
@@ -245,8 +255,16 @@ def update_member(
             )
         ).all():
             invitation.revoked_at = now
+    event_changes = {
+        k: ([str(v) for v in val] if k == 'allowed_site_ids' and val is not None else val)
+        for k, val in changes.items()
+    }
     if 'allowed_site_ids' in changes and changes['allowed_site_ids'] is not None:
-        _apply_member_site_scopes(db, company_id, membership, changes['allowed_site_ids'], actor)
+        previous_sites, updated_sites = _apply_member_site_scopes(
+            db, company_id, membership, changes['allowed_site_ids'], actor
+        )
+        event_changes['previous_site_ids'] = [str(s) for s in previous_sites]
+        event_changes['allowed_site_ids'] = [str(s) for s in updated_sites]
     record_security_event(
         db,
         action='security.member.updated',
@@ -255,7 +273,7 @@ def update_member(
         actor_id=actor.user.id,
         company_id=company_id,
         outcome='success',
-        changes={k: ([str(v) for v in val] if k == 'allowed_site_ids' and val is not None else val) for k, val in changes.items()},
+        changes=event_changes,
     )
     db.commit()
     user = db.get(User, membership.user_id)
@@ -290,18 +308,23 @@ def set_member_site_scopes(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Membership not found')
     if membership.user_id == actor.user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='You cannot change your own membership')
-    previous_sites = [str(s) for s in _member_site_ids(db, company_id, membership.id)]
-    updated_sites = _apply_member_site_scopes(db, company_id, membership, payload.site_ids, actor)
-    record_security_event(
-        db,
-        action='security.member.site_scope_updated',
-        entity_type='CompanyMembership',
-        entity_id=str(membership.id),
-        actor_id=actor.user.id,
-        company_id=company_id,
-        outcome='success',
-        changes={'previous_site_ids': previous_sites, 'allowed_site_ids': [str(s) for s in updated_sites]},
+    previous_sites, updated_sites = _apply_member_site_scopes(
+        db, company_id, membership, payload.site_ids, actor
     )
+    if previous_sites != updated_sites:
+        record_security_event(
+            db,
+            action='security.member.site_scope_updated',
+            entity_type='CompanyMembership',
+            entity_id=str(membership.id),
+            actor_id=actor.user.id,
+            company_id=company_id,
+            outcome='success',
+            changes={
+                'previous_site_ids': [str(s) for s in previous_sites],
+                'allowed_site_ids': [str(s) for s in updated_sites],
+            },
+        )
     db.commit()
     user = db.get(User, membership.user_id)
     role = db.get(Role, membership.role_id)

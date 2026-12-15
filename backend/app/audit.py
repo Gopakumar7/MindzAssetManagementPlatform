@@ -109,20 +109,20 @@ _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
         'company_id', 'transfer_number', 'asset_id', 'transfer_type', 'status',
         'source_site_id', 'source_location_id', 'source_department_id',
         'destination_site_id', 'destination_location_id', 'destination_department_id',
-        'requested_by_id', 'approved_by_id', 'dispatched_by_id', 'received_by_id', 'cancelled_by_id',
+        'created_by_id', 'approved_by_id', 'dispatched_by_id', 'received_by_id', 'cancelled_by_id',
     ),
     PreventiveMaintenancePlan: (
-        'company_id', 'plan_reference', 'title', 'pm_type', 'status',
+        'company_id', 'plan_reference', 'title', 'maintenance_type', 'status',
         'recurrence_type', 'interval_days', 'effective_start_date', 'effective_end_date',
     ),
     PreventiveMaintenanceSchedule: (
-        'company_id', 'plan_id', 'asset_id', 'scheduled_date', 'status', 'maintenance_request_id',
+        'company_id', 'plan_id', 'asset_id', 'scheduled_date', 'status', 'work_order_id',
     ),
     GoodsReceiptReversal: (
-        'company_id', 'goods_receipt_id', 'purchase_order_id', 'reversal_number', 'reason', 'reversed_by_id',
+        'company_id', 'goods_receipt_id', 'purchase_order_id', 'reversal_reference', 'reason', 'reversed_by_id',
     ),
     GoodsReturn: (
-        'company_id', 'return_number', 'goods_receipt_id', 'purchase_order_id', 'supplier_id', 'status', 'reason',
+        'company_id', 'return_number', 'original_goods_receipt_id', 'purchase_order_id', 'supplier_id', 'status', 'return_reason',
     ),
     SystemRoleAssignment: ('user_id', 'role_id'),
     Role: ('code', 'name', 'scope'),
