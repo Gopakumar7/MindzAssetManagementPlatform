@@ -35,6 +35,7 @@ from app.schemas import (
     ImportRowError,
     ImportRowWarning,
 )
+from app.security import assert_site_in_scope, get_actor_site_scope
 from app.services import create_asset, get_company
 
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
@@ -535,6 +536,7 @@ def parse_and_validate_file(
     warnings: list[ImportRowWarning] = []
     preview_rows: list[dict[str, Any]] = []
     validated_payloads: list[AssetCreate] = []
+    allowed_sites = get_actor_site_scope(db, actor_id, company_id)
 
     batch_serials: set[str] = set()
     batch_asset_numbers: set[str] = set()
@@ -685,6 +687,24 @@ def parse_and_validate_file(
                         message=f"Site '{site_val}' not found or is inactive in company",
                     )
                 )
+            elif allowed_sites is not None and resolved_site.id not in allowed_sites:
+                row_errors.append(
+                    ImportRowError(
+                        row_number=idx,
+                        field='site_code',
+                        value=site_val,
+                        message=f"Site '{site_val}' is outside your authorised branch/site scope",
+                    )
+                )
+        elif allowed_sites is not None:
+            row_errors.append(
+                ImportRowError(
+                    row_number=idx,
+                    field='site_code',
+                    value=None,
+                    message='Site is required for branch/site-restricted users',
+                )
+            )
 
         loc_val = get_val('location_code')
         resolved_loc: Location | None = None
@@ -974,6 +994,17 @@ def confirm_import(
             status_code=status.HTTP_403_FORBIDDEN,
             detail='Preview token was created by a different user session',
         )
+
+    # Re-validate branch/site scope right before creating assets
+    allowed_sites = get_actor_site_scope(db, actor_id, company_id)
+    if allowed_sites is not None:
+        for row_payload in staged.rows:
+            if row_payload.site_id is None or row_payload.site_id not in allowed_sites:
+                with _STAGING_LOCK:
+                    staged.is_processing = False
+                assert_site_in_scope(
+                    db, actor_id, company_id, row_payload.site_id, entity_type='Site'
+                )
 
     # Re-validate serial numbers right before creating assets to close interim race window
     batch_serials = [r.serial_number for r in staged.rows if r.serial_number]

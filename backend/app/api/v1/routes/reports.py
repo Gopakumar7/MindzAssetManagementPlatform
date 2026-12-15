@@ -54,7 +54,16 @@ from app.schemas import (
     VerificationDiscrepancyReportItem,
     WarrantyExpiryReportItem,
 )
-from app.security import CurrentActor, current_actor, require_permission
+from app.security import (
+    CurrentActor,
+    apply_asset_site_scope,
+    apply_campaign_site_scope,
+    apply_site_id_scope,
+    assert_site_in_scope,
+    current_actor,
+    get_actor_site_scope,
+    require_permission,
+)
 from app.services import get_company
 
 router = APIRouter(
@@ -67,28 +76,34 @@ router = APIRouter(
 @router.get(
     '/dashboard',
     response_model=DashboardResponse,
-    dependencies=[Depends(require_permission('dashboard.read'))],
 )
 def get_dashboard(
     company_id: UUID,
+    actor: CurrentActor = Depends(require_permission('dashboard.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
 
     # 1. Total assets & by lifecycle status
     status_rows = db.execute(
-        select(Asset.status, func.count(Asset.id))
-        .where(Asset.company_id == company_id)
-        .group_by(Asset.status)
+        apply_asset_site_scope(
+            select(Asset.status, func.count(Asset.id))
+            .where(Asset.company_id == company_id),
+            allowed_sites,
+        ).group_by(Asset.status)
     ).all()
     assets_by_status = {row[0]: row[1] for row in status_rows}
     total_assets = sum(assets_by_status.values())
 
     # 2. Assets by category
     cat_rows = db.execute(
-        select(AssetCategory.id, AssetCategory.name, func.count(Asset.id))
-        .join(Asset, Asset.category_id == AssetCategory.id)
-        .where(Asset.company_id == company_id)
+        apply_asset_site_scope(
+            select(AssetCategory.id, AssetCategory.name, func.count(Asset.id))
+            .join(Asset, Asset.category_id == AssetCategory.id)
+            .where(Asset.company_id == company_id),
+            allowed_sites,
+        )
         .group_by(AssetCategory.id, AssetCategory.name)
         .order_by(func.count(Asset.id).desc(), AssetCategory.name.asc())
     ).all()
@@ -99,15 +114,25 @@ def get_dashboard(
 
     # 3. Assets by site
     site_rows = db.execute(
-        select(Site.id, Site.name, func.count(Asset.id))
-        .join(Asset, Asset.site_id == Site.id)
-        .where(Asset.company_id == company_id)
+        apply_asset_site_scope(
+            select(Site.id, Site.name, func.count(Asset.id))
+            .join(Asset, Asset.site_id == Site.id)
+            .where(Asset.company_id == company_id),
+            allowed_sites,
+        )
         .group_by(Site.id, Site.name)
         .order_by(func.count(Asset.id).desc(), Site.name.asc())
     ).all()
-    unassigned_site_count = db.scalar(
-        select(func.count(Asset.id)).where(Asset.company_id == company_id, Asset.site_id.is_(None))
-    ) or 0
+    unassigned_site_count = (
+        0
+        if allowed_sites is not None
+        else (
+            db.scalar(
+                select(func.count(Asset.id)).where(Asset.company_id == company_id, Asset.site_id.is_(None))
+            )
+            or 0
+        )
+    )
     assets_by_site = [
         SiteMetric(site_id=row[0], site_name=row[1], count=row[2])
         for row in site_rows
@@ -117,14 +142,20 @@ def get_dashboard(
 
     # 4. Assets by department
     dept_rows = db.execute(
-        select(Department.id, Department.name, func.count(Asset.id))
-        .join(Asset, Asset.responsible_department_id == Department.id)
-        .where(Asset.company_id == company_id)
+        apply_asset_site_scope(
+            select(Department.id, Department.name, func.count(Asset.id))
+            .join(Asset, Asset.responsible_department_id == Department.id)
+            .where(Asset.company_id == company_id),
+            allowed_sites,
+        )
         .group_by(Department.id, Department.name)
         .order_by(func.count(Asset.id).desc(), Department.name.asc())
     ).all()
     unassigned_dept_count = db.scalar(
-        select(func.count(Asset.id)).where(Asset.company_id == company_id, Asset.responsible_department_id.is_(None))
+        apply_asset_site_scope(
+            select(func.count(Asset.id)).where(Asset.company_id == company_id, Asset.responsible_department_id.is_(None)),
+            allowed_sites,
+        )
     ) or 0
     assets_by_department = [
         DepartmentMetric(department_id=row[0], department_name=row[1], count=row[2])
@@ -137,15 +168,17 @@ def get_dashboard(
     today = date.today()
     thirty_days = today + timedelta(days=30)
     expiring_rows = db.execute(
-        select(AssetServiceContract, Asset.asset_number)
-        .join(Asset, Asset.id == AssetServiceContract.asset_id)
-        .where(
-            AssetServiceContract.company_id == company_id,
-            AssetServiceContract.status == 'active',
-            AssetServiceContract.end_date >= today,
-            AssetServiceContract.end_date <= thirty_days,
-        )
-        .order_by(AssetServiceContract.end_date.asc())
+        apply_asset_site_scope(
+            select(AssetServiceContract, Asset.asset_number)
+            .join(Asset, Asset.id == AssetServiceContract.asset_id)
+            .where(
+                AssetServiceContract.company_id == company_id,
+                AssetServiceContract.status == 'active',
+                AssetServiceContract.end_date >= today,
+                AssetServiceContract.end_date <= thirty_days,
+            ),
+            allowed_sites,
+        ).order_by(AssetServiceContract.end_date.asc())
     ).all()
     expiring_contracts = [
         ExpiringContractMetric(
@@ -163,9 +196,12 @@ def get_dashboard(
 
     # 6. Maintenance summary
     m_rows = db.execute(
-        select(MaintenanceRequest.status, func.count(MaintenanceRequest.id))
-        .where(MaintenanceRequest.company_id == company_id)
-        .group_by(MaintenanceRequest.status)
+        apply_asset_site_scope(
+            select(MaintenanceRequest.status, func.count(MaintenanceRequest.id))
+            .join(Asset, (Asset.company_id == MaintenanceRequest.company_id) & (Asset.id == MaintenanceRequest.asset_id))
+            .where(MaintenanceRequest.company_id == company_id),
+            allowed_sites,
+        ).group_by(MaintenanceRequest.status)
     ).all()
     m_map = {row[0]: row[1] for row in m_rows}
     open_c = m_map.get('open', 0)
@@ -179,53 +215,77 @@ def get_dashboard(
         )
     ) or 0
     open_pm_wos_c = db.scalar(
-        select(func.count(MaintenanceRequest.id)).where(
-            MaintenanceRequest.company_id == company_id,
-            MaintenanceRequest.origin == 'preventive',
-            MaintenanceRequest.status.in_(['open', 'in_progress']),
+        apply_asset_site_scope(
+            select(func.count(MaintenanceRequest.id))
+            .join(Asset, (Asset.company_id == MaintenanceRequest.company_id) & (Asset.id == MaintenanceRequest.asset_id))
+            .where(
+                MaintenanceRequest.company_id == company_id,
+                MaintenanceRequest.origin == 'preventive',
+                MaintenanceRequest.status.in_(['open', 'in_progress']),
+            ),
+            allowed_sites,
         )
     ) or 0
     due_soon_c = db.scalar(
-        select(func.count(PreventiveMaintenanceSchedule.id)).where(
-            PreventiveMaintenanceSchedule.company_id == company_id,
-            PreventiveMaintenanceSchedule.status.in_(['scheduled', 'generated']),
-            PreventiveMaintenanceSchedule.scheduled_date >= today,
-            PreventiveMaintenanceSchedule.scheduled_date <= today + timedelta(days=7),
+        apply_asset_site_scope(
+            select(func.count(PreventiveMaintenanceSchedule.id))
+            .join(Asset, (Asset.company_id == PreventiveMaintenanceSchedule.company_id) & (Asset.id == PreventiveMaintenanceSchedule.asset_id))
+            .where(
+                PreventiveMaintenanceSchedule.company_id == company_id,
+                PreventiveMaintenanceSchedule.status.in_(['scheduled', 'generated']),
+                PreventiveMaintenanceSchedule.scheduled_date >= today,
+                PreventiveMaintenanceSchedule.scheduled_date <= today + timedelta(days=7),
+            ),
+            allowed_sites,
         )
     ) or 0
     overdue_pm_c = db.scalar(
-        select(func.count(PreventiveMaintenanceSchedule.id))
-        .outerjoin(
-            MaintenanceRequest,
-            (MaintenanceRequest.company_id == PreventiveMaintenanceSchedule.company_id)
-            & (MaintenanceRequest.id == PreventiveMaintenanceSchedule.work_order_id),
-        )
-        .where(
-            PreventiveMaintenanceSchedule.company_id == company_id,
-            PreventiveMaintenanceSchedule.scheduled_date < today,
-            or_(
-                # Scheduled occurrences past due that have not been generated
-                PreventiveMaintenanceSchedule.status == 'scheduled',
-                # Generated occurrences past due whose linked work orders remain incomplete
-                (
-                    (PreventiveMaintenanceSchedule.status == 'generated')
-                    & (MaintenanceRequest.id.is_not(None))
-                    & (MaintenanceRequest.status.in_(['open', 'in_progress']))
+        apply_asset_site_scope(
+            select(func.count(PreventiveMaintenanceSchedule.id))
+            .join(Asset, (Asset.company_id == PreventiveMaintenanceSchedule.company_id) & (Asset.id == PreventiveMaintenanceSchedule.asset_id))
+            .outerjoin(
+                MaintenanceRequest,
+                (MaintenanceRequest.company_id == PreventiveMaintenanceSchedule.company_id)
+                & (MaintenanceRequest.id == PreventiveMaintenanceSchedule.work_order_id),
+            )
+            .where(
+                PreventiveMaintenanceSchedule.company_id == company_id,
+                PreventiveMaintenanceSchedule.scheduled_date < today,
+                or_(
+                    # Scheduled occurrences past due that have not been generated
+                    PreventiveMaintenanceSchedule.status == 'scheduled',
+                    # Generated occurrences past due whose linked work orders remain incomplete
+                    (
+                        (PreventiveMaintenanceSchedule.status == 'generated')
+                        & (MaintenanceRequest.id.is_not(None))
+                        & (MaintenanceRequest.status.in_(['open', 'in_progress']))
+                    ),
                 ),
             ),
+            allowed_sites,
         )
     ) or 0
     total_pm_wos = db.scalar(
-        select(func.count(MaintenanceRequest.id)).where(
-            MaintenanceRequest.company_id == company_id,
-            MaintenanceRequest.origin == 'preventive',
+        apply_asset_site_scope(
+            select(func.count(MaintenanceRequest.id))
+            .join(Asset, (Asset.company_id == MaintenanceRequest.company_id) & (Asset.id == MaintenanceRequest.asset_id))
+            .where(
+                MaintenanceRequest.company_id == company_id,
+                MaintenanceRequest.origin == 'preventive',
+            ),
+            allowed_sites,
         )
     ) or 0
     completed_pm_wos = db.scalar(
-        select(func.count(MaintenanceRequest.id)).where(
-            MaintenanceRequest.company_id == company_id,
-            MaintenanceRequest.origin == 'preventive',
-            MaintenanceRequest.status.in_(['resolved', 'closed']),
+        apply_asset_site_scope(
+            select(func.count(MaintenanceRequest.id))
+            .join(Asset, (Asset.company_id == MaintenanceRequest.company_id) & (Asset.id == MaintenanceRequest.asset_id))
+            .where(
+                MaintenanceRequest.company_id == company_id,
+                MaintenanceRequest.origin == 'preventive',
+                MaintenanceRequest.status.in_(['resolved', 'closed']),
+            ),
+            allowed_sites,
         )
     ) or 0
     compliance_rate = round((completed_pm_wos / total_pm_wos * 100.0), 1) if total_pm_wos > 0 else 100.0
@@ -273,27 +333,30 @@ def get_dashboard(
         total_items_rejected=items_rej,
     )
 
-    # 8. Recent activity
-    recent_events = db.execute(
-        select(AuditEvent, User.email)
-        .outerjoin(User, User.id == AuditEvent.actor_id)
-        .where(AuditEvent.company_id == company_id)
-        .order_by(AuditEvent.occurred_at.desc())
-        .limit(10)
-    ).all()
-    recent_activity = [
-        RecentActivityMetric(
-            id=ev[0].id,
-            action=ev[0].action,
-            entity_type=ev[0].entity_type,
-            entity_id=ev[0].entity_id,
-            actor_id=ev[0].actor_id,
-            actor_email=ev[1],
-            outcome=ev[0].outcome,
-            occurred_at=ev[0].occurred_at,
-        )
-        for ev in recent_events
-    ]
+    # 8. Recent activity (AuditEvent has no site_id column; suppress company-wide stream for site-restricted actors)
+    if allowed_sites is not None:
+        recent_activity = []
+    else:
+        recent_events = db.execute(
+            select(AuditEvent, User.email)
+            .outerjoin(User, User.id == AuditEvent.actor_id)
+            .where(AuditEvent.company_id == company_id)
+            .order_by(AuditEvent.occurred_at.desc())
+            .limit(10)
+        ).all()
+        recent_activity = [
+            RecentActivityMetric(
+                id=ev[0].id,
+                action=ev[0].action,
+                entity_type=ev[0].entity_type,
+                entity_id=ev[0].entity_id,
+                actor_id=ev[0].actor_id,
+                actor_email=ev[1],
+                outcome=ev[0].outcome,
+                occurred_at=ev[0].occurred_at,
+            )
+            for ev in recent_events
+        ]
 
     return DashboardResponse(
         total_assets=total_assets,
@@ -312,7 +375,6 @@ def get_dashboard(
 @router.get(
     '/reports/asset-register',
     response_model=list[AssetRegisterReportItem],
-    dependencies=[Depends(require_permission('asset.read'))],
 )
 def report_asset_register(
     company_id: UUID,
@@ -321,10 +383,14 @@ def report_asset_register(
     site_id: UUID | None = None,
     department_id: UUID | None = None,
     search: str | None = None,
+    actor: CurrentActor = Depends(require_permission('asset.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    if site_id is not None:
+        assert_site_in_scope(db, actor.user.id, company_id, site_id, entity_type='Site')
+    query = apply_asset_site_scope(
         select(
             Asset,
             AssetCategory.name.label('category_name'),
@@ -334,7 +400,8 @@ def report_asset_register(
         .join(AssetCategory, AssetCategory.id == Asset.category_id)
         .outerjoin(Site, Site.id == Asset.site_id)
         .outerjoin(Department, Department.id == Asset.responsible_department_id)
-        .where(Asset.company_id == company_id)
+        .where(Asset.company_id == company_id),
+        allowed_sites,
     )
     if status:
         query = query.where(Asset.status == status)
@@ -384,7 +451,6 @@ def report_asset_register(
 @router.get(
     '/reports/asset-allocation',
     response_model=list[AssetAllocationReportItem],
-    dependencies=[Depends(require_permission('asset.read'))],
 )
 def report_asset_allocation(
     company_id: UUID,
@@ -392,10 +458,14 @@ def report_asset_allocation(
     department_id: UUID | None = None,
     site_id: UUID | None = None,
     search: str | None = None,
+    actor: CurrentActor = Depends(require_permission('asset.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    if site_id is not None:
+        assert_site_in_scope(db, actor.user.id, company_id, site_id, entity_type='Site')
+    query = apply_asset_site_scope(
         select(
             Asset,
             AssetCategory.name.label('category_name'),
@@ -417,7 +487,8 @@ def report_asset_allocation(
         .where(
             Asset.company_id == company_id,
             Asset.status == 'assigned',
-        )
+        ),
+        allowed_sites,
     )
     if recipient_id:
         query = query.where(AssetAssignment.recipient_id == recipient_id)
@@ -463,17 +534,18 @@ def report_asset_allocation(
 @router.get(
     '/reports/warranty-expiry',
     response_model=list[WarrantyExpiryReportItem],
-    dependencies=[Depends(require_permission('maintenance.read'))],
 )
 def report_warranty_expiry(
     company_id: UUID,
     contract_type: str | None = None,
     coverage_status: str | None = None,
     search: str | None = None,
+    actor: CurrentActor = Depends(require_permission('maintenance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    query = apply_asset_site_scope(
         select(
             AssetServiceContract,
             Asset.asset_number.label('asset_number'),
@@ -482,7 +554,8 @@ def report_warranty_expiry(
         )
         .join(Asset, Asset.id == AssetServiceContract.asset_id)
         .outerjoin(Supplier, Supplier.id == AssetServiceContract.supplier_id)
-        .where(AssetServiceContract.company_id == company_id)
+        .where(AssetServiceContract.company_id == company_id),
+        allowed_sites,
     )
     if contract_type:
         query = query.where(AssetServiceContract.contract_type == contract_type)
@@ -540,7 +613,6 @@ def report_warranty_expiry(
 @router.get(
     '/reports/maintenance',
     response_model=list[MaintenanceReportItem],
-    dependencies=[Depends(require_permission('maintenance.read'))],
 )
 def report_maintenance(
     company_id: UUID,
@@ -548,12 +620,14 @@ def report_maintenance(
     priority: str | None = None,
     asset_id: UUID | None = None,
     search: str | None = None,
+    actor: CurrentActor = Depends(require_permission('maintenance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
     requester_alias = aliased(User)
     assignee_alias = aliased(User)
-    query = (
+    query = apply_asset_site_scope(
         select(
             MaintenanceRequest,
             Asset.asset_number.label('asset_number'),
@@ -563,7 +637,8 @@ def report_maintenance(
         .join(Asset, Asset.id == MaintenanceRequest.asset_id)
         .join(requester_alias, requester_alias.id == MaintenanceRequest.requester_id)
         .outerjoin(assignee_alias, assignee_alias.id == MaintenanceRequest.assignee_id)
-        .where(MaintenanceRequest.company_id == company_id)
+        .where(MaintenanceRequest.company_id == company_id),
+        allowed_sites,
     )
     if status:
         query = query.where(MaintenanceRequest.status == status)
@@ -728,7 +803,6 @@ def report_procurement(
 @router.get(
     '/reports/verification-campaigns',
     response_model=list[VerificationCampaignReportItem],
-    dependencies=[Depends(require_permission('verification.read'))],
 )
 def get_verification_campaigns_report(
     company_id: UUID,
@@ -737,10 +811,17 @@ def get_verification_campaigns_report(
     end_date: date | None = Query(None),
     search: str | None = Query(None),
     format: str | None = Query(None),
+    actor: CurrentActor = Depends(require_permission('verification.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = select(VerificationCampaign).where(VerificationCampaign.company_id == company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    query = apply_campaign_site_scope(
+        db,
+        select(VerificationCampaign).where(VerificationCampaign.company_id == company_id),
+        company_id,
+        allowed_sites,
+    )
     if status_filter:
         query = query.where(VerificationCampaign.status == status_filter)
     if start_date:
@@ -758,39 +839,117 @@ def get_verification_campaigns_report(
     query = query.order_by(VerificationCampaign.created_at.desc())
     campaigns = db.scalars(query).all()
 
+    campaign_ids = [c.id for c in campaigns]
+    exp_counts: dict[UUID, int] = {}
+    ver_counts: dict[UUID, int] = {}
+    miss_counts: dict[UUID, int] = {}
+    disc_counts: dict[UUID, int] = {}
+    unreg_counts: dict[UUID, int] = {}
+
+    if campaign_ids:
+        exp_q = select(
+            VerificationExpectedAsset.campaign_id,
+            func.count(VerificationExpectedAsset.id),
+        ).where(
+            VerificationExpectedAsset.company_id == company_id,
+            VerificationExpectedAsset.campaign_id.in_(campaign_ids),
+        )
+        if allowed_sites is not None:
+            exp_q = apply_asset_site_scope(
+                exp_q.join(
+                    Asset,
+                    (Asset.company_id == VerificationExpectedAsset.company_id)
+                    & (Asset.id == VerificationExpectedAsset.asset_id),
+                ),
+                allowed_sites,
+            )
+        exp_counts = dict(db.execute(exp_q.group_by(VerificationExpectedAsset.campaign_id)).all())
+
+        ver_q = select(
+            VerificationObservation.campaign_id,
+            func.count(VerificationObservation.id),
+        ).where(
+            VerificationObservation.company_id == company_id,
+            VerificationObservation.campaign_id.in_(campaign_ids),
+        )
+        if allowed_sites is not None:
+            ver_q = apply_asset_site_scope(
+                ver_q.join(
+                    Asset,
+                    (Asset.company_id == VerificationObservation.company_id)
+                    & (Asset.id == VerificationObservation.asset_id),
+                ),
+                allowed_sites,
+            )
+        ver_counts = dict(db.execute(ver_q.group_by(VerificationObservation.campaign_id)).all())
+
+        miss_q = select(
+            VerificationObservation.campaign_id,
+            func.count(VerificationObservation.id),
+        ).where(
+            VerificationObservation.company_id == company_id,
+            VerificationObservation.campaign_id.in_(campaign_ids),
+            VerificationObservation.is_found.is_(False),
+        )
+        if allowed_sites is not None:
+            miss_q = apply_asset_site_scope(
+                miss_q.join(
+                    Asset,
+                    (Asset.company_id == VerificationObservation.company_id)
+                    & (Asset.id == VerificationObservation.asset_id),
+                ),
+                allowed_sites,
+            )
+        miss_counts = dict(db.execute(miss_q.group_by(VerificationObservation.campaign_id)).all())
+
+        disc_q = select(
+            VerificationDiscrepancy.campaign_id,
+            func.count(VerificationDiscrepancy.id),
+        ).where(
+            VerificationDiscrepancy.company_id == company_id,
+            VerificationDiscrepancy.campaign_id.in_(campaign_ids),
+        )
+        if allowed_sites is not None:
+            disc_q = (
+                disc_q.outerjoin(
+                    Asset,
+                    (Asset.company_id == VerificationDiscrepancy.company_id)
+                    & (Asset.id == VerificationDiscrepancy.asset_id),
+                )
+                .outerjoin(
+                    VerificationUnregisteredAsset,
+                    (VerificationUnregisteredAsset.company_id == VerificationDiscrepancy.company_id)
+                    & (VerificationUnregisteredAsset.discrepancy_id == VerificationDiscrepancy.id),
+                )
+                .where(
+                    or_(
+                        Asset.site_id.in_(allowed_sites),
+                        VerificationUnregisteredAsset.site_id.in_(allowed_sites),
+                    )
+                )
+            )
+        disc_counts = dict(db.execute(disc_q.group_by(VerificationDiscrepancy.campaign_id)).all())
+
+        unreg_q = apply_site_id_scope(
+            select(
+                VerificationUnregisteredAsset.campaign_id,
+                func.count(VerificationUnregisteredAsset.id),
+            ).where(
+                VerificationUnregisteredAsset.company_id == company_id,
+                VerificationUnregisteredAsset.campaign_id.in_(campaign_ids),
+            ),
+            VerificationUnregisteredAsset.site_id,
+            allowed_sites,
+        )
+        unreg_counts = dict(db.execute(unreg_q.group_by(VerificationUnregisteredAsset.campaign_id)).all())
+
     items = []
     for c in campaigns:
-        total_exp = db.scalar(
-            select(func.count(VerificationExpectedAsset.id)).where(
-                VerificationExpectedAsset.company_id == company_id,
-                VerificationExpectedAsset.campaign_id == c.id,
-            )
-        ) or 0
-        total_ver = db.scalar(
-            select(func.count(VerificationObservation.id)).where(
-                VerificationObservation.company_id == company_id,
-                VerificationObservation.campaign_id == c.id,
-            )
-        ) or 0
-        total_miss = db.scalar(
-            select(func.count(VerificationObservation.id)).where(
-                VerificationObservation.company_id == company_id,
-                VerificationObservation.campaign_id == c.id,
-                VerificationObservation.is_found.is_(False),
-            )
-        ) or 0
-        total_disc = db.scalar(
-            select(func.count(VerificationDiscrepancy.id)).where(
-                VerificationDiscrepancy.company_id == company_id,
-                VerificationDiscrepancy.campaign_id == c.id,
-            )
-        ) or 0
-        total_unreg = db.scalar(
-            select(func.count(VerificationUnregisteredAsset.id)).where(
-                VerificationUnregisteredAsset.company_id == company_id,
-                VerificationUnregisteredAsset.campaign_id == c.id,
-            )
-        ) or 0
+        total_exp = exp_counts.get(c.id, 0)
+        total_ver = ver_counts.get(c.id, 0)
+        total_miss = miss_counts.get(c.id, 0)
+        total_disc = disc_counts.get(c.id, 0)
+        total_unreg = unreg_counts.get(c.id, 0)
         pct = round((total_ver / total_exp * 100.0), 1) if total_exp > 0 else 0.0
 
         items.append(
@@ -830,7 +989,6 @@ def get_verification_campaigns_report(
 @router.get(
     '/reports/verification-discrepancies',
     response_model=list[VerificationDiscrepancyReportItem],
-    dependencies=[Depends(require_permission('verification.read'))],
 )
 def get_verification_discrepancies_report(
     company_id: UUID,
@@ -838,10 +996,13 @@ def get_verification_discrepancies_report(
     discrepancy_type: str | None = Query(None),
     status_filter: str | None = Query(None, alias='status'),
     format: str | None = Query(None),
+    actor: CurrentActor = Depends(require_permission('verification.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    query = apply_campaign_site_scope(
+        db,
         select(
             VerificationDiscrepancy,
             VerificationCampaign.campaign_reference,
@@ -851,9 +1012,22 @@ def get_verification_discrepancies_report(
         )
         .join(VerificationCampaign, VerificationCampaign.id == VerificationDiscrepancy.campaign_id)
         .outerjoin(Asset, Asset.id == VerificationDiscrepancy.asset_id)
+        .outerjoin(
+            VerificationUnregisteredAsset,
+            VerificationUnregisteredAsset.discrepancy_id == VerificationDiscrepancy.id,
+        )
         .outerjoin(User, User.id == VerificationDiscrepancy.resolved_by_id)
-        .where(VerificationDiscrepancy.company_id == company_id)
+        .where(VerificationDiscrepancy.company_id == company_id),
+        company_id,
+        allowed_sites,
     )
+    if allowed_sites is not None:
+        query = query.where(
+            or_(
+                Asset.site_id.in_(allowed_sites),
+                VerificationUnregisteredAsset.site_id.in_(allowed_sites),
+            )
+        )
     if campaign_id:
         query = query.where(VerificationDiscrepancy.campaign_id == campaign_id)
     if discrepancy_type:
@@ -905,7 +1079,6 @@ def get_verification_discrepancies_report(
 @router.get(
     '/reports/asset-depreciation',
     response_model=list[AssetDepreciationReportItem],
-    dependencies=[Depends(require_permission('finance.read'))],
 )
 def get_asset_depreciation_report(
     company_id: UUID,
@@ -914,10 +1087,14 @@ def get_asset_depreciation_report(
     location_id: UUID | None = Query(None),
     financial_status: str | None = Query(None),
     format: str | None = Query(None),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    if site_id is not None:
+        assert_site_in_scope(db, actor.user.id, company_id, site_id, entity_type='Site')
+    query = apply_asset_site_scope(
         select(
             Asset,
             AssetFinancial,
@@ -929,7 +1106,8 @@ def get_asset_depreciation_report(
         .join(AssetCategory, (AssetCategory.company_id == Asset.company_id) & (AssetCategory.id == Asset.category_id))
         .outerjoin(Site, (Site.company_id == Asset.company_id) & (Site.id == Asset.site_id))
         .outerjoin(Location, (Location.company_id == Asset.company_id) & (Location.id == Asset.location_id))
-        .where(Asset.company_id == company_id)
+        .where(Asset.company_id == company_id),
+        allowed_sites,
     )
     if category_id:
         query = query.where(Asset.category_id == category_id)
@@ -996,7 +1174,6 @@ def get_asset_depreciation_report(
 @router.get(
     '/reports/asset-disposals',
     response_model=list[AssetDisposalReportItem],
-    dependencies=[Depends(require_permission('finance.read'))],
 )
 def get_asset_disposals_report(
     company_id: UUID,
@@ -1005,10 +1182,12 @@ def get_asset_disposals_report(
     disposal_reason: str | None = Query(None),
     disposal_method: str | None = Query(None),
     format: str | None = Query(None),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    query = apply_asset_site_scope(
         select(
             AssetDisposal,
             Asset.asset_number,
@@ -1021,7 +1200,8 @@ def get_asset_disposals_report(
         .join(Asset, (Asset.company_id == AssetDisposal.company_id) & (Asset.id == AssetDisposal.asset_id))
         .join(AssetCategory, (AssetCategory.company_id == Asset.company_id) & (AssetCategory.id == Asset.category_id))
         .outerjoin(User, User.id == AssetDisposal.disposed_by_id)
-        .where(AssetDisposal.company_id == company_id)
+        .where(AssetDisposal.company_id == company_id),
+        allowed_sites,
     )
     if start_date:
         query = query.where(AssetDisposal.disposal_date >= start_date)
@@ -1084,20 +1264,25 @@ def get_asset_disposals_report(
 @router.get(
     '/dashboard/financial',
     response_model=FinancialDashboardMetric,
-    dependencies=[Depends(require_permission('finance.read'))],
 )
 def get_financial_dashboard_metrics(
     company_id: UUID,
+    actor: CurrentActor = Depends(require_permission('finance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
 
     # 1. Active / in-service financial summaries
     active_financials = db.scalars(
-        select(AssetFinancial)
-        .where(
-            AssetFinancial.company_id == company_id,
-            AssetFinancial.financial_status.in_(['active', 'fully_depreciated']),
+        apply_asset_site_scope(
+            select(AssetFinancial)
+            .join(Asset, (Asset.company_id == AssetFinancial.company_id) & (Asset.id == AssetFinancial.asset_id))
+            .where(
+                AssetFinancial.company_id == company_id,
+                AssetFinancial.financial_status.in_(['active', 'fully_depreciated']),
+            ),
+            allowed_sites,
         )
     ).all()
 
@@ -1122,18 +1307,26 @@ def get_financial_dashboard_metrics(
 
     # Fully depreciated but still in service (status != 'disposed')
     fully_depreciated_active = db.scalar(
-        select(func.count(AssetFinancial.id))
-        .join(Asset, (Asset.company_id == AssetFinancial.company_id) & (Asset.id == AssetFinancial.asset_id))
-        .where(
-            AssetFinancial.company_id == company_id,
-            AssetFinancial.financial_status == 'fully_depreciated',
-            Asset.status != 'disposed',
+        apply_asset_site_scope(
+            select(func.count(AssetFinancial.id))
+            .join(Asset, (Asset.company_id == AssetFinancial.company_id) & (Asset.id == AssetFinancial.asset_id))
+            .where(
+                AssetFinancial.company_id == company_id,
+                AssetFinancial.financial_status == 'fully_depreciated',
+                Asset.status != 'disposed',
+            ),
+            allowed_sites,
         )
     ) or 0
 
     # Disposal aggregates
     disposals = db.scalars(
-        select(AssetDisposal).where(AssetDisposal.company_id == company_id)
+        apply_asset_site_scope(
+            select(AssetDisposal)
+            .join(Asset, (Asset.company_id == AssetDisposal.company_id) & (Asset.id == AssetDisposal.asset_id))
+            .where(AssetDisposal.company_id == company_id),
+            allowed_sites,
+        )
     ).all()
 
     disposed_count = len(disposals)

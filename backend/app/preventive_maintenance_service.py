@@ -30,7 +30,7 @@ from app.schemas import (
     PreventiveMaintenancePlanUpdate,
     PreventivePlanChecklistCreate,
 )
-from app.security import CurrentActor
+from app.security import CurrentActor, apply_asset_site_scope, assert_site_in_scope
 
 logger = logging.getLogger(__name__)
 
@@ -378,6 +378,7 @@ class PreventiveMaintenanceService:
             )
             if not asset:
                 raise HTTPException(status_code=422, detail=f"Asset '{aid}' does not exist in this company")
+            assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
             if asset.status == 'reversed':
                 raise HTTPException(status_code=409, detail=f"Asset '{asset.asset_number}' has been reversed and cannot be scheduled")
 
@@ -440,6 +441,9 @@ class PreventiveMaintenanceService:
         )
         if not pa:
             raise HTTPException(status_code=404, detail='Asset association not found on this plan')
+        asset = db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == asset_id))
+        if asset is not None:
+            assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
 
         pa.is_active = False
 
@@ -542,18 +546,24 @@ class PreventiveMaintenanceService:
         company_id: UUID,
         target_date: date | None = None,
         actor_id: UUID | None = None,
+        allowed_site_ids: frozenset[UUID] | None = None,
     ) -> list[MaintenanceRequest]:
         """Scans due schedule occurrences and materializes preventive work orders idempotently."""
         cutoff = target_date or date.today()
 
         try:
-            # Join with plans to ensure plan is still active
-            due_schedules = db.scalars(
+            # Join with plans and assets to ensure plan is active and asset is in actor's site scope
+            due_stmt = (
                 select(PreventiveMaintenanceSchedule)
                 .join(
                     PreventiveMaintenancePlan,
                     (PreventiveMaintenancePlan.company_id == PreventiveMaintenanceSchedule.company_id)
                     & (PreventiveMaintenancePlan.id == PreventiveMaintenanceSchedule.plan_id),
+                )
+                .join(
+                    Asset,
+                    (Asset.company_id == PreventiveMaintenanceSchedule.company_id)
+                    & (Asset.id == PreventiveMaintenanceSchedule.asset_id),
                 )
                 .where(
                     PreventiveMaintenanceSchedule.company_id == company_id,
@@ -563,7 +573,9 @@ class PreventiveMaintenanceService:
                 )
                 .order_by(PreventiveMaintenanceSchedule.scheduled_date.asc())
                 .with_for_update(skip_locked=True)
-            ).all()
+            )
+            due_stmt = apply_asset_site_scope(due_stmt, allowed_site_ids)
+            due_schedules = db.scalars(due_stmt).all()
 
             generated_orders = []
             for schedule in due_schedules:
@@ -679,6 +691,17 @@ class PreventiveMaintenanceService:
         )
         if not work_order:
             raise HTTPException(status_code=404, detail='Associated work order not found')
+        wo_asset = db.scalar(
+            select(Asset).where(Asset.company_id == company_id, Asset.id == work_order.asset_id)
+        )
+        assert_site_in_scope(
+            db,
+            actor.user.id,
+            company_id,
+            wo_asset.site_id if wo_asset is not None else None,
+            entity_type='MaintenanceRequest',
+            entity_id=str(work_order.id),
+        )
         if work_order.status == 'closed':
             raise HTTPException(status_code=409, detail='Closed work order checklist items cannot be modified')
 

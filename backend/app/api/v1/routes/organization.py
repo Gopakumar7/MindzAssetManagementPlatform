@@ -40,7 +40,14 @@ from app.reference_service import (
     ReferenceNumberService,
     SequenceNotFoundError,
 )
-from app.security import CurrentActor, actor_has_permission, current_actor, require_permission
+from app.security import (
+    CurrentActor,
+    actor_has_permission,
+    assert_site_in_scope,
+    current_actor,
+    get_actor_site_scope,
+    require_permission,
+)
 
 router = APIRouter(tags=['organisation'], dependencies=[Depends(current_actor)])
 
@@ -215,9 +222,18 @@ def deactivate_department(company_id: UUID, department_id: UUID, db: Session = D
     return department
 
 
-@router.get('/companies/{company_id}/sites', response_model=list[SiteRead], dependencies=[Depends(require_permission('organization.read'))])
-def list_sites(company_id: UUID, db: Session = Depends(get_db)):
-    return list_scoped(db, Site, company_id)
+@router.get('/companies/{company_id}/sites', response_model=list[SiteRead])
+def list_sites(
+    company_id: UUID,
+    actor: CurrentActor = Depends(require_permission('organization.read')),
+    db: Session = Depends(get_db),
+):
+    get_company(db, company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    query = select(Site).where(Site.company_id == company_id)
+    if allowed_sites is not None:
+        query = query.where(Site.id.in_(allowed_sites))
+    return db.scalars(query.order_by(Site.name)).all()
 
 
 @router.post('/companies/{company_id}/sites', response_model=SiteRead, status_code=201, dependencies=[Depends(require_permission('organization.manage'))])
@@ -225,21 +241,41 @@ def add_site(company_id: UUID, payload: SiteCreate, db: Session = Depends(get_db
     return create_scoped(db, Site, company_id, payload, {'address': payload.address})
 
 
-@router.patch('/companies/{company_id}/sites/{site_id}', response_model=SiteRead, dependencies=[Depends(require_permission('organization.manage'))])
-def edit_site(company_id: UUID, site_id: UUID, payload: SiteUpdate, db: Session = Depends(get_db)):
+@router.patch('/companies/{company_id}/sites/{site_id}', response_model=SiteRead)
+def edit_site(
+    company_id: UUID,
+    site_id: UUID,
+    payload: SiteUpdate,
+    actor: CurrentActor = Depends(require_permission('organization.manage')),
+    db: Session = Depends(get_db),
+):
+    assert_site_in_scope(db, actor.user.id, company_id, site_id, entity_type='Site')
     return update_scoped(db, Site, company_id, site_id, payload, 'Site')
 
 
-@router.get('/companies/{company_id}/sites/{site_id}/locations', response_model=list[LocationRead], dependencies=[Depends(require_permission('organization.read'))])
-def list_locations(company_id: UUID, site_id: UUID, db: Session = Depends(get_db)):
+@router.get('/companies/{company_id}/sites/{site_id}/locations', response_model=list[LocationRead])
+def list_locations(
+    company_id: UUID,
+    site_id: UUID,
+    actor: CurrentActor = Depends(require_permission('organization.read')),
+    db: Session = Depends(get_db),
+):
     get_scoped(db, Site, company_id, site_id, 'Site')
+    assert_site_in_scope(db, actor.user.id, company_id, site_id, entity_type='Site')
     return db.scalars(select(Location).where(Location.company_id == company_id, Location.site_id == site_id).order_by(Location.name)).all()
 
 
-@router.post('/companies/{company_id}/sites/{site_id}/locations', response_model=LocationRead, status_code=201, dependencies=[Depends(require_permission('organization.manage'))])
-def add_location(company_id: UUID, site_id: UUID, payload: LocationCreate, db: Session = Depends(get_db)):
+@router.post('/companies/{company_id}/sites/{site_id}/locations', response_model=LocationRead, status_code=201)
+def add_location(
+    company_id: UUID,
+    site_id: UUID,
+    payload: LocationCreate,
+    actor: CurrentActor = Depends(require_permission('organization.manage')),
+    db: Session = Depends(get_db),
+):
     get_company(db, company_id, active=True)
     get_scoped(db, Site, company_id, site_id, 'Site')
+    assert_site_in_scope(db, actor.user.id, company_id, site_id, entity_type='Site')
     record = Location(company_id=company_id, site_id=site_id, **payload.model_dump())
     db.add(record)
     commit(db)
@@ -247,8 +283,16 @@ def add_location(company_id: UUID, site_id: UUID, payload: LocationCreate, db: S
     return record
 
 
-@router.patch('/companies/{company_id}/sites/{site_id}/locations/{location_id}', response_model=LocationRead, dependencies=[Depends(require_permission('organization.manage'))])
-def edit_location(company_id: UUID, site_id: UUID, location_id: UUID, payload: LocationUpdate, db: Session = Depends(get_db)):
+@router.patch('/companies/{company_id}/sites/{site_id}/locations/{location_id}', response_model=LocationRead)
+def edit_location(
+    company_id: UUID,
+    site_id: UUID,
+    location_id: UUID,
+    payload: LocationUpdate,
+    actor: CurrentActor = Depends(require_permission('organization.manage')),
+    db: Session = Depends(get_db),
+):
+    assert_site_in_scope(db, actor.user.id, company_id, site_id, entity_type='Site')
     location = get_scoped(db, Location, company_id, location_id, 'Location')
     if location.site_id != site_id:
         raise HTTPException(status_code=404, detail='Location not found in this site')

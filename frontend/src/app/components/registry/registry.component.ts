@@ -90,7 +90,7 @@ import { AssetTransfersListComponent } from '../transfers/asset-transfers-list.c
 import { AssetTransferDetailComponent } from '../transfers/asset-transfer-detail.component';
 import { AssetTransferFormModalComponent } from '../transfers/asset-transfer-form-modal.component';
 
-type ViewName = 'dashboard' | 'alerts' | 'assets' | 'transfers' | 'reports' | 'departments' | 'sites' | 'categories' | 'cost-centers' | 'company' | 'users-access' | 'procurement' | 'maintenance' | 'verification';
+export type ViewName = 'dashboard' | 'alerts' | 'assets' | 'transfers' | 'reports' | 'departments' | 'sites' | 'categories' | 'cost-centers' | 'company' | 'users-access' | 'procurement' | 'maintenance' | 'verification';
 type MasterKind = 'departments' | 'sites' | 'categories' | 'cost-centers';
 export type ReportType = 'asset-register' | 'asset-allocation' | 'warranty-expiry' | 'maintenance' | 'procurement' | 'verification-campaigns' | 'verification-discrepancies' | 'asset-depreciation' | 'asset-disposals';
 
@@ -179,6 +179,7 @@ export class RegistryComponent implements OnInit, OnDestroy {
   private transferAssetsReqSeq = 0;
 
   private queryParamsSub?: Subscription;
+  private routeDataSub?: Subscription;
   private pendingLookupCode: string | null = null;
   private processedLookupCode: string | null = null;
   isProcessingLookup = false;
@@ -579,6 +580,7 @@ export class RegistryComponent implements OnInit, OnDestroy {
   ) { }
 
   ngOnInit(): void {
+    this.initRouteViewSubscription();
     this.initLookupSubscription();
     this.loadNotificationCount();
     this.loading = true;
@@ -599,7 +601,24 @@ export class RegistryComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.routeDataSub?.unsubscribe();
     this.queryParamsSub?.unsubscribe();
+  }
+
+  private initRouteViewSubscription(): void {
+    if (!this.route?.data) {
+      return;
+    }
+    this.routeDataSub = this.route.data.subscribe((data) => {
+      const routeView = data?.['view'] as ViewName | undefined;
+      if (routeView && !this.pendingLookupCode) {
+        if (this.companyId) {
+          this.setView(routeView);
+        } else {
+          this.activeView = routeView;
+        }
+      }
+    });
   }
 
   viewMaintenanceForSelectedAsset(): void {

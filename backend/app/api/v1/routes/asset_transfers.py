@@ -37,8 +37,15 @@ from app.schemas import (
     AssetTransferSubmit,
     AssetTransferUpdate,
 )
-from app.security import CurrentActor, current_actor, require_permission
-from app.services import get_company
+from app.models import Asset
+from app.security import (
+    CurrentActor,
+    assert_site_in_scope,
+    current_actor,
+    get_actor_site_scope,
+    require_permission,
+)
+from app.services import get_company, get_scoped
 
 router = APIRouter(
     prefix="/companies/{company_id}/transfers",
@@ -122,6 +129,11 @@ def list_transfers(
 ) -> list[AssetTransferRead]:
     """Lists asset transfers for a company with optional filters and pagination."""
     get_company(db, company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    if allowed_sites is not None and source_site_id is not None and source_site_id not in allowed_sites:
+        assert_site_in_scope(db, actor.user.id, company_id, source_site_id, entity_type="Site")
+    if allowed_sites is not None and destination_site_id is not None and destination_site_id not in allowed_sites:
+        assert_site_in_scope(db, actor.user.id, company_id, destination_site_id, entity_type="Site")
     return AssetTransferService.list_transfers(
         db,
         company_id=company_id,
@@ -134,6 +146,7 @@ def list_transfers(
         date_to=date_to,
         limit=limit,
         offset=offset,
+        allowed_site_ids=allowed_sites,
     )
 
 
@@ -150,7 +163,7 @@ def get_transfer(
 ) -> AssetTransferRead:
     """Retrieves an asset transfer by ID within company scope."""
     get_company(db, company_id)
-    return AssetTransferService.get_transfer(db, company_id, transfer_id)
+    return AssetTransferService.get_transfer(db, company_id, transfer_id, actor=actor)
 
 
 @router.patch(

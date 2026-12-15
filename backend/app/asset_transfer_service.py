@@ -41,7 +41,13 @@ from app.schemas import (
     AssetTransferSubmit,
     AssetTransferUpdate,
 )
-from app.security import CurrentActor, actor_has_permission, _has_system_permission
+from app.security import (
+    CurrentActor,
+    _has_system_permission,
+    actor_has_permission,
+    apply_transfer_site_scope,
+    assert_sites_in_scope,
+)
 from app.services import record_history
 
 
@@ -286,6 +292,43 @@ class AssetTransferService:
     # -------------------------------------------------------------------------
 
     @classmethod
+    def _assert_transfer_scope(
+        cls,
+        db: Session,
+        actor: CurrentActor,
+        company_id: UUID,
+        *,
+        source_site_id: UUID | None,
+        destination_site_id: UUID | None,
+        entity_id: str | None = None,
+    ) -> None:
+        """Enforce that BOTH source and destination sites are within the actor's authorised site scope."""
+        assert_sites_in_scope(
+            db,
+            actor.user.id,
+            company_id,
+            (source_site_id, destination_site_id),
+            entity_type="AssetTransfer",
+            entity_id=entity_id,
+        )
+
+    @classmethod
+    def _validate_source_asset_consistency(cls, db: Session, company_id: UUID, asset: Asset) -> None:
+        """Ensure the asset's current location (if set) is consistent with its current site."""
+        if asset.location_id is not None:
+            loc = db.scalar(
+                select(Location).where(
+                    Location.company_id == company_id,
+                    Location.id == asset.location_id,
+                )
+            )
+            if loc is None or loc.site_id != asset.site_id:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Asset current location is inconsistent with its assigned site",
+                )
+
+    @classmethod
     def create_transfer(
         cls,
         db: Session,
@@ -299,10 +342,22 @@ class AssetTransferService:
 
         # 1. Lock and validate asset
         asset = cls._lock_asset(db, company_id, payload.asset_id)
+        cls._validate_source_asset_consistency(db, company_id, asset)
+
+        # 2. Enforce branch/site scope on BOTH source site and requested destination site
+        cls._assert_transfer_scope(
+            db,
+            actor,
+            company_id,
+            source_site_id=asset.site_id,
+            destination_site_id=payload.destination_site_id,
+            entity_id=str(asset.id),
+        )
+
         cls._check_asset_eligibility(db, asset)
         cls._check_no_active_transfer(db, company_id, asset.id)
 
-        # 2. Validate destination entities
+        # 3. Validate destination entities
         cls._validate_destination_entities(
             db,
             company_id,
@@ -397,6 +452,14 @@ class AssetTransferService:
         cls._lock_company(db, company_id)
 
         transfer = cls._lock_transfer(db, company_id, transfer_id)
+        cls._assert_transfer_scope(
+            db,
+            actor,
+            company_id,
+            source_site_id=transfer.source_site_id,
+            destination_site_id=transfer.destination_site_id,
+            entity_id=str(transfer.id),
+        )
         if transfer.status != "draft":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -409,6 +472,14 @@ class AssetTransferService:
             return transfer
 
         target_site_id = changes.get("destination_site_id", transfer.destination_site_id)
+        cls._assert_transfer_scope(
+            db,
+            actor,
+            company_id,
+            source_site_id=asset.site_id,
+            destination_site_id=target_site_id,
+            entity_id=str(transfer.id),
+        )
         target_loc_id = changes.get("destination_location_id", transfer.destination_location_id)
         target_dept_id = (
             changes["destination_department_id"]
@@ -483,6 +554,14 @@ class AssetTransferService:
         cls._lock_company(db, company_id)
 
         transfer = cls._lock_transfer(db, company_id, transfer_id)
+        cls._assert_transfer_scope(
+            db,
+            actor,
+            company_id,
+            source_site_id=transfer.source_site_id,
+            destination_site_id=transfer.destination_site_id,
+            entity_id=str(transfer.id),
+        )
         if transfer.status != "draft":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -490,6 +569,14 @@ class AssetTransferService:
             )
 
         asset = cls._lock_asset(db, company_id, transfer.asset_id)
+        cls._assert_transfer_scope(
+            db,
+            actor,
+            company_id,
+            source_site_id=asset.site_id,
+            destination_site_id=transfer.destination_site_id,
+            entity_id=str(transfer.id),
+        )
         cls._check_asset_eligibility(db, asset)
         cls._check_no_active_transfer(db, company_id, asset.id, exclude_transfer_id=transfer.id)
 
@@ -539,6 +626,14 @@ class AssetTransferService:
         cls._lock_company(db, company_id)
 
         transfer = cls._lock_transfer(db, company_id, transfer_id)
+        cls._assert_transfer_scope(
+            db,
+            actor,
+            company_id,
+            source_site_id=transfer.source_site_id,
+            destination_site_id=transfer.destination_site_id,
+            entity_id=str(transfer.id),
+        )
         if transfer.status != "pending_approval":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -599,6 +694,14 @@ class AssetTransferService:
         cls._lock_company(db, company_id)
 
         transfer = cls._lock_transfer(db, company_id, transfer_id)
+        cls._assert_transfer_scope(
+            db,
+            actor,
+            company_id,
+            source_site_id=transfer.source_site_id,
+            destination_site_id=transfer.destination_site_id,
+            entity_id=str(transfer.id),
+        )
         if transfer.status != "pending_approval":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -662,6 +765,14 @@ class AssetTransferService:
         """Cancels a transfer prior to physical dispatch ('draft', 'pending_approval', 'approved')."""
         cls._lock_company(db, company_id)
         transfer = cls._lock_transfer(db, company_id, transfer_id)
+        cls._assert_transfer_scope(
+            db,
+            actor,
+            company_id,
+            source_site_id=transfer.source_site_id,
+            destination_site_id=transfer.destination_site_id,
+            entity_id=str(transfer.id),
+        )
 
         # Permitted caller: either original creator OR user with asset.assignment.manage
         is_creator = transfer.created_by_id == actor.user.id
@@ -748,6 +859,14 @@ class AssetTransferService:
 
         # 1. Lock transfer
         transfer = cls._lock_transfer(db, company_id, transfer_id)
+        cls._assert_transfer_scope(
+            db,
+            actor,
+            company_id,
+            source_site_id=transfer.source_site_id,
+            destination_site_id=transfer.destination_site_id,
+            entity_id=str(transfer.id),
+        )
         if transfer.status != "approved":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -883,6 +1002,14 @@ class AssetTransferService:
 
         # 1. Lock transfer
         transfer = cls._lock_transfer(db, company_id, transfer_id)
+        cls._assert_transfer_scope(
+            db,
+            actor,
+            company_id,
+            source_site_id=transfer.source_site_id,
+            destination_site_id=transfer.destination_site_id,
+            entity_id=str(transfer.id),
+        )
         if transfer.status != "dispatched":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -995,9 +1122,26 @@ class AssetTransferService:
         return transfer
 
     @classmethod
-    def get_transfer(cls, db: Session, company_id: UUID, transfer_id: UUID) -> AssetTransfer:
+    def get_transfer(
+        cls,
+        db: Session,
+        company_id: UUID,
+        transfer_id: UUID,
+        *,
+        actor: CurrentActor | None = None,
+    ) -> AssetTransfer:
         """Retrieves an AssetTransfer within company scope without row locking."""
-        return cls._get_transfer(db, company_id, transfer_id)
+        transfer = cls._get_transfer(db, company_id, transfer_id)
+        if actor is not None:
+            cls._assert_transfer_scope(
+                db,
+                actor,
+                company_id,
+                source_site_id=transfer.source_site_id,
+                destination_site_id=transfer.destination_site_id,
+                entity_id=str(transfer.id),
+            )
+        return transfer
 
     @classmethod
     def list_transfers(
@@ -1013,6 +1157,7 @@ class AssetTransferService:
         date_to: date | datetime | None = None,
         limit: int = 50,
         offset: int = 0,
+        allowed_site_ids: frozenset[UUID] | None = None,
     ) -> list[AssetTransfer]:
         """Lists transfers within company scope with optional composable filters."""
         if date_from is not None and date_to is not None:
@@ -1024,7 +1169,10 @@ class AssetTransferService:
                     detail="date_from cannot be later than date_to",
                 )
 
-        query = select(AssetTransfer).where(AssetTransfer.company_id == company_id)
+        query = apply_transfer_site_scope(
+            select(AssetTransfer).where(AssetTransfer.company_id == company_id),
+            allowed_site_ids,
+        )
         if asset_id is not None:
             query = query.where(AssetTransfer.asset_id == asset_id)
         if status is not None:

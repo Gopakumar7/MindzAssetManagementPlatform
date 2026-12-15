@@ -1397,6 +1397,25 @@ class CompanyMembership(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
 
+class CompanyMembershipScope(Base):
+    __tablename__ = 'company_membership_scopes'
+    __table_args__ = (
+        UniqueConstraint('membership_id', 'site_id', name='uq_membership_scopes_membership_site'),
+        ForeignKeyConstraint(
+            ['company_id', 'site_id'],
+            ['sites.company_id', 'sites.id'],
+            ondelete='RESTRICT',
+            name='fk_membership_scopes_company_site',
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False, index=True)
+    membership_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('company_memberships.id', ondelete='CASCADE'), nullable=False, index=True)
+    site_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
 class SystemRoleAssignment(Base):
     __tablename__ = 'system_role_assignments'
     __table_args__ = (UniqueConstraint('user_id', 'role_id', name='uq_system_role_assignments_user_role'),)

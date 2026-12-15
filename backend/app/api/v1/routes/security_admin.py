@@ -17,8 +17,10 @@ from app.models import (
     AuthSession,
     AuditEvent,
     CompanyMembership,
+    CompanyMembershipScope,
     Permission,
     Role,
+    Site,
     SystemRoleAssignment,
     User,
     UserInvitation,
@@ -29,6 +31,7 @@ from app.schemas import (
     InvitationCreateRequest,
     InvitationCreateResponse,
     MemberRead,
+    MembershipSiteScopeUpdateRequest,
     MembershipUpdateRequest,
     RolePermissionsUpdateRequest,
     RoleRead,
@@ -37,6 +40,7 @@ from app.security import (
     CurrentActor,
     actor_has_permission,
     current_actor,
+    get_actor_site_scope,
     is_company_permission,
     is_system_permission,
     permission_codes,
@@ -57,6 +61,55 @@ def list_company_roles(
         RoleRead(code=role.code, name=role.name, scope=role.scope, permissions=sorted(assigned_permission_codes(db, role.id)))
         for role in roles
     ]
+
+
+def _member_site_ids(db: Session, company_id: UUID, membership_id: UUID) -> list[UUID]:
+    return sorted(
+        db.scalars(
+            select(CompanyMembershipScope.site_id).where(
+                CompanyMembershipScope.company_id == company_id,
+                CompanyMembershipScope.membership_id == membership_id,
+            )
+        ).all(),
+        key=str,
+    )
+
+
+def _apply_member_site_scopes(
+    db: Session,
+    company_id: UUID,
+    membership: CompanyMembership,
+    site_ids: list[UUID],
+    actor: CurrentActor,
+) -> list[UUID]:
+    unique_ids = list(dict.fromkeys(site_ids))
+    actor_scope = get_actor_site_scope(db, actor.user.id, company_id)
+    if actor_scope is not None:
+        if not unique_ids or not set(unique_ids).issubset(actor_scope):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail='Cannot grant site access outside your own authorised branch/site scope',
+            )
+    if unique_ids:
+        valid_ids = set(
+            db.scalars(
+                select(Site.id).where(Site.company_id == company_id, Site.id.in_(unique_ids))
+            ).all()
+        )
+        if len(valid_ids) != len(unique_ids):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail='One or more site_ids do not belong to this company',
+            )
+    db.execute(
+        delete(CompanyMembershipScope).where(
+            CompanyMembershipScope.company_id == company_id,
+            CompanyMembershipScope.membership_id == membership.id,
+        )
+    )
+    for sid in unique_ids:
+        db.add(CompanyMembershipScope(company_id=company_id, membership_id=membership.id, site_id=sid))
+    return sorted(unique_ids, key=str)
 
 
 @router.get('/companies/{company_id}/members', response_model=list[MemberRead])
@@ -80,6 +133,7 @@ def list_members(
             status=membership.status,
             role_code=role.code,
             role_name=role.name,
+            allowed_site_ids=_member_site_ids(db, company_id, membership.id),
             created_at=membership.created_at,
         )
         for membership, user, role in rows
@@ -191,6 +245,8 @@ def update_member(
             )
         ).all():
             invitation.revoked_at = now
+    if 'allowed_site_ids' in changes and changes['allowed_site_ids'] is not None:
+        _apply_member_site_scopes(db, company_id, membership, changes['allowed_site_ids'], actor)
     record_security_event(
         db,
         action='security.member.updated',
@@ -199,7 +255,7 @@ def update_member(
         actor_id=actor.user.id,
         company_id=company_id,
         outcome='success',
-        changes=changes,
+        changes={k: ([str(v) for v in val] if k == 'allowed_site_ids' and val is not None else val) for k, val in changes.items()},
     )
     db.commit()
     user = db.get(User, membership.user_id)
@@ -211,6 +267,52 @@ def update_member(
         status=membership.status,
         role_code=role.code,
         role_name=role.name,
+        allowed_site_ids=_member_site_ids(db, company_id, membership.id),
+        created_at=membership.created_at,
+    )
+
+
+@router.put('/companies/{company_id}/members/{membership_id}/sites', response_model=MemberRead)
+def set_member_site_scopes(
+    company_id: UUID,
+    membership_id: UUID,
+    payload: MembershipSiteScopeUpdateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('company.members.manage')),
+):
+    membership = db.scalar(
+        select(CompanyMembership).where(
+            CompanyMembership.id == membership_id,
+            CompanyMembership.company_id == company_id,
+        )
+    )
+    if membership is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Membership not found')
+    if membership.user_id == actor.user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='You cannot change your own membership')
+    previous_sites = [str(s) for s in _member_site_ids(db, company_id, membership.id)]
+    updated_sites = _apply_member_site_scopes(db, company_id, membership, payload.site_ids, actor)
+    record_security_event(
+        db,
+        action='security.member.site_scope_updated',
+        entity_type='CompanyMembership',
+        entity_id=str(membership.id),
+        actor_id=actor.user.id,
+        company_id=company_id,
+        outcome='success',
+        changes={'previous_site_ids': previous_sites, 'allowed_site_ids': [str(s) for s in updated_sites]},
+    )
+    db.commit()
+    user = db.get(User, membership.user_id)
+    role = db.get(Role, membership.role_id)
+    return MemberRead(
+        id=user.id,
+        email=user.email,
+        membership_id=membership.id,
+        status=membership.status,
+        role_code=role.code,
+        role_name=role.name,
+        allowed_site_ids=updated_sites,
         created_at=membership.created_at,
     )
 

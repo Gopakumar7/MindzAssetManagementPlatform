@@ -43,7 +43,14 @@ from app.schemas import (
     PreventivePlanChecklistCreate,
     PreventivePlanChecklistRead,
 )
-from app.security import CurrentActor, current_actor, require_permission
+from app.security import (
+    CurrentActor,
+    apply_asset_site_scope,
+    assert_site_in_scope,
+    current_actor,
+    get_actor_site_scope,
+    require_permission,
+)
 from app.services import get_company
 
 router = APIRouter(
@@ -164,13 +171,18 @@ def list_maintenance_users(company_id: UUID, db: Session = Depends(get_db)):
 @router.get(
     '/assets/{asset_id}/service-contracts',
     response_model=list[AssetServiceContractRead],
-    dependencies=[Depends(require_permission('maintenance.read'))],
 )
-def list_service_contracts(company_id: UUID, asset_id: UUID, db: Session = Depends(get_db)):
+def list_service_contracts(
+    company_id: UUID,
+    asset_id: UUID,
+    actor: CurrentActor = Depends(require_permission('maintenance.read')),
+    db: Session = Depends(get_db),
+):
     get_company(db, company_id)
-    asset = db.scalar(select(Asset.id).where(Asset.company_id == company_id, Asset.id == asset_id))
+    asset = db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == asset_id))
     if asset is None:
         raise HTTPException(status_code=404, detail='Asset not found')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     contracts = db.scalars(
         select(AssetServiceContract)
         .where(
@@ -199,6 +211,7 @@ def create_service_contract(
     asset = db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == asset_id))
     if asset is None:
         raise HTTPException(status_code=404, detail='Asset not found')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
 
     supplier = None
     if payload.supplier_id is not None:
@@ -278,6 +291,15 @@ def cancel_service_contract(
     )
     if contract is None:
         raise HTTPException(status_code=404, detail='Service contract not found')
+    contract_asset = db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == contract.asset_id))
+    assert_site_in_scope(
+        db,
+        actor.user.id,
+        company_id,
+        contract_asset.site_id if contract_asset is not None else None,
+        entity_type='AssetServiceContract',
+        entity_id=str(contract.id),
+    )
     if contract.status == 'cancelled':
         raise HTTPException(status_code=409, detail='Service contract is already cancelled')
     contract.status = 'cancelled'
@@ -298,20 +320,22 @@ def cancel_service_contract(
 @router.get(
     '/maintenance-requests',
     response_model=list[MaintenanceRequestRead],
-    dependencies=[Depends(require_permission('maintenance.read'))],
 )
 def list_maintenance_requests(
     company_id: UUID,
     asset_id: UUID | None = None,
     status_filter: str | None = Query(default=None, alias='status'),
+    actor: CurrentActor = Depends(require_permission('maintenance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    query = apply_asset_site_scope(
         select(MaintenanceRequest, Asset.asset_number)
         .join(Asset, (Asset.company_id == MaintenanceRequest.company_id) & (Asset.id == MaintenanceRequest.asset_id))
         .where(MaintenanceRequest.company_id == company_id)
-        .order_by(MaintenanceRequest.created_at.desc(), MaintenanceRequest.id)
+        .order_by(MaintenanceRequest.created_at.desc(), MaintenanceRequest.id),
+        allowed_sites,
     )
     if asset_id is not None:
         query = query.where(MaintenanceRequest.asset_id == asset_id)
@@ -343,6 +367,7 @@ def create_maintenance_request(
     )
     if asset is None:
         raise HTTPException(status_code=404, detail='Asset not found in this company')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     if asset.status == 'reversed':
         raise HTTPException(status_code=409, detail='Reversed assets cannot be submitted for maintenance')
     if asset.status == 'in_transit':
@@ -404,6 +429,15 @@ def update_maintenance_request(
     )
     if request is None:
         raise HTTPException(status_code=404, detail='Maintenance request not found')
+    req_asset = db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == request.asset_id))
+    assert_site_in_scope(
+        db,
+        actor.user.id,
+        company_id,
+        req_asset.site_id if req_asset is not None else None,
+        entity_type='MaintenanceRequest',
+        entity_id=str(request.id),
+    )
 
     updates = payload.model_dump(exclude_unset=True)
     if request.status == 'closed' and updates:
@@ -474,29 +508,39 @@ def update_maintenance_request(
 # =====================================================================
 
 
-def _plan_read(db: Session, plan: PreventiveMaintenancePlan) -> PreventiveMaintenancePlanRead:
+def _plan_read(
+    db: Session,
+    plan: PreventiveMaintenancePlan,
+    allowed_sites: frozenset[UUID] | None = None,
+) -> PreventiveMaintenancePlanRead:
     default_assignee_email = None
     if plan.default_assignee_id:
         user = db.get(User, plan.default_assignee_id)
         if user:
             default_assignee_email = user.email
 
-    asset_count = db.scalar(
-        select(func.count(PreventivePlanAsset.id)).where(
+    asset_count_stmt = (
+        select(func.count(PreventivePlanAsset.id))
+        .join(Asset, (Asset.company_id == PreventivePlanAsset.company_id) & (Asset.id == PreventivePlanAsset.asset_id))
+        .where(
             PreventivePlanAsset.company_id == plan.company_id,
             PreventivePlanAsset.plan_id == plan.id,
             PreventivePlanAsset.is_active == True,
         )
-    ) or 0
+    )
+    asset_count = db.scalar(apply_asset_site_scope(asset_count_stmt, allowed_sites)) or 0
 
-    next_due_date = db.scalar(
-        select(func.min(PreventiveMaintenanceSchedule.scheduled_date)).where(
+    next_due_stmt = (
+        select(func.min(PreventiveMaintenanceSchedule.scheduled_date))
+        .join(Asset, (Asset.company_id == PreventiveMaintenanceSchedule.company_id) & (Asset.id == PreventiveMaintenanceSchedule.asset_id))
+        .where(
             PreventiveMaintenanceSchedule.company_id == plan.company_id,
             PreventiveMaintenanceSchedule.plan_id == plan.id,
             PreventiveMaintenanceSchedule.status == 'scheduled',
             PreventiveMaintenanceSchedule.scheduled_date >= date.today(),
         )
     )
+    next_due_date = db.scalar(apply_asset_site_scope(next_due_stmt, allowed_sites))
 
     return PreventiveMaintenancePlanRead(
         id=plan.id,
@@ -526,7 +570,6 @@ def _plan_read(db: Session, plan: PreventiveMaintenancePlan) -> PreventiveMainte
 @router.get(
     '/preventive-plans',
     response_model=list[PreventiveMaintenancePlanRead],
-    dependencies=[Depends(require_permission('maintenance.read'))],
 )
 def list_preventive_plans(
     company_id: UUID,
@@ -536,9 +579,11 @@ def list_preventive_plans(
     search: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    actor: CurrentActor = Depends(require_permission('maintenance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
     query = (
         select(PreventiveMaintenancePlan)
         .where(PreventiveMaintenancePlan.company_id == company_id)
@@ -560,7 +605,7 @@ def list_preventive_plans(
             )
         )
     plans = db.scalars(query.offset(offset).limit(limit)).all()
-    return [_plan_read(db, plan) for plan in plans]
+    return [_plan_read(db, plan, allowed_sites) for plan in plans]
 
 
 @router.post(
@@ -588,20 +633,21 @@ def create_preventive_plan(
             status_code=status.HTTP_409_CONFLICT,
             detail="Numbering sequence for preventive maintenance plans is inactive.",
         ) from exc
-    return _plan_read(db, plan)
+    return _plan_read(db, plan, get_actor_site_scope(db, actor.user.id, company_id))
 
 
 @router.get(
     '/preventive-plans/{plan_id}',
     response_model=PreventiveMaintenancePlanRead,
-    dependencies=[Depends(require_permission('maintenance.read'))],
 )
 def get_preventive_plan(
     company_id: UUID,
     plan_id: UUID,
+    actor: CurrentActor = Depends(require_permission('maintenance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
     plan = db.scalar(
         select(PreventiveMaintenancePlan).where(
             PreventiveMaintenancePlan.company_id == company_id,
@@ -610,7 +656,7 @@ def get_preventive_plan(
     )
     if not plan:
         raise HTTPException(status_code=404, detail='Preventive maintenance plan not found')
-    return _plan_read(db, plan)
+    return _plan_read(db, plan, allowed_sites)
 
 
 @router.patch(
@@ -627,7 +673,7 @@ def update_preventive_plan(
 ):
     get_company(db, company_id, active=True)
     plan = PreventiveMaintenanceService.update_plan(db, company_id, plan_id, payload, actor)
-    return _plan_read(db, plan)
+    return _plan_read(db, plan, get_actor_site_scope(db, actor.user.id, company_id))
 
 
 @router.post(
@@ -644,21 +690,22 @@ def set_preventive_plan_status(
 ):
     get_company(db, company_id, active=True)
     plan = PreventiveMaintenanceService.set_plan_status(db, company_id, plan_id, status_val, actor)
-    return _plan_read(db, plan)
+    return _plan_read(db, plan, get_actor_site_scope(db, actor.user.id, company_id))
 
 
 @router.get(
     '/preventive-plans/{plan_id}/assets',
     response_model=list[PreventivePlanAssetRead],
-    dependencies=[Depends(require_permission('maintenance.read'))],
 )
 def list_plan_assets(
     company_id: UUID,
     plan_id: UUID,
+    actor: CurrentActor = Depends(require_permission('maintenance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    query = apply_asset_site_scope(
         select(PreventivePlanAsset, Asset.asset_number, Asset.model, AssetCategory.name)
         .join(Asset, (Asset.company_id == PreventivePlanAsset.company_id) & (Asset.id == PreventivePlanAsset.asset_id))
         .outerjoin(AssetCategory, (AssetCategory.company_id == Asset.company_id) & (AssetCategory.id == Asset.category_id))
@@ -667,7 +714,8 @@ def list_plan_assets(
             PreventivePlanAsset.plan_id == plan_id,
             PreventivePlanAsset.is_active == True,
         )
-        .order_by(Asset.asset_number.asc())
+        .order_by(Asset.asset_number.asc()),
+        allowed_sites,
     )
     rows = db.execute(query).all()
     return [
@@ -700,7 +748,7 @@ def add_plan_assets(
 ):
     get_company(db, company_id, active=True)
     PreventiveMaintenanceService.add_assets_to_plan(db, company_id, plan_id, payload.asset_ids, actor)
-    return list_plan_assets(company_id=company_id, plan_id=plan_id, db=db)
+    return list_plan_assets(company_id=company_id, plan_id=plan_id, actor=actor, db=db)
 
 
 @router.delete(
@@ -833,7 +881,6 @@ def delete_plan_checklist_item(
 @router.get(
     '/preventive-schedules',
     response_model=list[PreventiveMaintenanceScheduleRead],
-    dependencies=[Depends(require_permission('maintenance.read'))],
 )
 def list_preventive_schedules(
     company_id: UUID,
@@ -844,10 +891,12 @@ def list_preventive_schedules(
     to_date: date | None = None,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    actor: CurrentActor = Depends(require_permission('maintenance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    query = apply_asset_site_scope(
         select(
             PreventiveMaintenanceSchedule,
             PreventiveMaintenancePlan.plan_reference,
@@ -871,7 +920,8 @@ def list_preventive_schedules(
             & (MaintenanceRequest.id == PreventiveMaintenanceSchedule.work_order_id),
         )
         .where(PreventiveMaintenanceSchedule.company_id == company_id)
-        .order_by(PreventiveMaintenanceSchedule.scheduled_date.asc())
+        .order_by(PreventiveMaintenanceSchedule.scheduled_date.asc()),
+        allowed_sites,
     )
     if plan_id:
         query = query.where(PreventiveMaintenanceSchedule.plan_id == plan_id)
@@ -919,9 +969,10 @@ def trigger_work_order_generation(
     actor: CurrentActor = Depends(require_permission('maintenance.manage')),
 ):
     get_company(db, company_id, active=True)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
     try:
         generated = PreventiveMaintenanceService.generate_due_work_orders(
-            db, company_id, target_date=target_date, actor_id=actor.user.id
+            db, company_id, target_date=target_date, actor_id=actor.user.id, allowed_site_ids=allowed_sites
         )
     except SequenceNotFoundError as exc:
         raise HTTPException(
@@ -944,7 +995,6 @@ def trigger_work_order_generation(
 @router.get(
     '/work-orders',
     response_model=list[MaintenanceWorkOrderRead],
-    dependencies=[Depends(require_permission('maintenance.read'))],
 )
 def list_work_orders(
     company_id: UUID,
@@ -955,10 +1005,12 @@ def list_work_orders(
     search: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    actor: CurrentActor = Depends(require_permission('maintenance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    query = apply_asset_site_scope(
         select(
             MaintenanceRequest,
             Asset.asset_number,
@@ -971,7 +1023,8 @@ def list_work_orders(
             & (PreventiveMaintenancePlan.id == MaintenanceRequest.preventive_plan_id),
         )
         .where(MaintenanceRequest.company_id == company_id)
-        .order_by(MaintenanceRequest.reported_date.desc(), MaintenanceRequest.created_at.desc())
+        .order_by(MaintenanceRequest.reported_date.desc(), MaintenanceRequest.created_at.desc()),
+        allowed_sites,
     )
     if origin_filter and origin_filter != 'all':
         query = query.where(MaintenanceRequest.origin == origin_filter)
@@ -1034,14 +1087,31 @@ def list_work_orders(
 @router.get(
     '/work-orders/{work_order_id}/checklist',
     response_model=list[MaintenanceChecklistItemRead],
-    dependencies=[Depends(require_permission('maintenance.read'))],
 )
 def get_work_order_checklist(
     company_id: UUID,
     work_order_id: UUID,
+    actor: CurrentActor = Depends(require_permission('maintenance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    work_order = db.scalar(
+        select(MaintenanceRequest).where(
+            MaintenanceRequest.company_id == company_id,
+            MaintenanceRequest.id == work_order_id,
+        )
+    )
+    if work_order is None:
+        raise HTTPException(status_code=404, detail='Work order not found')
+    wo_asset = db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == work_order.asset_id))
+    assert_site_in_scope(
+        db,
+        actor.user.id,
+        company_id,
+        wo_asset.site_id if wo_asset is not None else None,
+        entity_type='MaintenanceRequest',
+        entity_id=str(work_order.id),
+    )
     query = (
         select(MaintenanceChecklistItem, User.email)
         .outerjoin(User, User.id == MaintenanceChecklistItem.completed_by_id)

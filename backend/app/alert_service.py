@@ -10,6 +10,7 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.audit import record_security_event
+from app.security import apply_asset_site_scope, assert_site_in_scope, get_actor_site_scope
 from app.models import (
     Asset,
     AssetAlert,
@@ -469,35 +470,77 @@ def sync_company_alerts(
     )
 
 
-def get_alert_summary(db: Session, company_id: UUID) -> AssetAlertSummary:
+def _apply_alert_site_scope(stmt, allowed_site_ids: frozenset[UUID] | None):
+    if allowed_site_ids is None:
+        return stmt
+    return apply_asset_site_scope(
+        stmt.join(
+            Asset,
+            (Asset.company_id == AssetAlert.company_id) & (Asset.id == AssetAlert.asset_id),
+        ),
+        allowed_site_ids,
+    )
+
+
+def _assert_alert_in_scope(db: Session, company_id: UUID, alert: AssetAlert, user_id: UUID) -> None:
+    allowed_sites = get_actor_site_scope(db, user_id, company_id)
+    if allowed_sites is None:
+        return
+    site_id = None
+    if alert.asset_id is not None:
+        site_id = db.scalar(
+            select(Asset.site_id).where(Asset.company_id == company_id, Asset.id == alert.asset_id)
+        )
+    assert_site_in_scope(
+        db,
+        user_id,
+        company_id,
+        site_id,
+        entity_type='AssetAlert',
+        entity_id=str(alert.id),
+    )
+
+
+def get_alert_summary(
+    db: Session,
+    company_id: UUID,
+    *,
+    allowed_site_ids: frozenset[UUID] | None = None,
+) -> AssetAlertSummary:
     """Returns aggregated summary metrics of active and historical alerts."""
     status_counts = dict(
         db.execute(
-            select(AssetAlert.status, func.count(AssetAlert.id))
-            .where(AssetAlert.company_id == company_id)
-            .group_by(AssetAlert.status)
+            _apply_alert_site_scope(
+                select(AssetAlert.status, func.count(AssetAlert.id))
+                .where(AssetAlert.company_id == company_id),
+                allowed_site_ids,
+            ).group_by(AssetAlert.status)
         ).all()
     )
 
     severity_counts = dict(
         db.execute(
-            select(AssetAlert.severity, func.count(AssetAlert.id))
-            .where(
-                AssetAlert.company_id == company_id,
-                AssetAlert.status.in_(['open', 'acknowledged']),
-            )
-            .group_by(AssetAlert.severity)
+            _apply_alert_site_scope(
+                select(AssetAlert.severity, func.count(AssetAlert.id))
+                .where(
+                    AssetAlert.company_id == company_id,
+                    AssetAlert.status.in_(['open', 'acknowledged']),
+                ),
+                allowed_site_ids,
+            ).group_by(AssetAlert.severity)
         ).all()
     )
 
     type_counts = dict(
         db.execute(
-            select(AssetAlert.alert_type, func.count(AssetAlert.id))
-            .where(
-                AssetAlert.company_id == company_id,
-                AssetAlert.status.in_(['open', 'acknowledged']),
-            )
-            .group_by(AssetAlert.alert_type)
+            _apply_alert_site_scope(
+                select(AssetAlert.alert_type, func.count(AssetAlert.id))
+                .where(
+                    AssetAlert.company_id == company_id,
+                    AssetAlert.status.in_(['open', 'acknowledged']),
+                ),
+                allowed_site_ids,
+            ).group_by(AssetAlert.alert_type)
         ).all()
     )
 
@@ -522,13 +565,15 @@ def get_alerts(
     search: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    *,
+    allowed_site_ids: frozenset[UUID] | None = None,
 ) -> list[AssetAlertRead]:
     """Queries alerts for a company with filters, joins actor emails, and returns structured models."""
     resp_user = aliased(User, name='resp_user')
     ack_user = aliased(User, name='ack_user')
     res_user = aliased(User, name='res_user')
 
-    stmt = (
+    stmt = _apply_alert_site_scope(
         select(
             AssetAlert,
             resp_user.email.label('responsible_user_email'),
@@ -538,7 +583,8 @@ def get_alerts(
         .outerjoin(resp_user, resp_user.id == AssetAlert.responsible_user_id)
         .outerjoin(ack_user, ack_user.id == AssetAlert.acknowledged_by_id)
         .outerjoin(res_user, res_user.id == AssetAlert.resolved_by_id)
-        .where(AssetAlert.company_id == company_id)
+        .where(AssetAlert.company_id == company_id),
+        allowed_site_ids,
     )
 
     if status_filter:
@@ -624,6 +670,7 @@ def acknowledge_alert(
     )
     if alert is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Alert not found')
+    _assert_alert_in_scope(db, company_id, alert, user_id)
     if alert.status not in ('open', 'acknowledged'):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -666,6 +713,7 @@ def assign_alert(
     )
     if alert is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Alert not found')
+    _assert_alert_in_scope(db, company_id, alert, user_id)
 
     membership = db.scalar(
         select(CompanyMembership).where(
@@ -720,6 +768,7 @@ def resolve_alert(
     )
     if alert is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Alert not found')
+    _assert_alert_in_scope(db, company_id, alert, user_id)
     if alert.status == 'resolved':
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -766,6 +815,7 @@ def dismiss_alert(
     )
     if alert is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Alert not found')
+    _assert_alert_in_scope(db, company_id, alert, user_id)
     if alert.status == 'dismissed':
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

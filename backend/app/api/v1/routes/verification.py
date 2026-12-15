@@ -41,7 +41,17 @@ from app.schemas import (
     VerificationUnregisteredAssetRead,
     VerificationUnregisteredAssetRegister,
 )
-from app.security import CurrentActor, current_actor, require_permission
+from app.security import (
+    CurrentActor,
+    apply_asset_site_scope,
+    apply_campaign_site_scope,
+    apply_site_id_scope,
+    assert_campaign_in_scope,
+    assert_site_in_scope,
+    current_actor,
+    get_actor_site_scope,
+    require_permission,
+)
 from app.services import get_company, next_asset_number, record_history
 from app.reference_service import (
     ReferenceNumberService,
@@ -114,16 +124,22 @@ def _compute_campaign_metrics(db: Session, company_id: UUID, campaign_id: UUID) 
 @router.get(
     '/verification-campaigns',
     response_model=list[VerificationCampaignRead],
-    dependencies=[Depends(require_permission('verification.read'))],
 )
 def list_campaigns(
     company_id: UUID,
     status_filter: str | None = Query(None, alias='status'),
     search: str | None = Query(None),
+    actor: CurrentActor = Depends(require_permission('verification.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = select(VerificationCampaign).where(VerificationCampaign.company_id == company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    query = apply_campaign_site_scope(
+        db,
+        select(VerificationCampaign).where(VerificationCampaign.company_id == company_id),
+        company_id,
+        allowed_sites,
+    )
     if status_filter:
         query = query.where(VerificationCampaign.status == status_filter)
     if search:
@@ -220,14 +236,18 @@ def create_campaign(
                 raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f'Invalid category ID: {cid}')
             cat_ids.append(str(cid))
 
-    # Validate locations if supplied
+    # Validate locations if supplied (and enforce site scope for restricted actors)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
     loc_ids = []
     if payload.scope_location_ids:
         for lid in payload.scope_location_ids:
-            loc = db.scalar(select(Location.id).where(Location.company_id == company_id, Location.id == lid))
+            loc = db.scalar(select(Location).where(Location.company_id == company_id, Location.id == lid))
             if loc is None:
                 raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f'Invalid location ID: {lid}')
+            assert_site_in_scope(db, actor.user.id, company_id, loc.site_id, entity_type='Site', entity_id=str(loc.site_id))
             loc_ids.append(str(lid))
+    elif allowed_sites is not None:
+        assert_site_in_scope(db, actor.user.id, company_id, None, entity_type='VerificationCampaign')
 
     campaign = VerificationCampaign(
         company_id=company_id,
@@ -271,11 +291,11 @@ def create_campaign(
 @router.get(
     '/verification-campaigns/{campaign_id}',
     response_model=VerificationCampaignRead,
-    dependencies=[Depends(require_permission('verification.read'))],
 )
 def get_campaign(
     company_id: UUID,
     campaign_id: UUID,
+    actor: CurrentActor = Depends(require_permission('verification.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
@@ -287,6 +307,7 @@ def get_campaign(
     )
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
 
     metrics = _compute_campaign_metrics(db, company_id, campaign.id)
     creator = db.get(User, campaign.created_by_id)
@@ -333,6 +354,7 @@ def update_campaign(
     )
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    allowed_sites = assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
 
     if campaign.status != 'draft':
         raise HTTPException(
@@ -367,10 +389,13 @@ def update_campaign(
     if payload.scope_location_ids is not None:
         loc_ids = []
         for lid in payload.scope_location_ids:
-            loc = db.scalar(select(Location.id).where(Location.company_id == company_id, Location.id == lid))
+            loc = db.scalar(select(Location).where(Location.company_id == company_id, Location.id == lid))
             if loc is None:
                 raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f'Invalid location ID: {lid}')
+            assert_site_in_scope(db, actor.user.id, company_id, loc.site_id, entity_type='Site', entity_id=str(loc.site_id))
             loc_ids.append(str(lid))
+        if allowed_sites is not None and not loc_ids:
+            assert_site_in_scope(db, actor.user.id, company_id, None, entity_type='VerificationCampaign', entity_id=str(campaign.id))
         campaign.scope_location_ids = loc_ids or None
 
     campaign.updated_at = _utc_now()
@@ -422,6 +447,7 @@ def transition_campaign_status(
     )
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
 
     target_status = payload.status
     current_status = campaign.status
@@ -574,7 +600,6 @@ def transition_campaign_status(
 @router.get(
     '/verification-campaigns/{campaign_id}/expected-assets',
     response_model=list[VerificationExpectedAssetRead],
-    dependencies=[Depends(require_permission('verification.read'))],
 )
 def list_expected_assets(
     company_id: UUID,
@@ -583,19 +608,21 @@ def list_expected_assets(
     verified: bool | None = Query(None),
     category_id: UUID | None = Query(None),
     location_id: UUID | None = Query(None),
+    actor: CurrentActor = Depends(require_permission('verification.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
     campaign = db.scalar(
-        select(VerificationCampaign.id).where(
+        select(VerificationCampaign).where(
             VerificationCampaign.company_id == company_id,
             VerificationCampaign.id == campaign_id,
         )
     )
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    allowed_sites = assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
 
-    query = (
+    query = apply_asset_site_scope(
         select(
             VerificationExpectedAsset,
             Asset.asset_number,
@@ -623,7 +650,8 @@ def list_expected_assets(
         .where(
             VerificationExpectedAsset.company_id == company_id,
             VerificationExpectedAsset.campaign_id == campaign_id,
-        )
+        ),
+        allowed_sites,
     )
 
     if category_id:
@@ -706,7 +734,6 @@ def list_expected_assets(
 @router.get(
     '/verification-campaigns/{campaign_id}/expected-assets-preview',
     response_model=list[VerificationExpectedAssetRead],
-    dependencies=[Depends(require_permission('verification.read'))],
 )
 def preview_expected_assets(
     company_id: UUID,
@@ -714,6 +741,7 @@ def preview_expected_assets(
     search: str | None = Query(None),
     category_id: UUID | None = Query(None),
     location_id: UUID | None = Query(None),
+    actor: CurrentActor = Depends(require_permission('verification.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
@@ -725,6 +753,7 @@ def preview_expected_assets(
     )
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    allowed_sites = assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
 
     if campaign.status != 'draft':
         raise HTTPException(
@@ -732,7 +761,7 @@ def preview_expected_assets(
             detail=f'Expected assets preview is only available for draft campaigns. Current status: "{campaign.status}"',
         )
 
-    query = (
+    query = apply_asset_site_scope(
         select(
             Asset,
             AssetCategory.name.label('category_name'),
@@ -747,7 +776,8 @@ def preview_expected_assets(
         .where(
             Asset.company_id == company_id,
             Asset.status.notin_(['disposed', 'reversed']),
-        )
+        ),
+        allowed_sites,
     )
 
     if campaign.scope_category_ids:
@@ -850,6 +880,7 @@ def record_observation(
     )
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
 
     if campaign.status != 'in_progress':
         raise HTTPException(
@@ -866,6 +897,14 @@ def record_observation(
     )
     if expected_asset is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Expected asset not found in this campaign')
+    assert_site_in_scope(
+        db,
+        actor.user.id,
+        company_id,
+        expected_asset.expected_site_id,
+        entity_type='VerificationExpectedAsset',
+        entity_id=str(expected_asset.id),
+    )
 
     # Prevent duplicate observations
     existing_obs = db.scalar(
@@ -892,6 +931,7 @@ def record_observation(
         if loc is None:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='Actual location does not belong to this company')
         actual_site_id = loc.site_id
+        assert_site_in_scope(db, actor.user.id, company_id, actual_site_id, entity_type='Site', entity_id=str(actual_site_id))
 
     # Validate custodian if provided
     actual_custodian_name = None
@@ -1042,6 +1082,7 @@ def record_unregistered_asset(
     )
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
 
     if campaign.status != 'in_progress':
         raise HTTPException(
@@ -1065,6 +1106,7 @@ def record_unregistered_asset(
         if loc is None:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='Location does not belong to this company')
         site_id = loc.site_id
+    assert_site_in_scope(db, actor.user.id, company_id, site_id, entity_type='Site')
 
     unreg = VerificationUnregisteredAsset(
         company_id=company_id,
@@ -1136,16 +1178,25 @@ def record_unregistered_asset(
 @router.get(
     '/verification-campaigns/{campaign_id}/unregistered-assets',
     response_model=list[VerificationUnregisteredAssetRead],
-    dependencies=[Depends(require_permission('verification.read'))],
 )
 def list_unregistered_assets(
     company_id: UUID,
     campaign_id: UUID,
     status_filter: str | None = Query(None, alias='status'),
+    actor: CurrentActor = Depends(require_permission('verification.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = (
+    campaign = db.scalar(
+        select(VerificationCampaign).where(
+            VerificationCampaign.company_id == company_id,
+            VerificationCampaign.id == campaign_id,
+        )
+    )
+    if campaign is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    allowed_sites = assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
+    query = apply_site_id_scope(
         select(
             VerificationUnregisteredAsset,
             AssetCategory.name.label('category_name'),
@@ -1162,7 +1213,9 @@ def list_unregistered_assets(
         .where(
             VerificationUnregisteredAsset.company_id == company_id,
             VerificationUnregisteredAsset.campaign_id == campaign_id,
-        )
+        ),
+        VerificationUnregisteredAsset.site_id,
+        allowed_sites,
     )
     if status_filter:
         query = query.where(VerificationUnregisteredAsset.status == status_filter)
@@ -1200,16 +1253,25 @@ def list_unregistered_assets(
 @router.get(
     '/verification-campaigns/{campaign_id}/discrepancies',
     response_model=list[VerificationDiscrepancyRead],
-    dependencies=[Depends(require_permission('verification.read'))],
 )
 def list_discrepancies(
     company_id: UUID,
     campaign_id: UUID,
     discrepancy_type: str | None = Query(None),
     status_filter: str | None = Query(None, alias='status'),
+    actor: CurrentActor = Depends(require_permission('verification.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    campaign = db.scalar(
+        select(VerificationCampaign).where(
+            VerificationCampaign.company_id == company_id,
+            VerificationCampaign.id == campaign_id,
+        )
+    )
+    if campaign is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    allowed_sites = assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
     query = (
         select(
             VerificationDiscrepancy,
@@ -1219,12 +1281,20 @@ def list_discrepancies(
         )
         .join(VerificationCampaign, VerificationCampaign.id == VerificationDiscrepancy.campaign_id)
         .outerjoin(Asset, Asset.id == VerificationDiscrepancy.asset_id)
+        .outerjoin(VerificationUnregisteredAsset, VerificationUnregisteredAsset.discrepancy_id == VerificationDiscrepancy.id)
         .outerjoin(User, User.id == VerificationDiscrepancy.resolved_by_id)
         .where(
             VerificationDiscrepancy.company_id == company_id,
             VerificationDiscrepancy.campaign_id == campaign_id,
         )
     )
+    if allowed_sites is not None:
+        query = query.where(
+            or_(
+                Asset.site_id.in_(allowed_sites),
+                VerificationUnregisteredAsset.site_id.in_(allowed_sites),
+            )
+        )
     if discrepancy_type:
         query = query.where(VerificationDiscrepancy.discrepancy_type == discrepancy_type)
     if status_filter:
@@ -1272,6 +1342,15 @@ def resolve_discrepancy(
     actor: CurrentActor = Depends(current_actor),
 ):
     get_company(db, company_id)
+    campaign = db.scalar(
+        select(VerificationCampaign).where(
+            VerificationCampaign.company_id == company_id,
+            VerificationCampaign.id == campaign_id,
+        )
+    )
+    if campaign is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
     disc = db.scalar(
         select(VerificationDiscrepancy).where(
             VerificationDiscrepancy.company_id == company_id,
@@ -1281,6 +1360,31 @@ def resolve_discrepancy(
     )
     if disc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Discrepancy not found')
+    if disc.asset_id is not None:
+        linked_asset = db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == disc.asset_id))
+        assert_site_in_scope(
+            db,
+            actor.user.id,
+            company_id,
+            linked_asset.site_id if linked_asset is not None else None,
+            entity_type='VerificationDiscrepancy',
+            entity_id=str(disc.id),
+        )
+    else:
+        linked_unreg = db.scalar(
+            select(VerificationUnregisteredAsset).where(
+                VerificationUnregisteredAsset.company_id == company_id,
+                VerificationUnregisteredAsset.discrepancy_id == disc.id,
+            )
+        )
+        assert_site_in_scope(
+            db,
+            actor.user.id,
+            company_id,
+            linked_unreg.site_id if linked_unreg is not None else None,
+            entity_type='VerificationDiscrepancy',
+            entity_id=str(disc.id),
+        )
 
     if disc.status in ('resolved', 'dismissed'):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Discrepancy is already resolved or dismissed')
@@ -1303,6 +1407,14 @@ def resolve_discrepancy(
 
         if disc.discrepancy_type == 'location_mismatch':
             if obs and obs.actual_location_id:
+                assert_site_in_scope(
+                    db,
+                    actor.user.id,
+                    company_id,
+                    obs.actual_site_id,
+                    entity_type='Site',
+                    entity_id=str(obs.actual_site_id) if obs.actual_site_id else None,
+                )
                 old_loc = asset.location_id
                 asset.location_id = obs.actual_location_id
                 asset.site_id = obs.actual_site_id
@@ -1398,6 +1510,7 @@ def register_unregistered_asset(
     )
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
 
     unreg = db.scalar(
         select(VerificationUnregisteredAsset).where(
@@ -1408,6 +1521,14 @@ def register_unregistered_asset(
     )
     if unreg is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Unregistered asset not found')
+    assert_site_in_scope(
+        db,
+        actor.user.id,
+        company_id,
+        unreg.site_id,
+        entity_type='VerificationUnregisteredAsset',
+        entity_id=str(unreg.id),
+    )
 
     if unreg.status == 'registered':
         raise HTTPException(
@@ -1518,11 +1639,11 @@ def register_unregistered_asset(
 @router.get(
     '/verification-campaigns/{campaign_id}/dashboard',
     response_model=VerificationDashboardSummary,
-    dependencies=[Depends(require_permission('verification.read'))],
 )
 def get_campaign_dashboard(
     company_id: UUID,
     campaign_id: UUID,
+    actor: CurrentActor = Depends(require_permission('verification.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
@@ -1534,6 +1655,7 @@ def get_campaign_dashboard(
     )
     if campaign is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Verification campaign not found')
+    assert_campaign_in_scope(db, actor.user.id, company_id, campaign.id, campaign.scope_location_ids)
 
     metrics = _compute_campaign_metrics(db, company_id, campaign.id)
 

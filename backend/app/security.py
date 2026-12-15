@@ -2,24 +2,30 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import bindparam, false, select, text
 from sqlalchemy.orm import Session
 
 from app.audit import record_security_event
 from app.database import get_db
 from app.models import (
+    Asset,
+    AssetTransfer,
     AuthSession,
     Company,
     CompanyMembership,
+    CompanyMembershipScope,
+    Location,
     Permission,
     Role,
     SystemRoleAssignment,
     User,
+    VerificationCampaign,
     role_permissions,
 )
 
@@ -204,3 +210,275 @@ def permission_codes(db: Session, user_id: UUID, company_id: UUID | None = None)
             Role.scope == 'company',
         )
     return set(db.scalars(query).all())
+
+
+def get_actor_site_scope(db: Session, user_id: UUID, company_id: UUID) -> frozenset[UUID] | None:
+    """Return the server-side authorised site_id set for user_id in company_id.
+
+    Returns None when the actor has unrestricted company-wide access (system
+    administrator or active company membership with no branch/site restrictions).
+    """
+    if _has_system_permission(db, user_id, 'system.companies.manage'):
+        return None
+    membership_id = db.scalar(
+        select(CompanyMembership.id).where(
+            CompanyMembership.user_id == user_id,
+            CompanyMembership.company_id == company_id,
+            CompanyMembership.status == 'active',
+        )
+    )
+    if membership_id is None:
+        return frozenset()
+    scoped_site_ids = list(
+        db.scalars(
+            select(CompanyMembershipScope.site_id).where(
+                CompanyMembershipScope.company_id == company_id,
+                CompanyMembershipScope.membership_id == membership_id,
+            )
+        ).all()
+    )
+    if not scoped_site_ids:
+        return None
+    return frozenset(scoped_site_ids)
+
+
+def _deny_site_scope(
+    db: Session,
+    user_id: UUID,
+    company_id: UUID,
+    site_id: UUID | None,
+    allowed_sites: frozenset[UUID],
+    *,
+    entity_type: str = 'Asset',
+    entity_id: str | None = None,
+) -> None:
+    record_security_event(
+        db,
+        action='authz.scope.denied',
+        entity_type=entity_type,
+        entity_id=entity_id or (str(site_id) if site_id else 'unassigned'),
+        actor_id=user_id,
+        company_id=company_id,
+        outcome='denied',
+        changes={
+            'requested_site_id': str(site_id) if site_id else None,
+            'allowed_site_ids': sorted(str(sid) for sid in allowed_sites),
+        },
+    )
+    db.commit()
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail='Access restricted to authorised branch/site scope',
+    )
+
+
+def assert_site_in_scope(
+    db: Session,
+    user_id: UUID,
+    company_id: UUID,
+    site_id: UUID | None,
+    *,
+    entity_type: str = 'Asset',
+    entity_id: str | None = None,
+) -> frozenset[UUID] | None:
+    """Enforce branch/site-level access restrictions server-side."""
+    allowed_sites = get_actor_site_scope(db, user_id, company_id)
+    if allowed_sites is None:
+        return None
+    if site_id is None or site_id not in allowed_sites:
+        _deny_site_scope(
+            db,
+            user_id,
+            company_id,
+            site_id,
+            allowed_sites,
+            entity_type=entity_type,
+            entity_id=entity_id,
+        )
+    return allowed_sites
+
+
+def assert_sites_in_scope(
+    db: Session,
+    user_id: UUID,
+    company_id: UUID,
+    site_ids: Iterable[UUID | None],
+    *,
+    entity_type: str = 'Asset',
+    entity_id: str | None = None,
+) -> frozenset[UUID] | None:
+    """Enforce that every site_id in site_ids is non-null and within the actor's authorised site scope."""
+    allowed_sites = get_actor_site_scope(db, user_id, company_id)
+    if allowed_sites is None:
+        return None
+    for sid in site_ids:
+        if sid is None or sid not in allowed_sites:
+            _deny_site_scope(
+                db,
+                user_id,
+                company_id,
+                sid,
+                allowed_sites,
+                entity_type=entity_type,
+                entity_id=entity_id,
+            )
+    return allowed_sites
+
+
+def apply_site_id_scope(stmt, column, allowed_site_ids: frozenset[UUID] | None):
+    """Apply server-side branch/site filtering to any SQLAlchemy statement on a site_id column."""
+    if allowed_site_ids is None:
+        return stmt
+    return stmt.where(column.in_(allowed_site_ids))
+
+
+def apply_asset_site_scope(stmt, allowed_site_ids: frozenset[UUID] | None):
+    """Apply server-side branch/site filtering to any SQLAlchemy statement referencing Asset."""
+    return apply_site_id_scope(stmt, Asset.site_id, allowed_site_ids)
+
+
+def apply_transfer_site_scope(stmt, allowed_site_ids: frozenset[UUID] | None):
+    """Apply strict both-endpoint branch/site filtering to any statement referencing AssetTransfer.
+
+    A branch-restricted actor may only view transfers where BOTH source_site_id and
+    destination_site_id belong to their authorised site scope, preventing leakage of
+    unauthorised site identifiers, locations, departments, or custodians.
+    """
+    if allowed_site_ids is None:
+        return stmt
+    return stmt.where(
+        AssetTransfer.source_site_id.in_(allowed_site_ids),
+        AssetTransfer.destination_site_id.in_(allowed_site_ids),
+    )
+
+
+def get_allowed_location_ids(
+    db: Session,
+    company_id: UUID,
+    allowed_site_ids: frozenset[UUID] | None,
+) -> frozenset[UUID] | None:
+    """Return all Location IDs belonging to allowed_site_ids within company_id, or None if unrestricted."""
+    if allowed_site_ids is None:
+        return None
+    if not allowed_site_ids:
+        return frozenset()
+    return frozenset(
+        db.scalars(
+            select(Location.id).where(
+                Location.company_id == company_id,
+                Location.site_id.in_(allowed_site_ids),
+            )
+        ).all()
+    )
+
+
+def is_campaign_in_site_scope(
+    db: Session,
+    company_id: UUID,
+    scope_location_ids: list | None,
+    allowed_site_ids: frozenset[UUID] | None,
+) -> bool:
+    """Return True if a verification campaign's location scope is fully within allowed_site_ids.
+
+    Unrestricted actors (allowed_site_ids is None) have access to all campaigns.
+    Branch-restricted actors may only access campaigns explicitly scoped exclusively
+    to locations within their permitted sites.
+    """
+    if allowed_site_ids is None:
+        return True
+    if not scope_location_ids:
+        return False
+    allowed_locs = get_allowed_location_ids(db, company_id, allowed_site_ids) or frozenset()
+    parsed_ids: list[UUID] = []
+    for raw in scope_location_ids:
+        try:
+            parsed_ids.append(raw if isinstance(raw, UUID) else UUID(str(raw)))
+        except ValueError:
+            return False
+    return bool(parsed_ids) and all(lid in allowed_locs for lid in parsed_ids)
+
+
+def apply_campaign_site_scope(
+    db: Session,
+    stmt,
+    company_id: UUID,
+    allowed_site_ids: frozenset[UUID] | None,
+):
+    """Apply SQL-level branch/site filtering to any statement referencing VerificationCampaign.
+
+    Unrestricted actors (allowed_site_ids is None) receive the statement unchanged.
+    Branch-restricted actors only retrieve campaigns whose scope_location_ids JSON array is
+    non-empty and contains exclusively locations belonging to allowed_site_ids, evaluated in
+    SQL before rows are retrieved, aggregated, or paginated.
+    """
+    if allowed_site_ids is None:
+        return stmt
+    allowed_locs = get_allowed_location_ids(db, company_id, allowed_site_ids)
+    if not allowed_locs:
+        return stmt.where(false())
+    allowed_loc_strs = sorted(str(lid) for lid in allowed_locs)
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else 'sqlite'
+    if dialect_name == 'postgresql':
+        array_len_sql = (
+            "CASE WHEN json_typeof(verification_campaigns.scope_location_ids) = 'array' "
+            "THEN json_array_length(verification_campaigns.scope_location_ids) "
+            "ELSE 0 END > 0"
+        )
+        not_exists_sql = (
+            "NOT EXISTS ("
+            "SELECT 1 FROM json_array_elements_text("
+            "CASE WHEN json_typeof(verification_campaigns.scope_location_ids) = 'array' "
+            "THEN verification_campaigns.scope_location_ids "
+            "ELSE '[]'::json END"
+            ") AS _je(val) "
+            "WHERE _je.val NOT IN :_allowed_campaign_loc_ids"
+            ")"
+        )
+    else:
+        array_len_sql = (
+            "CASE WHEN json_type(verification_campaigns.scope_location_ids) = 'array' "
+            "THEN json_array_length(verification_campaigns.scope_location_ids) "
+            "ELSE 0 END > 0"
+        )
+        not_exists_sql = (
+            "NOT EXISTS ("
+            "SELECT 1 FROM json_each("
+            "CASE WHEN json_type(verification_campaigns.scope_location_ids) = 'array' "
+            "THEN verification_campaigns.scope_location_ids "
+            "ELSE '[]' END"
+            ") AS _je "
+            "WHERE _je.value NOT IN :_allowed_campaign_loc_ids"
+            ")"
+        )
+    return stmt.where(
+        VerificationCampaign.scope_location_ids.is_not(None),
+        text(array_len_sql),
+        text(not_exists_sql).bindparams(
+            bindparam('_allowed_campaign_loc_ids', value=allowed_loc_strs, expanding=True)
+        ),
+    )
+
+
+def assert_campaign_in_scope(
+    db: Session,
+    user_id: UUID,
+    company_id: UUID,
+    campaign_id: UUID,
+    scope_location_ids: list | None,
+) -> frozenset[UUID] | None:
+    """Enforce that a verification campaign is fully within the actor's authorised site scope."""
+    allowed_sites = get_actor_site_scope(db, user_id, company_id)
+    if allowed_sites is None:
+        return None
+    if not is_campaign_in_site_scope(db, company_id, scope_location_ids, allowed_sites):
+        _deny_site_scope(
+            db,
+            user_id,
+            company_id,
+            None,
+            allowed_sites,
+            entity_type='VerificationCampaign',
+            entity_id=str(campaign_id),
+        )
+    return allowed_sites

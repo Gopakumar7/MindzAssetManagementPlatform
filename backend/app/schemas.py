@@ -74,12 +74,18 @@ class MemberRead(BaseModel):
     status: str
     role_code: str
     role_name: str
+    allowed_site_ids: list[UUID] = Field(default_factory=list)
     created_at: datetime
 
 
 class MembershipUpdateRequest(BaseModel):
     role_code: str | None = Field(default=None, min_length=1, max_length=64)
     status: str | None = Field(default=None, pattern=r'^revoked$')
+    allowed_site_ids: list[UUID] | None = None
+
+
+class MembershipSiteScopeUpdateRequest(BaseModel):
+    site_ids: list[UUID] = Field(default_factory=list)
 
 
 class RoleRead(BaseModel):

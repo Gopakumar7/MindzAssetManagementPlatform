@@ -25,7 +25,7 @@ from app.schemas import (
     AssetAlertSummary,
     ScheduledJobExecutionRead,
 )
-from app.security import CurrentActor, current_actor, require_permission
+from app.security import CurrentActor, current_actor, get_actor_site_scope, require_permission
 from app.services import get_company
 
 router = APIRouter(
@@ -38,7 +38,6 @@ router = APIRouter(
 @router.get(
     '',
     response_model=list[AssetAlertRead],
-    dependencies=[Depends(require_permission('alerts.read'))],
 )
 def list_company_alerts(
     company_id: UUID,
@@ -49,9 +48,11 @@ def list_company_alerts(
     auto_sync: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    actor: CurrentActor = Depends(require_permission('alerts.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
     if auto_sync:
         sync_company_alerts(db, company_id)
     return get_alerts(
@@ -63,20 +64,22 @@ def list_company_alerts(
         search=search,
         limit=limit,
         offset=offset,
+        allowed_site_ids=allowed_sites,
     )
 
 
 @router.get(
     '/summary',
     response_model=AssetAlertSummary,
-    dependencies=[Depends(require_permission('alerts.read'))],
 )
 def get_company_alert_summary(
     company_id: UUID,
+    actor: CurrentActor = Depends(require_permission('alerts.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    return get_alert_summary(db=db, company_id=company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    return get_alert_summary(db=db, company_id=company_id, allowed_site_ids=allowed_sites)
 
 
 @router.get(

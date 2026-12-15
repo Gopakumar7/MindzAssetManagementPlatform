@@ -39,7 +39,14 @@ from app.schemas import (
     UsageRead,
 )
 from app.services import create_asset, get_company, get_page, get_scoped, record_history, update_asset
-from app.security import CurrentActor, current_actor, require_permission
+from app.security import (
+    CurrentActor,
+    apply_asset_site_scope,
+    assert_site_in_scope,
+    current_actor,
+    get_actor_site_scope,
+    require_permission,
+)
 from app.asset_import_service import confirm_import, generate_template, parse_and_validate_file
 
 router = APIRouter(
@@ -122,7 +129,7 @@ def save_assignment_change(db: Session, assignment: AssetAssignment) -> Assignme
     return AssignmentRead.model_validate(assignment)
 
 
-@router.get('', response_model=Page[AssetRead], dependencies=[Depends(require_permission('asset.read'))])
+@router.get('', response_model=Page[AssetRead])
 def list_assets(
     company_id: UUID,
     page: int = Query(default=1, ge=1),
@@ -133,10 +140,14 @@ def list_assets(
     site_id: UUID | None = None,
     location_id: UUID | None = None,
     department_id: UUID | None = None,
+    actor: CurrentActor = Depends(require_permission('asset.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
-    query = select(Asset).where(Asset.company_id == company_id)
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
+    if site_id is not None:
+        assert_site_in_scope(db, actor.user.id, company_id, site_id, entity_type='Site')
+    query = apply_asset_site_scope(select(Asset).where(Asset.company_id == company_id), allowed_sites)
     if search:
         term = f'%{search.strip()}%'
         query = query.where(or_(Asset.asset_number.ilike(term), Asset.serial_number.ilike(term)))
@@ -165,8 +176,14 @@ def list_assets(
     return get_page(db, query, page, page_size)
 
 
-@router.post('', response_model=AssetRead, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_permission('asset.create'))])
-def register_asset(company_id: UUID, payload: AssetCreate, db: Session = Depends(get_db)):
+@router.post('', response_model=AssetRead, status_code=status.HTTP_201_CREATED)
+def register_asset(
+    company_id: UUID,
+    payload: AssetCreate,
+    actor: CurrentActor = Depends(require_permission('asset.create')),
+    db: Session = Depends(get_db),
+):
+    assert_site_in_scope(db, actor.user.id, company_id, payload.site_id, entity_type='Site')
     try:
         return create_asset(db, company_id, payload)
     except IntegrityError as exc:
@@ -255,11 +272,11 @@ def confirm_bulk_asset_import(
 @router.get(
     '/lookup',
     response_model=AssetRead,
-    dependencies=[Depends(require_permission('asset.read'))],
 )
 def lookup_asset(
     company_id: UUID,
     code: str = Query(..., min_length=1, max_length=120, description='Exact asset number or serial number to look up'),
+    actor: CurrentActor = Depends(require_permission('asset.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
@@ -300,13 +317,20 @@ def lookup_asset(
             status_code=status.HTTP_404_NOT_FOUND,
             detail='Asset not found in this company',
         )
-
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     return asset
 
 
-@router.get('/{asset_id}', response_model=AssetRead, dependencies=[Depends(require_permission('asset.read'))])
-def read_asset(company_id: UUID, asset_id: UUID, db: Session = Depends(get_db)):
-    return get_scoped(db, Asset, company_id, asset_id, 'Asset')
+@router.get('/{asset_id}', response_model=AssetRead)
+def read_asset(
+    company_id: UUID,
+    asset_id: UUID,
+    actor: CurrentActor = Depends(require_permission('asset.read')),
+    db: Session = Depends(get_db),
+):
+    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
+    return asset
 
 
 IN_TRANSIT_PROTECTED_FIELDS: frozenset[str] = frozenset({
@@ -319,9 +343,19 @@ IN_TRANSIT_PROTECTED_FIELDS: frozenset[str] = frozenset({
 })
 
 
-@router.patch('/{asset_id}', response_model=AssetRead, dependencies=[Depends(require_permission('asset.update'))])
-def edit_asset(company_id: UUID, asset_id: UUID, payload: AssetUpdate, db: Session = Depends(get_db)):
+@router.patch('/{asset_id}', response_model=AssetRead)
+def edit_asset(
+    company_id: UUID,
+    asset_id: UUID,
+    payload: AssetUpdate,
+    actor: CurrentActor = Depends(require_permission('asset.update')),
+    db: Session = Depends(get_db),
+):
     asset = lock_asset(db, company_id, asset_id)
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
+    changes = payload.model_dump(exclude_unset=True)
+    if 'site_id' in changes:
+        assert_site_in_scope(db, actor.user.id, company_id, changes['site_id'], entity_type='Site')
     if asset.status == 'reversed':
         raise HTTPException(
             status_code=409,
@@ -332,7 +366,6 @@ def edit_asset(company_id: UUID, asset_id: UUID, payload: AssetUpdate, db: Sessi
             status_code=409,
             detail='Disposed assets are protected and cannot be modified through direct asset editing',
         )
-    changes = payload.model_dump(exclude_unset=True)
     if changes.get('status') == 'disposed':
         raise HTTPException(
             status_code=409,
@@ -376,10 +409,15 @@ def edit_asset(company_id: UUID, asset_id: UUID, payload: AssetUpdate, db: Sessi
 @router.get(
     '/{asset_id}/assignments',
     response_model=list[AssignmentRead],
-    dependencies=[Depends(require_permission('asset.read'))],
 )
-def list_asset_assignments(company_id: UUID, asset_id: UUID, db: Session = Depends(get_db)):
-    get_scoped(db, Asset, company_id, asset_id, 'Asset')
+def list_asset_assignments(
+    company_id: UUID,
+    asset_id: UUID,
+    actor: CurrentActor = Depends(require_permission('asset.read')),
+    db: Session = Depends(get_db),
+):
+    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     return db.scalars(
         select(AssetAssignment)
         .options(joinedload(AssetAssignment.recipient))
@@ -404,6 +442,7 @@ def create_asset_assignment(
     actor: CurrentActor = Depends(require_permission('asset.assignment.manage')),
 ):
     asset = lock_asset(db, company_id, asset_id)
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     if asset.status != 'in_stock':
         raise HTTPException(status_code=409, detail='Only in-stock assets can be assigned')
     if active_assignment(db, asset.id) is not None:
@@ -413,6 +452,8 @@ def create_asset_assignment(
     location = validate_assignment_destination(
         db, company_id, payload.responsible_department_id, payload.location_id
     )
+    if location is not None:
+        assert_site_in_scope(db, actor.user.id, company_id, location.site_id, entity_type='Site', entity_id=str(location.site_id))
     assignment = AssetAssignment(
         id=uuid4(),
         company_id=company_id,
@@ -459,6 +500,7 @@ def record_asset_handover(
     actor: CurrentActor = Depends(require_permission('asset.assignment.manage')),
 ):
     asset = lock_asset(db, company_id, asset_id)
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     assignment = db.scalar(
         select(AssetAssignment).where(
             AssetAssignment.company_id == company_id,
@@ -506,6 +548,7 @@ def return_asset_assignment(
     actor: CurrentActor = Depends(require_permission('asset.assignment.manage')),
 ):
     asset = lock_asset(db, company_id, asset_id)
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     assignment = db.scalar(
         select(AssetAssignment).where(
             AssetAssignment.company_id == company_id,
@@ -558,6 +601,7 @@ def transfer_asset_assignment(
     actor: CurrentActor = Depends(require_permission('asset.assignment.manage')),
 ):
     asset = lock_asset(db, company_id, asset_id)
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     previous = db.scalar(
         select(AssetAssignment).where(
             AssetAssignment.company_id == company_id,
@@ -582,6 +626,8 @@ def transfer_asset_assignment(
     )
     location_id = payload.location_id or previous.location_id
     location = validate_assignment_destination(db, company_id, department_id, location_id)
+    if location is not None:
+        assert_site_in_scope(db, actor.user.id, company_id, location.site_id, entity_type='Site', entity_id=str(location.site_id))
     now = datetime.now(timezone.utc)
     previous.status = 'transferred'
     previous.ended_at = now
@@ -638,14 +684,16 @@ def transfer_asset_assignment(
     return save_assignment_change(db, next_assignment)
 
 
-@router.get('/{asset_id}/usages', response_model=list[UsageRead], dependencies=[Depends(require_permission('asset.read'))])
+@router.get('/{asset_id}/usages', response_model=list[UsageRead])
 def list_asset_usages(
     company_id: UUID,
     asset_id: UUID,
     include_ended: bool = False,
+    actor: CurrentActor = Depends(require_permission('asset.read')),
     db: Session = Depends(get_db),
 ):
-    get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     query = select(AssetDepartmentUsage).where(
         AssetDepartmentUsage.company_id == company_id,
         AssetDepartmentUsage.asset_id == asset_id,
@@ -655,9 +703,16 @@ def list_asset_usages(
     return db.scalars(query.order_by(AssetDepartmentUsage.started_at.desc())).all()
 
 
-@router.post('/{asset_id}/usages', response_model=UsageRead, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_permission('asset.usage.manage'))])
-def start_asset_usage(company_id: UUID, asset_id: UUID, payload: UsageCreate, db: Session = Depends(get_db)):
+@router.post('/{asset_id}/usages', response_model=UsageRead, status_code=status.HTTP_201_CREATED)
+def start_asset_usage(
+    company_id: UUID,
+    asset_id: UUID,
+    payload: UsageCreate,
+    actor: CurrentActor = Depends(require_permission('asset.usage.manage')),
+    db: Session = Depends(get_db),
+):
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     if asset.status == 'reversed':
         raise HTTPException(
             status_code=409,
@@ -692,9 +747,16 @@ def start_asset_usage(company_id: UUID, asset_id: UUID, payload: UsageCreate, db
     return usage
 
 
-@router.post('/{asset_id}/usages/{usage_id}/end', response_model=UsageRead, dependencies=[Depends(require_permission('asset.usage.manage'))])
-def end_asset_usage(company_id: UUID, asset_id: UUID, usage_id: UUID, db: Session = Depends(get_db)):
+@router.post('/{asset_id}/usages/{usage_id}/end', response_model=UsageRead)
+def end_asset_usage(
+    company_id: UUID,
+    asset_id: UUID,
+    usage_id: UUID,
+    actor: CurrentActor = Depends(require_permission('asset.usage.manage')),
+    db: Session = Depends(get_db),
+):
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     usage = db.scalar(
         select(AssetDepartmentUsage).where(
             AssetDepartmentUsage.company_id == company_id,
@@ -713,9 +775,15 @@ def end_asset_usage(company_id: UUID, asset_id: UUID, usage_id: UUID, db: Sessio
     return usage
 
 
-@router.get('/{asset_id}/history', response_model=list[HistoryRead], dependencies=[Depends(require_permission('asset.history.read'))])
-def list_asset_history(company_id: UUID, asset_id: UUID, db: Session = Depends(get_db)):
-    get_scoped(db, Asset, company_id, asset_id, 'Asset')
+@router.get('/{asset_id}/history', response_model=list[HistoryRead])
+def list_asset_history(
+    company_id: UUID,
+    asset_id: UUID,
+    actor: CurrentActor = Depends(require_permission('asset.history.read')),
+    db: Session = Depends(get_db),
+):
+    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     return db.scalars(
         select(AssetHistory)
         .where(AssetHistory.company_id == company_id, AssetHistory.asset_id == asset_id)
