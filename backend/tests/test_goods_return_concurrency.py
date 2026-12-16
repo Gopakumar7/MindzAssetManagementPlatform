@@ -401,8 +401,15 @@ def test_concurrent_asset_assignment_and_dispatch():
         def do_assign():
             with sessions() as session:
                 try:
-                    asg_payload = AssignmentCreate(recipient_id=admin.id, effective_date=date.today())
-                    res = create_asset_assignment(company_id=company_id, asset_id=asset_id, payload=asg_payload, db=session)
+                    admin_session_actor = CurrentActor(user=session.get(User, admin_id), session=None)
+                    asg_payload = AssignmentCreate(recipient_id=admin_id, effective_date=date.today())
+                    res = create_asset_assignment(
+                        company_id=company_id,
+                        asset_id=asset_id,
+                        payload=asg_payload,
+                        db=session,
+                        actor=admin_session_actor,
+                    )
                     session.commit()
                     return ("assign_success", res)
                 except HTTPException as e:
@@ -679,8 +686,15 @@ def test_concurrent_correction_racing_with_asset_assignment():
         def do_assign():
             with sessions() as session:
                 try:
-                    asg_payload = AssignmentCreate(recipient_id=admin.id, effective_date=date.today())
-                    res = create_asset_assignment(company_id=company_id, asset_id=asset_id, payload=asg_payload, db=session)
+                    admin_session_actor = CurrentActor(user=session.get(User, admin_id), session=None)
+                    asg_payload = AssignmentCreate(recipient_id=admin_id, effective_date=date.today())
+                    res = create_asset_assignment(
+                        company_id=company_id,
+                        asset_id=asset_id,
+                        payload=asg_payload,
+                        db=session,
+                        actor=admin_session_actor,
+                    )
                     session.commit()
                     return ("assign_success", res)
                 except HTTPException as e:

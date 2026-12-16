@@ -87,6 +87,7 @@ def test_concurrent_asset_assignment_allows_only_one_active_custodian():
         category = setup.query(AssetCategory).filter_by(company_id=company.id, code='LAPTOP').one()
         asset = create_asset(setup, company.id, AssetCreate(category_id=category.id))
         role = setup.query(Role).filter_by(scope='company', code='read_only_user').one()
+        admin_role = setup.query(Role).filter_by(scope='company', code='company_administrator').one()
         recipient = User(
             email=f'recipient-{uuid4().hex}@example.invalid',
             password_hash='unused-test-hash',
@@ -99,14 +100,20 @@ def test_concurrent_asset_assignment_allows_only_one_active_custodian():
         )
         setup.add_all([recipient, actor])
         setup.flush()
-        setup.add(
+        setup.add_all([
             CompanyMembership(
                 company_id=company.id,
                 user_id=recipient.id,
                 role_id=role.id,
                 status='active',
-            )
-        )
+            ),
+            CompanyMembership(
+                company_id=company.id,
+                user_id=actor.id,
+                role_id=admin_role.id,
+                status='active',
+            ),
+        ])
         setup.commit()
         company_id, asset_id, recipient_id, actor_id = company.id, asset.id, recipient.id, actor.id
 
