@@ -4,8 +4,9 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select, update
+from sqlalchemy import func, inspect as sa_inspect, select, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.models import (
     Asset,
@@ -161,6 +162,40 @@ def validate_asset_relations(db: Session, company_id: UUID, category_id: UUID, s
         center = get_scoped(db, CostCenter, company_id, cost_center_id, 'Cost centre')
         if not center.is_active:
             raise HTTPException(status_code=422, detail='Cost centre is inactive')
+
+
+def next_asset_lifecycle_seq(db: Session, asset: Asset) -> int:
+    """Atomically increment and return the per-asset monotonic lifecycle sequence.
+
+    Guarantees:
+    - Flushes pending (newly added) Asset rows before executing UPDATE ... RETURNING.
+    - Atomically increments `assets.lifecycle_seq` in the database (PostgreSQL 16 & SQLite 3.35+).
+    - Synchronizes the in-memory ORM instance via `set_committed_value` without marking
+      `lifecycle_seq` dirty (preventing redundant UPDATEs or spurious AuditEvents).
+    - Note (V2-03): If called inside a `begin_nested()` savepoint that later rolls back while
+      the outer session continues, the caller should call `db.expire(asset, ['lifecycle_seq'])`
+      to re-sync Python memory with the rolled-back database value.
+    """
+    state = sa_inspect(asset)
+    if state.pending:
+        db.flush([asset])
+    if asset.id is None or asset.company_id is None:
+        raise RuntimeError('Asset must have persisted company_id and id before allocating lifecycle_seq')
+
+    new_seq = db.scalar(
+        update(Asset)
+        .where(Asset.company_id == asset.company_id, Asset.id == asset.id)
+        .values(lifecycle_seq=Asset.lifecycle_seq + 1)
+        .returning(Asset.lifecycle_seq)
+    )
+    if new_seq is None:
+        raise RuntimeError(
+            f'Failed to allocate lifecycle_seq: Asset ({asset.company_id}, {asset.id}) not found'
+        )
+
+    seq_int = int(new_seq)
+    set_committed_value(asset, 'lifecycle_seq', seq_int)
+    return seq_int
 
 
 def record_history(db: Session, asset: Asset, event_type: str, field_name: str | None = None,

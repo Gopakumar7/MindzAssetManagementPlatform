@@ -200,6 +200,7 @@ class Asset(Base):
             name='fk_assets_company_goods_receipt_line',
         ),
         Index('ix_assets_company_serial', 'company_id', 'serial_number'),
+        CheckConstraint('lifecycle_seq >= 0', name='ck_assets_lifecycle_seq_non_negative'),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -223,6 +224,7 @@ class Asset(Base):
     warranty_start: Mapped[date | None] = mapped_column(Date)
     warranty_end: Mapped[date | None] = mapped_column(Date)
     notes: Mapped[str | None] = mapped_column(Text)
+    lifecycle_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default='0')
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
     transfers: Mapped[list['AssetTransfer']] = relationship(
@@ -270,6 +272,7 @@ class AssetHistory(Base):
     field_name: Mapped[str | None] = mapped_column(String(80))
     old_value: Mapped[str | None] = mapped_column(Text)
     new_value: Mapped[str | None] = mapped_column(Text)
+    lifecycle_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
@@ -329,6 +332,7 @@ class AssetAssignment(Base):
     next_asset_status: Mapped[str | None] = mapped_column(String(16))
     transfer_reason: Mapped[str | None] = mapped_column(Text)
     previous_assignment_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    lifecycle_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     recipient: Mapped['User'] = relationship()
 
@@ -1025,6 +1029,7 @@ class GoodsReturnWarehouseReceiptLine(Base):
     correction_reason: Mapped[str | None] = mapped_column(Text)
     corrected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     corrected_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    lifecycle_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
@@ -1310,6 +1315,7 @@ class MaintenanceRequest(Base):
     resolution_notes: Mapped[str | None] = mapped_column(Text)
     completed_date: Mapped[date | None] = mapped_column(Date)
     cost: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    lifecycle_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
