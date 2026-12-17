@@ -20,6 +20,7 @@ from app.models import (
     User,
 )
 from app.preventive_maintenance_service import PreventiveMaintenanceService
+from app.services import next_asset_lifecycle_seq
 from app.reference_service import (
     DEFAULT_ENTITY_CONFIGS,
     ReferenceNumberService,
@@ -857,6 +858,7 @@ def test_database_enforces_single_work_order_per_schedule_occurrence(client, db_
     db_session.flush()
 
     # Insert first work order with sch.id
+    asset_obj = db_session.get(Asset, asset_id)
     wo1 = MaintenanceRequest(
         company_id=company_id,
         asset_id=asset_id,
@@ -867,11 +869,13 @@ def test_database_enforces_single_work_order_per_schedule_occurrence(client, db_
         title='First WO',
         issue_description='PM Description',
         reported_date=date.today(),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_obj),
     )
     db_session.add(wo1)
     db_session.commit()
 
     # Attempt second work order with same (company_id, schedule_occurrence_id) -> MUST RAISE IntegrityError
+    asset_obj = db_session.get(Asset, asset_id)
     wo2 = MaintenanceRequest(
         company_id=company_id,
         asset_id=asset_id,
@@ -882,6 +886,7 @@ def test_database_enforces_single_work_order_per_schedule_occurrence(client, db_
         title='Duplicate WO',
         issue_description='Duplicate PM Description',
         reported_date=date.today(),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_obj),
     )
     db_session.add(wo2)
     with pytest.raises(IntegrityError):
@@ -889,6 +894,7 @@ def test_database_enforces_single_work_order_per_schedule_occurrence(client, db_
     db_session.rollback()
 
     # Multiple corrective work orders with schedule_occurrence_id = None are allowed without collision
+    asset_obj = db_session.get(Asset, asset_id)
     c1 = MaintenanceRequest(
         company_id=company_id,
         asset_id=asset_id,
@@ -898,6 +904,7 @@ def test_database_enforces_single_work_order_per_schedule_occurrence(client, db_
         title='Corrective 1',
         issue_description='Corrective repair 1',
         reported_date=date.today(),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_obj),
     )
     c2 = MaintenanceRequest(
         company_id=company_id,
@@ -908,6 +915,7 @@ def test_database_enforces_single_work_order_per_schedule_occurrence(client, db_
         title='Corrective 2',
         issue_description='Corrective repair 2',
         reported_date=date.today(),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_obj),
     )
     db_session.add(c1)
     db_session.add(c2)

@@ -17,6 +17,7 @@ from sqlalchemy import select
 
 from app import models
 from app.authentication import password_hasher
+from app.services import next_asset_lifecycle_seq
 
 
 def _login_as(client, email: str, password: str) -> None:
@@ -542,6 +543,8 @@ def test_secondary_endpoints_maintenance_pm_and_contracts_site_scope(client, db_
     sys_admin = db_session.scalar(
         select(models.User).where(models.User.email == 'test-admin@example.invalid')
     )
+    asset_a_obj = db_session.get(models.Asset, UUID(asset_a['id']))
+    asset_b_obj = db_session.get(models.Asset, UUID(asset_b['id']))
     wo_a = models.MaintenanceRequest(
         company_id=UUID(cid),
         asset_id=UUID(asset_a['id']),
@@ -554,6 +557,7 @@ def test_secondary_endpoints_maintenance_pm_and_contracts_site_scope(client, db_
         priority='normal',
         status='open',
         reported_date=today,
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_a_obj),
     )
     wo_b = models.MaintenanceRequest(
         company_id=UUID(cid),
@@ -567,6 +571,7 @@ def test_secondary_endpoints_maintenance_pm_and_contracts_site_scope(client, db_
         priority='normal',
         status='open',
         reported_date=today,
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_b_obj),
     )
     db_session.add_all([wo_a, wo_b])
     db_session.flush()

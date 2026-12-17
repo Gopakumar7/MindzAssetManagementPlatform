@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from app.authentication import password_hasher
+from app.services import next_asset_lifecycle_seq
 from app.models import (
     Asset,
     AssetAlert,
@@ -97,6 +98,7 @@ def test_alert_rules_evaluation_and_sync(client, db_session):
 
     # 3. Urgent maintenance request reported 3 days ago (SLA 2d -> overdue, critical)
     admin_user = db_session.scalar(select(User).where(User.email == 'test-admin@example.invalid'))
+    asset1_obj = db_session.get(Asset, asset1_id)
     maint_req = MaintenanceRequest(
         company_id=company_id,
         asset_id=asset1_id,
@@ -106,6 +108,7 @@ def test_alert_rules_evaluation_and_sync(client, db_session):
         priority='urgent',
         status='open',
         reported_date=today - timedelta(days=3),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset1_obj),
     )
     db_session.add(maint_req)
 
@@ -261,6 +264,7 @@ def test_alert_idempotency_and_auto_resolution(client, db_session):
     asset_id = UUID(asset_res.json()['id'])
 
     admin_user = db_session.scalar(select(User).where(User.email == 'test-admin@example.invalid'))
+    asset_obj = db_session.get(Asset, asset_id)
     maint_req = MaintenanceRequest(
         company_id=company_id,
         asset_id=asset_id,
@@ -270,6 +274,7 @@ def test_alert_idempotency_and_auto_resolution(client, db_session):
         priority='high',
         status='open',
         reported_date=today - timedelta(days=10),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_obj),
     )
     db_session.add(maint_req)
     db_session.commit()

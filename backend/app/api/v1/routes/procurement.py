@@ -1050,12 +1050,14 @@ def reverse_goods_receipt(
 
     po_id = receipt_meta
 
-    # 2. Strict hierarchical locking:
+    # 2. Strict hierarchical locking (FOR NO KEY UPDATE on non-key-mutated parent tiers
+    #    prevents FK FOR KEY SHARE deadlocks with concurrent multi-UPDATE Asset writers
+    #    while preserving full writer serialization across procurement & reversal operations):
     # Tier 1: Lock PurchaseOrder by primary key
     order = db.scalar(
         select(PurchaseOrder)
         .where(PurchaseOrder.company_id == company_id, PurchaseOrder.id == po_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     )
     if order is None:
         raise HTTPException(status_code=404, detail='Purchase order not found')
@@ -1068,14 +1070,14 @@ def reverse_goods_receipt(
             PurchaseOrderLine.purchase_order_id == order.id,
         )
         .order_by(PurchaseOrderLine.id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     ).all()
 
     # Tier 3: Lock GoodsReceipt by primary key
     receipt = db.scalar(
         select(GoodsReceipt)
         .where(GoodsReceipt.company_id == company_id, GoodsReceipt.id == goods_receipt_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     )
     if receipt is None:
         raise HTTPException(status_code=404, detail='Goods receipt not found')
@@ -1091,7 +1093,7 @@ def reverse_goods_receipt(
             GoodsReceiptLine.goods_receipt_id == receipt.id,
         )
         .order_by(GoodsReceiptLine.id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     ).all()
     grn_lines_by_id = {line.id: line for line in grn_lines_list}
 

@@ -5,6 +5,7 @@ import pytest
 from sqlalchemy import select
 
 from app.authentication import password_hasher
+from app.services import next_asset_lifecycle_seq
 from app.models import (
     Asset,
     AssetAssignment,
@@ -156,6 +157,7 @@ def _setup_company_with_assets(client, db_session):
     a4 = a4_res.json()
 
     # Create assignment record for a4
+    a4_obj = db_session.get(Asset, UUID(a4['id']))
     assign = AssetAssignment(
         company_id=company_id,
         asset_id=UUID(a4['id']),
@@ -163,6 +165,7 @@ def _setup_company_with_assets(client, db_session):
         effective_date=date.today(),
         status='active',
         notes='Initial laptop assignment',
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, a4_obj),
     )
     db_session.add(assign)
     db_session.commit()

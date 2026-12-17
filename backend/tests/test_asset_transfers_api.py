@@ -33,6 +33,7 @@ import pytest
 from sqlalchemy import select
 
 from app.authentication import password_hasher
+from app.services import next_asset_lifecycle_seq
 from app.models import (
     Asset,
     AssetAssignment,
@@ -506,6 +507,7 @@ def test_dispatch_transfer_flow(client, transfer_api_setup, db_session):
     ctx = transfer_api_setup
 
     # Assign asset_a1 to custodian first
+    asset_db = db_session.get(Asset, ctx["asset_a1"].id)
     assignment = AssetAssignment(
         id=uuid4(),
         company_id=ctx["company_a"].id,
@@ -513,9 +515,9 @@ def test_dispatch_transfer_flow(client, transfer_api_setup, db_session):
         recipient_id=ctx["custodian"].id,
         effective_date=date.today() - timedelta(days=10),
         status="active",
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_db),
     )
     db_session.add(assignment)
-    asset_db = db_session.get(Asset, ctx["asset_a1"].id)
     asset_db.status = "assigned"
     db_session.commit()
 

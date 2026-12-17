@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from app.authentication import password_hasher
+from app.services import next_asset_lifecycle_seq
 from app.models import (
     Asset,
     AssetAssignment,
@@ -190,6 +191,7 @@ def test_dashboard_metrics_and_date_boundaries(client, db_session):
 
     # Maintenance requests
     member = create_user_with_role(db_session, cid_uuid, 'tech@mindzen.invalid', 'it_support')
+    a1_obj = db_session.get(Asset, UUID(a1['id']))
     m_open = MaintenanceRequest(
         company_id=cid_uuid,
         asset_id=UUID(a1['id']),
@@ -198,6 +200,7 @@ def test_dashboard_metrics_and_date_boundaries(client, db_session):
         issue_description='Spacebar sticking',
         status='open',
         reported_date=today,
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, a1_obj),
     )
     m_prog = MaintenanceRequest(
         company_id=cid_uuid,
@@ -207,6 +210,7 @@ def test_dashboard_metrics_and_date_boundaries(client, db_session):
         issue_description='Health degraded',
         status='in_progress',
         reported_date=today,
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, a1_obj),
     )
     m_closed = MaintenanceRequest(
         company_id=cid_uuid,
@@ -217,6 +221,7 @@ def test_dashboard_metrics_and_date_boundaries(client, db_session):
         status='closed',
         reported_date=today - timedelta(days=5),
         completed_date=today - timedelta(days=2),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, a1_obj),
     )
     db_session.add_all([m_open, m_prog, m_closed])
 
@@ -454,6 +459,7 @@ def test_maintenance_report(client, db_session):
     user = create_user_with_role(db_session, cid_uuid, 'ops@mindzen.invalid', 'it_support')
     today = date.today()
 
+    a_obj = db_session.get(Asset, UUID(a['id']))
     m1 = MaintenanceRequest(
         company_id=cid_uuid,
         asset_id=UUID(a['id']),
@@ -463,6 +469,7 @@ def test_maintenance_report(client, db_session):
         priority='high',
         status='in_progress',
         reported_date=today,
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, a_obj),
     )
     m2 = MaintenanceRequest(
         company_id=cid_uuid,
@@ -475,6 +482,7 @@ def test_maintenance_report(client, db_session):
         reported_date=today,
         completed_date=today,
         cost=Decimal('150.00'),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, a_obj),
     )
     db_session.add_all([m1, m2])
     db_session.commit()

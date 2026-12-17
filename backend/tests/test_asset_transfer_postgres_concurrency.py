@@ -29,6 +29,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.api.v1.routes.maintenance import create_maintenance_request
 from app.asset_transfer_service import AssetTransferService
+from app.services import next_asset_lifecycle_seq
 from app.models import (
     Asset,
     AssetAssignment,
@@ -154,6 +155,7 @@ def _provision_transfer_fixture(session_factory, asset_count: int = 1, assign_fi
                     recipient_id=custodian.id,
                     effective_date=date.today() - timedelta(days=3),
                     status="active",
+                    lifecycle_seq=next_asset_lifecycle_seq(db, asset),
                 )
                 db.add(asg)
                 db.flush()

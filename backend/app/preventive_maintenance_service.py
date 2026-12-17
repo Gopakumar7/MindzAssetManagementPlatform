@@ -31,6 +31,7 @@ from app.schemas import (
     PreventivePlanChecklistCreate,
 )
 from app.security import CurrentActor, apply_asset_site_scope, assert_site_in_scope
+from app.services import next_asset_lifecycle_seq
 
 logger = logging.getLogger(__name__)
 
@@ -617,6 +618,7 @@ class PreventiveMaintenanceService:
                     priority=plan.priority,
                     status='open',
                     reported_date=schedule.scheduled_date,
+                    lifecycle_seq=next_asset_lifecycle_seq(db, asset),
                 )
                 db.add(work_order)
                 db.flush()

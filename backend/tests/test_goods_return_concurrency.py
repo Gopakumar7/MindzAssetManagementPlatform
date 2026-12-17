@@ -19,6 +19,7 @@ from sqlalchemy.orm import sessionmaker
 from app.api.v1.routes.assets import create_asset_assignment
 from app.api.v1.routes.organization import update_company_settings
 from app.authentication import password_hasher
+from app.services import next_asset_lifecycle_seq
 from app.database import Base
 from app.goods_return_service import (
     approve_goods_return,
@@ -803,6 +804,7 @@ def test_concurrent_correction_racing_with_maintenance():
         def do_maintenance():
             with sessions() as session:
                 try:
+                    asset_obj = session.get(Asset, asset_id)
                     maint = MaintenanceRequest(
                         company_id=company_id,
                         asset_id=asset_id,
@@ -812,6 +814,7 @@ def test_concurrent_correction_racing_with_maintenance():
                         priority="normal",
                         status="open",
                         reported_date=date.today(),
+                        lifecycle_seq=next_asset_lifecycle_seq(session, asset_obj),
                     )
                     session.add(maint)
                     session.commit()
@@ -996,6 +999,7 @@ def test_correction_after_subsequent_legitimate_asset_activity():
             priority="normal",
             status="open",
             reported_date=date.today(),
+            lifecycle_seq=next_asset_lifecycle_seq(setup, a1),
         )
         setup.add(maint)
         setup.commit()

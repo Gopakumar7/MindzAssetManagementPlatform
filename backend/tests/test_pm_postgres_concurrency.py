@@ -25,6 +25,7 @@ from app.models import (
     User,
 )
 from app.preventive_maintenance_service import PreventiveMaintenanceService
+from app.services import next_asset_lifecycle_seq
 from app.scheduler import evaluate_scheduled_alerts
 from app.schemas import AssetCreate, CompanyCreate
 from app.security_seed import seed_security_defaults
@@ -206,6 +207,8 @@ def test_unique_constraint_contention():
 
     def inserter(index: int):
         with SessionLocal() as s:
+            barrier.wait()
+            asset_obj = s.get(Asset, asset_id)
             wo = MaintenanceRequest(
                 company_id=company_id,
                 asset_id=asset_id,
@@ -216,9 +219,9 @@ def test_unique_constraint_contention():
                 title=f"Concurrent WO {index}",
                 issue_description="Contention test",
                 reported_date=date.today(),
+                lifecycle_seq=next_asset_lifecycle_seq(s, asset_obj),
             )
             s.add(wo)
-            barrier.wait()
             try:
                 s.commit()
                 outcomes.append(("success", wo.id))
@@ -266,6 +269,7 @@ def test_corrective_work_orders_null_occurrence():
             title="Corrective repair 1",
             issue_description="Motor belt loose",
             reported_date=date.today(),
+            lifecycle_seq=next_asset_lifecycle_seq(s, asset),
         )
         c2 = MaintenanceRequest(
             company_id=company.id,
@@ -276,6 +280,7 @@ def test_corrective_work_orders_null_occurrence():
             title="Corrective repair 2",
             issue_description="Sensor calibration fault",
             reported_date=date.today(),
+            lifecycle_seq=next_asset_lifecycle_seq(s, asset),
         )
         c3 = MaintenanceRequest(
             company_id=company.id,
@@ -286,6 +291,7 @@ def test_corrective_work_orders_null_occurrence():
             title="Corrective repair 3",
             issue_description="Bearing lubrication check",
             reported_date=date.today(),
+            lifecycle_seq=next_asset_lifecycle_seq(s, asset),
         )
         s.add_all([c1, c2, c3])
         s.commit()
@@ -384,6 +390,7 @@ def test_transaction_recovery_after_integrity_error():
             title="Bad WO",
             issue_description="Will fail check constraint",
             reported_date=date.today(),
+            lifecycle_seq=next_asset_lifecycle_seq(s, asset),
         )
         s.add(bad_wo)
         with pytest.raises(IntegrityError) as exc_info:
@@ -395,6 +402,7 @@ def test_transaction_recovery_after_integrity_error():
         s.rollback()
 
         # Verify session is clean and subsequent valid operation succeeds
+        asset_recovered = s.get(Asset, asset_id)
         valid_wo = MaintenanceRequest(
             company_id=company_id,
             asset_id=asset_id,
@@ -403,6 +411,7 @@ def test_transaction_recovery_after_integrity_error():
             title="Recovered WO",
             issue_description="Valid after rollback",
             reported_date=date.today(),
+            lifecycle_seq=next_asset_lifecycle_seq(s, asset_recovered),
         )
         s.add(valid_wo)
         s.commit()

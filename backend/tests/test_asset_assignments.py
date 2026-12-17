@@ -7,7 +7,9 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api.v1.routes import assets as asset_routes
 from app.authentication import password_hasher
+from app.services import next_asset_lifecycle_seq
 from app.models import (
+    Asset,
     AssetAssignment,
     AuditEvent,
     CompanyMembership,
@@ -211,6 +213,7 @@ def test_database_prevents_duplicate_active_assignment(client, db_session):
     company, asset = company_and_asset(client, 'ASG6')
     recipient = add_member(db_session, company['id'], 'unique-recipient@example.invalid')
     asset_id = asset['id']
+    asset_obj = db_session.get(Asset, UUID(asset_id))
     assignment = AssetAssignment(
         id=uuid4(),
         company_id=UUID(company['id']),
@@ -218,6 +221,7 @@ def test_database_prevents_duplicate_active_assignment(client, db_session):
         recipient_id=recipient.id,
         effective_date=date(2026, 10, 15),
         status='active',
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_obj),
     )
     db_session.add(assignment)
     db_session.commit()
@@ -228,6 +232,7 @@ def test_database_prevents_duplicate_active_assignment(client, db_session):
         recipient_id=recipient.id,
         effective_date=date(2026, 10, 15),
         status='active',
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_obj),
     )
     db_session.add(duplicate)
     with pytest.raises(IntegrityError):

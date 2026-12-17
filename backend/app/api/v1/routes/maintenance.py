@@ -51,7 +51,7 @@ from app.security import (
     get_actor_site_scope,
     require_permission,
 )
-from app.services import get_company
+from app.services import get_company, next_asset_lifecycle_seq
 
 router = APIRouter(
     prefix='/companies/{company_id}',
@@ -383,6 +383,7 @@ def create_maintenance_request(
         issue_description=payload.issue_description,
         priority=payload.priority,
         reported_date=payload.reported_date,
+        lifecycle_seq=next_asset_lifecycle_seq(db, asset),
     )
     db.add(request)
     flush(db)

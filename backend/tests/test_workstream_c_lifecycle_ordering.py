@@ -17,11 +17,13 @@ Validates:
 
 from __future__ import annotations
 
+from datetime import date
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID, uuid4
 
+from fastapi import HTTPException
 import pytest
 from sqlalchemy import create_engine, inspect as sa_inspect, select, update
 from sqlalchemy.exc import IntegrityError
@@ -29,9 +31,26 @@ from sqlalchemy.orm import sessionmaker
 
 from app import models
 from app.database import Base
-from app.schemas import AssetCreate, CompanyCreate
+from app.goods_return_service import (
+    approve_goods_return,
+    correct_warehouse_receipt_line,
+    create_goods_return,
+    create_warehouse_receipt,
+    dispatch_goods_return,
+)
+from app.schemas import (
+    AssetCreate,
+    CompanyCreate,
+    GoodsReturnCreate,
+    GoodsReturnDispatch,
+    GoodsReturnLineCreate,
+    GoodsReturnWarehouseReceiptCreate,
+    GoodsReturnWarehouseReceiptLineCreate,
+    WarehouseReceiptCorrectionCreate,
+)
+from app.security import CurrentActor
 from app.security_seed import seed_security_defaults
-from app.services import create_asset, create_company, next_asset_lifecycle_seq
+from app.services import create_asset, create_company, next_asset_lifecycle_seq, record_history
 
 
 def _create_company_and_asset(db_session, suffix: str) -> tuple[models.Company, models.AssetCategory, models.Asset]:
@@ -52,19 +71,20 @@ def _create_company_and_asset(db_session, suffix: str) -> tuple[models.Company, 
 
 def test_allocator_persisted_asset_and_repeated_in_one_tx(client, db_session):
     _, _, asset = _create_company_and_asset(db_session, 'REP1')
-    assert asset.lifecycle_seq == 0
+    # create_asset() records 'created' AssetHistory with lifecycle_seq=1 in Stage C3
+    assert asset.lifecycle_seq == 1
 
     s1 = next_asset_lifecycle_seq(db_session, asset)
     s2 = next_asset_lifecycle_seq(db_session, asset)
     s3 = next_asset_lifecycle_seq(db_session, asset)
-    assert (s1, s2, s3) == (1, 2, 3)
-    assert asset.lifecycle_seq == 3
+    assert (s1, s2, s3) == (2, 3, 4)
+    assert asset.lifecycle_seq == 4
 
     db_session.commit()
     db_session.expire_all()
     refreshed = db_session.get(models.Asset, asset.id)
     assert refreshed is not None
-    assert refreshed.lifecycle_seq == 3
+    assert refreshed.lifecycle_seq == 4
 
 
 def test_allocator_pending_asset_auto_flushes(client, db_session):
@@ -102,8 +122,8 @@ def test_allocator_orm_sync_leaves_asset_clean_and_emits_no_spurious_audit(clien
     ).all()
 
     seq = next_asset_lifecycle_seq(db_session, asset)
-    assert seq == 1
-    assert asset.lifecycle_seq == 1
+    assert seq == 2
+    assert asset.lifecycle_seq == 2
     # set_committed_value keeps lifecycle_seq clean so UoW does not re-UPDATE or emit Asset updated AuditEvent
     assert sa_inspect(asset).attrs.lifecycle_seq.history.has_changes() is False
 
@@ -122,41 +142,41 @@ def test_allocator_orm_sync_leaves_asset_clean_and_emits_no_spurious_audit(clien
 def test_allocator_transaction_rollback_zero_gaps_and_retry(client, db_session):
     _, _, asset = _create_company_and_asset(db_session, 'RBK1')
     asset_id = asset.id
-    assert asset.lifecycle_seq == 0
+    assert asset.lifecycle_seq == 1
 
-    assert next_asset_lifecycle_seq(db_session, asset) == 1
     assert next_asset_lifecycle_seq(db_session, asset) == 2
+    assert next_asset_lifecycle_seq(db_session, asset) == 3
     db_session.rollback()
 
     reloaded = db_session.get(models.Asset, asset_id)
     assert reloaded is not None
-    assert reloaded.lifecycle_seq == 0
+    assert reloaded.lifecycle_seq == 1
 
-    # Retry starts cleanly at 1 with zero gaps
-    assert next_asset_lifecycle_seq(db_session, reloaded) == 1
+    # Retry starts cleanly at 2 with zero gaps
+    assert next_asset_lifecycle_seq(db_session, reloaded) == 2
     db_session.commit()
     db_session.expire_all()
-    assert db_session.get(models.Asset, asset_id).lifecycle_seq == 1
+    assert db_session.get(models.Asset, asset_id).lifecycle_seq == 2
 
 
 def test_allocator_savepoint_rollback_and_v2_03_expire_recovery(client, db_session):
     _, _, asset = _create_company_and_asset(db_session, 'SVP1')
-    assert next_asset_lifecycle_seq(db_session, asset) == 1
+    assert next_asset_lifecycle_seq(db_session, asset) == 2
 
     with pytest.raises(RuntimeError, match='Simulated savepoint abort'):
         with db_session.begin_nested():
-            assert next_asset_lifecycle_seq(db_session, asset) == 2
+            assert next_asset_lifecycle_seq(db_session, asset) == 3
             raise RuntimeError('Simulated savepoint abort')
 
     # V2-03: Expire lifecycle_seq after caught savepoint rollback when outer tx continues
     db_session.expire(asset, ['lifecycle_seq'])
-    assert asset.lifecycle_seq == 1
+    assert asset.lifecycle_seq == 2
 
-    # Continuing outer transaction allocates 2 (zero gap)
-    assert next_asset_lifecycle_seq(db_session, asset) == 2
+    # Continuing outer transaction allocates 3 (zero gap)
+    assert next_asset_lifecycle_seq(db_session, asset) == 3
     db_session.commit()
     db_session.expire_all()
-    assert db_session.get(models.Asset, asset.id).lifecycle_seq == 2
+    assert db_session.get(models.Asset, asset.id).lifecycle_seq == 3
 
 
 def test_allocator_missing_asset_raises_runtime_error(client, db_session):
@@ -186,12 +206,12 @@ def test_asset_lifecycle_seq_non_negative_check_and_nullable_child_columns(clien
         col = cls.__table__.c['lifecycle_seq']
         assert col.nullable is True, f'{cls.__name__}.lifecycle_seq must be temporarily nullable in Stage C1'
 
-    # Existing AssetHistory created by create_asset() still works with lifecycle_seq=None in C1
+    # AssetHistory created by create_asset() now allocates lifecycle_seq=1 in Stage C3
     hist = db_session.scalar(
         select(models.AssetHistory).where(models.AssetHistory.asset_id == asset.id)
     )
     assert hist is not None
-    assert hist.lifecycle_seq is None
+    assert hist.lifecycle_seq == 1
 
     # Asset.lifecycle_seq CHECK (lifecycle_seq >= 0) rejects negative values
     with pytest.raises(IntegrityError):
@@ -237,11 +257,11 @@ def test_pg16_same_asset_concurrent_allocations_monotonic_no_duplicates():
         with ThreadPoolExecutor(max_workers=8) as executor:
             results = list(executor.map(lambda _: worker(), range(8)))
 
-        assert sorted(results) == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert sorted(results) == [2, 3, 4, 5, 6, 7, 8, 9]
         with sessions() as verify:
             final_asset = verify.get(models.Asset, asset_id)
             assert final_asset is not None
-            assert final_asset.lifecycle_seq == 8
+            assert final_asset.lifecycle_seq == 9
     finally:
         setup.close()
         engine.dispose()
@@ -298,8 +318,573 @@ def test_pg16_different_assets_allocate_independently_without_blocking():
         with ThreadPoolExecutor(max_workers=2) as executor:
             f_a = executor.submit(hold_asset_a)
             f_b = executor.submit(allocate_asset_b)
-            assert f_b.result(timeout=15) == 1
-            assert f_a.result(timeout=15) == 1
+            assert f_b.result(timeout=15) == 2
+            assert f_a.result(timeout=15) == 2
     finally:
         setup.close()
+        engine.dispose()
+
+
+def _setup_dispatched_goods_return(client, db_session, suffix: str):
+    from tests.test_goods_return_to_vendor import setup_reversal_scenario
+
+    comp, _sup, _po, _grn, rev = setup_reversal_scenario(client, f'WC3-{suffix}', suffix[:4], qty=1)
+    company_id = UUID(comp['id'])
+    rev_asset_id = rev['lines'][0]['assets'][0]['id']
+    asset_id = UUID(rev['lines'][0]['assets'][0]['asset_id'])
+
+    res_cfg = client.put(
+        f'/api/v1/companies/{company_id}/settings',
+        json={
+            'procurement_different_person_return_approval': False,
+            'reason': 'Stage C3 test setup',
+        },
+    )
+    assert res_cfg.status_code == 200, res_cfg.text
+
+    res_grr = client.post(
+        f'/api/v1/companies/{company_id}/goods-returns',
+        json={
+            'goods_receipt_reversal_id': rev['id'],
+            'return_date': '2026-11-06',
+            'return_reason': 'Defective unit',
+            'lines': [{'goods_receipt_reversal_asset_id': rev_asset_id}],
+        },
+    )
+    assert res_grr.status_code == 201, res_grr.text
+    grr_id = UUID(res_grr.json()['id'])
+
+    assert client.post(f'/api/v1/companies/{company_id}/goods-returns/{grr_id}/approve').status_code == 200
+    assert (
+        client.post(
+            f'/api/v1/companies/{company_id}/goods-returns/{grr_id}/dispatch',
+            json={'dispatch_reference': f'DISP-{suffix}'},
+        ).status_code
+        == 200
+    )
+
+    db_session.expire_all()
+    company = db_session.get(models.Company, company_id)
+    asset = db_session.get(models.Asset, asset_id)
+    admin = db_session.scalar(select(models.User).where(models.User.email == 'test-admin@example.invalid'))
+    grr = db_session.get(models.GoodsReturn, grr_id)
+    grr_line = db_session.scalar(
+        select(models.GoodsReturnLine).where(models.GoodsReturnLine.goods_return_id == grr_id)
+    )
+    assert company is not None and asset is not None and admin is not None and grr is not None and grr_line is not None
+    actor = CurrentActor(user=admin, session=None)
+    return company, asset, actor, grr, grr_line
+
+
+def test_c3_warehouse_receipt_pairing_and_same_tx_subsequent_history_guard(client, db_session):
+    """Stage C3: paired receipt line & returned_to_warehouse history share exact lifecycle_seq;
+    subsequent AssetHistory in the same transaction rejects correction with HTTP 409."""
+    company, asset, actor, grr, grr_line = _setup_dispatched_goods_return(client, db_session, 'PAIR1')
+
+    wr = create_warehouse_receipt(
+        db_session,
+        company_id=company.id,
+        return_id=grr.id,
+        payload=GoodsReturnWarehouseReceiptCreate(
+            receipt_date=date(2026, 11, 4),
+            reason='Returned to warehouse',
+            lines=[GoodsReturnWarehouseReceiptLineCreate(goods_return_line_id=grr_line.id)],
+        ),
+        actor=actor,
+    )
+    db_session.flush()
+
+    wr_line = db_session.scalar(
+        select(models.GoodsReturnWarehouseReceiptLine).where(
+            models.GoodsReturnWarehouseReceiptLine.warehouse_receipt_id == wr.id
+        )
+    )
+    rtw_hist = db_session.scalar(
+        select(models.AssetHistory).where(
+            models.AssetHistory.asset_id == asset.id,
+            models.AssetHistory.event_type == 'returned_to_warehouse',
+        )
+    )
+    assert wr_line is not None and rtw_hist is not None
+    assert wr_line.lifecycle_seq is not None
+    assert wr_line.lifecycle_seq == rtw_hist.lifecycle_seq
+    assert asset.lifecycle_seq == wr_line.lifecycle_seq
+
+    # Emit subsequent history event inside the SAME transaction (identical wall-clock second)
+    subsequent_seq = record_history(db_session, asset, 'updated', 'notes', None, 'Post-receipt edit')
+    assert subsequent_seq == wr_line.lifecycle_seq + 1
+    db_session.flush()
+
+    with pytest.raises(HTTPException) as exc_info:
+        correct_warehouse_receipt_line(
+            db_session,
+            company_id=company.id,
+            return_id=grr.id,
+            receipt_id=wr.id,
+            line_id=wr_line.id,
+            payload=WarehouseReceiptCorrectionCreate(
+                correction_reason='Late correction',
+                notes='Should be blocked by lifecycle_seq guard',
+            ),
+            actor=actor,
+        )
+    assert exc_info.value.status_code == 409
+    assert 'subsequent historical activity' in exc_info.value.detail
+
+
+def test_c3_correct_warehouse_receipt_line_v2_03_savepoint_recovery(client, db_session, monkeypatch):
+    """Stage C3 V2-03: caught IntegrityError inside correct_warehouse_receipt_line() savepoint
+    expires asset.lifecycle_seq so outer transaction continuation has no stale in-memory value."""
+    company, asset, actor, grr, grr_line = _setup_dispatched_goods_return(client, db_session, 'SVP2')
+    wr = create_warehouse_receipt(
+        db_session,
+        company_id=company.id,
+        return_id=grr.id,
+        payload=GoodsReturnWarehouseReceiptCreate(
+            receipt_date=date(2026, 11, 4),
+            reason='Returned to warehouse',
+            lines=[GoodsReturnWarehouseReceiptLineCreate(goods_return_line_id=grr_line.id)],
+        ),
+        actor=actor,
+    )
+    db_session.commit()
+    wr_line = db_session.scalar(
+        select(models.GoodsReturnWarehouseReceiptLine).where(
+            models.GoodsReturnWarehouseReceiptLine.warehouse_receipt_id == wr.id
+        )
+    )
+    assert wr_line is not None
+    seq_before = asset.lifecycle_seq
+
+    orig_flush = db_session.flush
+    triggered = {'done': False}
+
+    def fail_savepoint_flush(*args, **kwargs):
+        if not triggered['done']:
+            triggered['done'] = True
+            raise IntegrityError(
+                'INSERT INTO goods_return_asset_reservations',
+                {},
+                Exception('uq_gr_asset_active_reservation'),
+            )
+        return orig_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db_session, 'flush', fail_savepoint_flush)
+
+    with pytest.raises(HTTPException) as exc_info:
+        correct_warehouse_receipt_line(
+            db_session,
+            company_id=company.id,
+            return_id=grr.id,
+            receipt_id=wr.id,
+            line_id=wr_line.id,
+            payload=WarehouseReceiptCorrectionCreate(
+                correction_reason='Simulated conflict',
+                notes='V2-03 test',
+            ),
+            actor=actor,
+        )
+    assert exc_info.value.status_code == 409
+    monkeypatch.undo()
+
+    # Outer session continues: asset.lifecycle_seq was expired and re-reads DB value (seq_before)
+    assert asset.lifecycle_seq == seq_before
+    # Next allocation in outer session produces seq_before + 1 with zero gap or stale memory
+    next_seq = next_asset_lifecycle_seq(db_session, asset)
+    assert next_seq == seq_before + 1
+    db_session.commit()
+    db_session.expire_all()
+    assert db_session.get(models.Asset, asset.id).lifecycle_seq == seq_before + 1
+
+
+def test_c3_zero_null_lifecycle_seq_after_core_workflows(client, db_session):
+    """Stage C3: verify asset creation, goods return, warehouse receipt, and receipt correction
+    produce zero NULL lifecycle_seq rows across the four lifecycle child tables."""
+    company, asset, actor, grr, grr_line = _setup_dispatched_goods_return(client, db_session, 'NONULL')
+    wr = create_warehouse_receipt(
+        db_session,
+        company_id=company.id,
+        return_id=grr.id,
+        payload=GoodsReturnWarehouseReceiptCreate(
+            receipt_date=date(2026, 11, 4),
+            reason='Returned to warehouse',
+            lines=[GoodsReturnWarehouseReceiptLineCreate(goods_return_line_id=grr_line.id)],
+        ),
+        actor=actor,
+    )
+    db_session.commit()
+    wr_line = db_session.scalar(
+        select(models.GoodsReturnWarehouseReceiptLine).where(
+            models.GoodsReturnWarehouseReceiptLine.warehouse_receipt_id == wr.id
+        )
+    )
+    assert wr_line is not None
+    correct_warehouse_receipt_line(
+        db_session,
+        company_id=company.id,
+        return_id=grr.id,
+        receipt_id=wr.id,
+        line_id=wr_line.id,
+        payload=WarehouseReceiptCorrectionCreate(
+            correction_reason='Mistaken scan',
+            notes='Verify non-null seq',
+        ),
+        actor=actor,
+    )
+    db_session.commit()
+
+    for cls in (
+        models.AssetHistory,
+        models.AssetAssignment,
+        models.GoodsReturnWarehouseReceiptLine,
+        models.MaintenanceRequest,
+    ):
+        null_rows = db_session.scalars(
+            select(cls).where(cls.company_id == company.id, cls.lifecycle_seq.is_(None))
+        ).all()
+        assert null_rows == [], f'Found NULL lifecycle_seq rows in {cls.__name__}: {null_rows}'
+
+
+def test_c3_correct_warehouse_receipt_line_rejects_null_lifecycle_seq(client, db_session):
+    """C3-REV-02: correct_warehouse_receipt_line() must fail closed with HTTP 409 when
+    receipt_line.lifecycle_seq is NULL (pre-C5 nullable window) before running guards or mutations."""
+    company, asset, actor, grr, grr_line = _setup_dispatched_goods_return(client, db_session, 'NULLSQ')
+    wr = create_warehouse_receipt(
+        db_session,
+        company_id=company.id,
+        return_id=grr.id,
+        payload=GoodsReturnWarehouseReceiptCreate(
+            receipt_date=date(2026, 11, 4),
+            reason='Returned to warehouse',
+            lines=[GoodsReturnWarehouseReceiptLineCreate(goods_return_line_id=grr_line.id)],
+        ),
+        actor=actor,
+    )
+    db_session.commit()
+    wr_line = db_session.scalar(
+        select(models.GoodsReturnWarehouseReceiptLine).where(
+            models.GoodsReturnWarehouseReceiptLine.warehouse_receipt_id == wr.id
+        )
+    )
+    assert wr_line is not None
+    # Simulate an unbackfilled / NULL lifecycle_seq receipt line in pre-C5 schema
+    db_session.execute(
+        update(models.GoodsReturnWarehouseReceiptLine)
+        .where(models.GoodsReturnWarehouseReceiptLine.id == wr_line.id)
+        .values(lifecycle_seq=None)
+    )
+    db_session.commit()
+    db_session.expire_all()
+
+    with pytest.raises(HTTPException) as exc_info:
+        correct_warehouse_receipt_line(
+            db_session,
+            company_id=company.id,
+            return_id=grr.id,
+            receipt_id=wr.id,
+            line_id=wr_line.id,
+            payload=WarehouseReceiptCorrectionCreate(
+                correction_reason='Attempt on NULL lifecycle_seq',
+                notes='Must fail closed',
+            ),
+            actor=actor,
+        )
+    assert exc_info.value.status_code == 409
+    assert 'missing lifecycle sequence' in exc_info.value.detail
+
+    # Verify zero mutations occurred
+    db_session.expire_all()
+    reloaded_line = db_session.get(models.GoodsReturnWarehouseReceiptLine, wr_line.id)
+    reloaded_asset = db_session.get(models.Asset, asset.id)
+    assert reloaded_line is not None and reloaded_line.is_corrected is False
+    assert reloaded_asset is not None and reloaded_asset.status == 'reversed'
+
+
+@pytest.mark.skipif(
+    not os.getenv('TEST_DATABASE_URL'),
+    reason='set TEST_DATABASE_URL to run PostgreSQL 16 concurrency tests',
+)
+def test_pg16_barrier_assign_vs_reverse_zero_deadlocks():
+    """C3-REV-01 & C3-REV-03: 10-iteration barrier-synchronized PostgreSQL 16 stress test racing
+    create_asset_assignment() (multi-UPDATE Asset writer) against reverse_goods_receipt() on the
+    same GRN-originated asset. Verifies zero SQLSTATE 40P01 deadlocks, deterministic winner/409
+    loser, and strictly monotonic lifecycle_seq."""
+    from app.api.v1.routes.assets import create_asset_assignment
+    from app.api.v1.routes.procurement import receive_goods, reverse_goods_receipt
+    from app.authentication import password_hasher
+    from app.schemas import (
+        AssignmentCreate,
+        GoodsReceiptCreate,
+        GoodsReceiptLineCreate,
+        GoodsReceiptReversalCreate,
+        ReversalLineItem,
+    )
+
+    engine = create_engine(os.environ['TEST_DATABASE_URL'], pool_pre_ping=True)
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    try:
+        for iteration in range(10):
+            setup = sessions()
+            try:
+                seed_security_defaults(setup)
+                suffix = f'B{iteration}{uuid4().hex[:6]}'
+                company = create_company(
+                    setup,
+                    CompanyCreate(code=f'BDL{suffix}', name=f'Barrier DL Co {suffix}', number_prefix=f'D{iteration}'),
+                )
+                category = setup.scalar(
+                    select(models.AssetCategory).where(
+                        models.AssetCategory.company_id == company.id,
+                        models.AssetCategory.code == 'LAPTOP',
+                    )
+                )
+                supplier = models.Supplier(company_id=company.id, code=f'SUP-{suffix}', name='Barrier Supplier')
+                admin = models.User(
+                    email=f'admin-{suffix}@example.invalid',
+                    password_hash=password_hasher.hash('Correct-Horse-42!'),
+                    is_active=True,
+                )
+                recipient = models.User(
+                    email=f'recip-{suffix}@example.invalid',
+                    password_hash=password_hasher.hash('Correct-Horse-42!'),
+                    is_active=True,
+                )
+                setup.add_all([supplier, admin, recipient])
+                setup.flush()
+
+                role_admin = setup.scalar(
+                    select(models.Role).where(models.Role.scope == 'company', models.Role.code == 'company_administrator')
+                )
+                role_ro = setup.scalar(
+                    select(models.Role).where(models.Role.scope == 'company', models.Role.code == 'read_only_user')
+                )
+                setup.add(models.CompanyMembership(company_id=company.id, user_id=admin.id, role_id=role_admin.id, status='active'))
+                setup.add(models.CompanyMembership(company_id=company.id, user_id=recipient.id, role_id=role_ro.id, status='active'))
+                setup.flush()
+
+                po = models.PurchaseOrder(
+                    company_id=company.id,
+                    supplier_id=supplier.id,
+                    order_number=f'PO-{suffix}',
+                    status='open',
+                    ordered_date=date.today(),
+                )
+                setup.add(po)
+                setup.flush()
+                po_line = models.PurchaseOrderLine(
+                    company_id=company.id,
+                    purchase_order_id=po.id,
+                    category_id=category.id,
+                    description='Barrier Race Laptop',
+                    quantity_ordered=1,
+                    unit_cost=1000.0,
+                )
+                setup.add(po_line)
+                setup.flush()
+
+                grn = receive_goods(
+                    company_id=company.id,
+                    purchase_order_id=po.id,
+                    payload=GoodsReceiptCreate(
+                        received_date=date.today(),
+                        lines=[GoodsReceiptLineCreate(purchase_order_line_id=po_line.id, quantity_received=1, serial_numbers=[f'SN-{suffix}'])],
+                    ),
+                    db=setup,
+                    actor=CurrentActor(user=admin, session=None),
+                )
+                setup.commit()
+
+                company_id = company.id
+                admin_id = admin.id
+                recipient_id = recipient.id
+                target_asset_id = grn.lines[0].assets[0].id
+                grn_id = grn.id
+                grn_line_id = grn.lines[0].id
+            finally:
+                setup.close()
+
+            barrier = threading.Barrier(2)
+
+            def run_assign():
+                with sessions() as s:
+                    actor = CurrentActor(user=s.get(models.User, admin_id), session=None)
+                    barrier.wait(timeout=10)
+                    try:
+                        create_asset_assignment(
+                            company_id=company_id,
+                            asset_id=target_asset_id,
+                            payload=AssignmentCreate(recipient_id=recipient_id, effective_date=date.today()),
+                            db=s,
+                            actor=actor,
+                        )
+                        return ('ASSIGN_OK',)
+                    except HTTPException as exc:
+                        s.rollback()
+                        return ('ASSIGN_ERR', exc.status_code, exc.detail)
+
+            def run_reverse():
+                with sessions() as s:
+                    actor = CurrentActor(user=s.get(models.User, admin_id), session=None)
+                    barrier.wait(timeout=10)
+                    try:
+                        reverse_goods_receipt(
+                            company_id=company_id,
+                            goods_receipt_id=grn_id,
+                            payload=GoodsReceiptReversalCreate(
+                                reason=f'Barrier race {iteration}',
+                                lines=[ReversalLineItem(goods_receipt_line_id=grn_line_id, asset_ids=[target_asset_id])],
+                            ),
+                            db=s,
+                            actor=actor,
+                        )
+                        return ('REVERSE_OK',)
+                    except HTTPException as exc:
+                        s.rollback()
+                        return ('REVERSE_ERR', exc.status_code, exc.detail)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                fa = executor.submit(run_assign)
+                fr = executor.submit(run_reverse)
+                ra = fa.result(timeout=20)
+                rr = fr.result(timeout=20)
+
+            if ra[0] == 'ASSIGN_OK':
+                assert rr[0] == 'REVERSE_ERR' and rr[1] == 409, f'iter {iteration}: ra={ra}, rr={rr}'
+            else:
+                assert rr[0] == 'REVERSE_OK', f'iter {iteration}: ra={ra}, rr={rr}'
+                assert ra[0] == 'ASSIGN_ERR' and ra[1] == 409, f'iter {iteration}: ra={ra}, rr={rr}'
+
+            with sessions() as verify:
+                a = verify.get(models.Asset, target_asset_id)
+                assert a is not None
+                hist_seqs = verify.scalars(
+                    select(models.AssetHistory.lifecycle_seq).where(models.AssetHistory.asset_id == target_asset_id)
+                ).all()
+                asg_seqs = verify.scalars(
+                    select(models.AssetAssignment.lifecycle_seq).where(models.AssetAssignment.asset_id == target_asset_id)
+                ).all()
+                all_seqs = list(hist_seqs) + list(asg_seqs)
+                assert all(s is not None for s in all_seqs), f'Found NULL seq: {all_seqs}'
+                assert len(all_seqs) == len(set(all_seqs)), f'Duplicate seqs: {all_seqs}'
+                assert max(all_seqs) == a.lifecycle_seq
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    not os.getenv('TEST_DATABASE_URL'),
+    reason='set TEST_DATABASE_URL to run PostgreSQL 16 concurrency tests',
+)
+def test_pg16_mixed_writers_same_asset_unique_monotonic_seq():
+    """C3-REV-03: barrier-synchronized PostgreSQL 16 test racing mixed production writers
+    (update_asset, create_asset_assignment, create_maintenance_request) against the same asset.
+    Verifies zero deadlocks and unique, non-null, strictly monotonic lifecycle_seq across
+    AssetHistory, AssetAssignment, and MaintenanceRequest."""
+    from app.api.v1.routes.assets import create_asset_assignment
+    from app.api.v1.routes.maintenance import create_maintenance_request
+    from app.authentication import password_hasher
+    from app.schemas import AssetUpdate, AssignmentCreate, MaintenanceRequestCreate
+    from app.services import update_asset
+
+    engine = create_engine(os.environ['TEST_DATABASE_URL'], pool_pre_ping=True)
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    setup = sessions()
+    try:
+        seed_security_defaults(setup)
+        suffix = f'MX{uuid4().hex[:6]}'
+        company, _, asset = _create_company_and_asset(setup, suffix)
+        admin = models.User(
+            email=f'admin-{suffix}@example.invalid',
+            password_hash=password_hasher.hash('Correct-Horse-42!'),
+            is_active=True,
+        )
+        recipient = models.User(
+            email=f'recip-{suffix}@example.invalid',
+            password_hash=password_hasher.hash('Correct-Horse-42!'),
+            is_active=True,
+        )
+        setup.add_all([admin, recipient])
+        setup.flush()
+        role_admin = setup.scalar(
+            select(models.Role).where(models.Role.scope == 'company', models.Role.code == 'company_administrator')
+        )
+        role_ro = setup.scalar(
+            select(models.Role).where(models.Role.scope == 'company', models.Role.code == 'read_only_user')
+        )
+        setup.add(models.CompanyMembership(company_id=company.id, user_id=admin.id, role_id=role_admin.id, status='active'))
+        setup.add(models.CompanyMembership(company_id=company.id, user_id=recipient.id, role_id=role_ro.id, status='active'))
+        setup.commit()
+
+        company_id, asset_id, admin_id, recipient_id = company.id, asset.id, admin.id, recipient.id
+    finally:
+        setup.close()
+
+    barrier = threading.Barrier(3)
+
+    def do_update():
+        with sessions() as s:
+            barrier.wait(timeout=10)
+            update_asset(s, company_id, asset_id, AssetUpdate(notes='Concurrent note update'))
+            return 'UPDATE_OK'
+
+    def do_assign():
+        with sessions() as s:
+            actor = CurrentActor(user=s.get(models.User, admin_id), session=None)
+            barrier.wait(timeout=10)
+            create_asset_assignment(
+                company_id=company_id,
+                asset_id=asset_id,
+                payload=AssignmentCreate(recipient_id=recipient_id, effective_date=date.today()),
+                db=s,
+                actor=actor,
+            )
+            return 'ASSIGN_OK'
+
+    def do_maint():
+        with sessions() as s:
+            actor = CurrentActor(user=s.get(models.User, admin_id), session=None)
+            barrier.wait(timeout=10)
+            create_maintenance_request(
+                company_id=company_id,
+                payload=MaintenanceRequestCreate(
+                    asset_id=asset_id,
+                    title='Concurrent inspection',
+                    issue_description='Check battery',
+                    priority='normal',
+                    reported_date=date.today(),
+                ),
+                db=s,
+                actor=actor,
+            )
+            return 'MAINT_OK'
+
+    try:
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            f1 = executor.submit(do_update)
+            f2 = executor.submit(do_assign)
+            f3 = executor.submit(do_maint)
+            assert f1.result(timeout=20) == 'UPDATE_OK'
+            assert f2.result(timeout=20) == 'ASSIGN_OK'
+            assert f3.result(timeout=20) == 'MAINT_OK'
+
+        with sessions() as verify:
+            a = verify.get(models.Asset, asset_id)
+            assert a is not None
+            hist_seqs = verify.scalars(
+                select(models.AssetHistory.lifecycle_seq).where(models.AssetHistory.asset_id == asset_id)
+            ).all()
+            asg_seqs = verify.scalars(
+                select(models.AssetAssignment.lifecycle_seq).where(models.AssetAssignment.asset_id == asset_id)
+            ).all()
+            maint_seqs = verify.scalars(
+                select(models.MaintenanceRequest.lifecycle_seq).where(models.MaintenanceRequest.asset_id == asset_id)
+            ).all()
+            all_seqs = list(hist_seqs) + list(asg_seqs) + list(maint_seqs)
+            assert all(s is not None for s in all_seqs), f'Found NULL seq: {all_seqs}'
+            # 1 (created) + 1 (updated note) + 1 (AssetAssignment) + 1 (assignment_created) + 1 (MaintenanceRequest) = 5
+            assert sorted(all_seqs) == [1, 2, 3, 4, 5], f'Expected [1..5], got {sorted(all_seqs)}'
+            assert a.lifecycle_seq == 5
+    finally:
         engine.dispose()

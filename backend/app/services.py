@@ -199,7 +199,8 @@ def next_asset_lifecycle_seq(db: Session, asset: Asset) -> int:
 
 
 def record_history(db: Session, asset: Asset, event_type: str, field_name: str | None = None,
-                   old_value: str | None = None, new_value: str | None = None) -> None:
+                   old_value: str | None = None, new_value: str | None = None) -> int:
+    seq = next_asset_lifecycle_seq(db, asset)
     db.add(
         AssetHistory(
             company_id=asset.company_id,
@@ -209,8 +210,10 @@ def record_history(db: Session, asset: Asset, event_type: str, field_name: str |
             old_value=old_value,
             new_value=new_value,
             occurred_at=datetime.now(timezone.utc),
+            lifecycle_seq=seq,
         )
     )
+    return seq
 
 
 def next_asset_number(db: Session, company_id: UUID, category_id: UUID | None = None) -> str:

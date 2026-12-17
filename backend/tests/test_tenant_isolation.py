@@ -28,6 +28,7 @@ from sqlalchemy import select
 from app import models
 from app.alert_service import sync_company_alerts
 from app.authentication import password_hasher
+from app.services import next_asset_lifecycle_seq
 from app.notification_service import NotificationService
 from app.services import create_company, create_asset
 from app.schemas import CompanyCreate, AssetCreate, BatchDepreciationRequest
@@ -222,6 +223,7 @@ def isolation_data(client, db_session):
         priority='normal',
         status='open',
         reported_date=date.today() - timedelta(days=2),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_a1),
     )
     db_session.add(maint_a)
 
@@ -362,6 +364,7 @@ def isolation_data(client, db_session):
         priority='urgent',
         status='open',
         reported_date=date.today() - timedelta(days=5),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_b1),
     )
     db_session.add(maint_b)
 

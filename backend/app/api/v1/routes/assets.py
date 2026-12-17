@@ -38,7 +38,15 @@ from app.schemas import (
     UsageCreate,
     UsageRead,
 )
-from app.services import create_asset, get_company, get_page, get_scoped, record_history, update_asset
+from app.services import (
+    create_asset,
+    get_company,
+    get_page,
+    get_scoped,
+    next_asset_lifecycle_seq,
+    record_history,
+    update_asset,
+)
 from app.security import (
     CurrentActor,
     apply_asset_site_scope,
@@ -465,6 +473,7 @@ def create_asset_assignment(
         notes=payload.notes,
         reference=payload.reference,
         recipient=recipient,
+        lifecycle_seq=next_asset_lifecycle_seq(db, asset),
     )
     db.add(assignment)
     asset.status = 'assigned'
@@ -649,6 +658,7 @@ def transfer_asset_assignment(
         handover_notes=payload.notes,
         previous_assignment_id=previous.id,
         recipient=recipient,
+        lifecycle_seq=next_asset_lifecycle_seq(db, asset),
     )
     db.add(next_assignment)
     asset.custodian_name = recipient.email

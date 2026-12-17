@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.asset_transfer_service import AssetTransferService
+from app.services import next_asset_lifecycle_seq
 from app.models import (
     Asset,
     AssetAssignment,
@@ -359,6 +360,7 @@ def test_create_transfer_asset_ineligibility(db_session):
         issue_description="Checking maintenance block",
         reported_date=date.today(),
         status="open",
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, data["asset"]),
     )
     db_session.add(maint_req)
     db_session.commit()
@@ -714,6 +716,7 @@ def test_dispatch_with_active_assignment_severance(db_session):
         location_id=data["loc_a1"].id,
         effective_date=date.today(),
         status="active",
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, data["asset"]),
     )
     data["asset"].status = "assigned"
     data["asset"].custodian_name = data["custodian_user"].email
@@ -965,6 +968,7 @@ def test_dispatch_stale_custodian_detection(db_session):
         location_id=data["loc_a1"].id,
         effective_date=date.today(),
         status="active",
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, data["asset"]),
     )
     data["asset"].status = "assigned"
     data["asset"].custodian_name = data["custodian_user"].email
@@ -1006,6 +1010,7 @@ def test_dispatch_stale_custodian_detection(db_session):
         location_id=data["loc_a1"].id,
         effective_date=date.today(),
         status="active",
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, data["asset"]),
     )
     data["asset"].custodian_name = new_custodian.email
     db_session.add(assignment_b)
@@ -1053,6 +1058,7 @@ def test_dispatch_stale_unassigned_asset_now_assigned_detection(db_session):
         location_id=data["loc_a1"].id,
         effective_date=date.today(),
         status="active",
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, data["asset"]),
     )
     db_session.add(assignment)
     db_session.commit()

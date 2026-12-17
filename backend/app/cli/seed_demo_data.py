@@ -28,6 +28,7 @@ from app.authentication import INVITATION_LIFETIME, digest, normalize_email
 from app.core.config import settings
 from app.database import SessionLocal, engine
 from app.finance_service import calculate_monthly_depreciation
+from app.services import next_asset_lifecycle_seq
 from app.models import (
     Asset,
     AssetAlert,
@@ -1248,6 +1249,7 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
                 old_value=None,
                 new_value=spec['status'],
                 occurred_at=datetime.combine(spec['acq_date'], datetime.min.time(), tzinfo=timezone.utc),
+                lifecycle_seq=next_asset_lifecycle_seq(db, asset),
             )
             db.add(history)
             db.flush()
@@ -1389,6 +1391,7 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
                 return_notes=aspec.get('return_notes'),
                 next_asset_status=aspec.get('next_asset_status'),
                 transfer_reason=aspec.get('transfer_reason'),
+                lifecycle_seq=next_asset_lifecycle_seq(db, target_asset),
             )
             db.add(asg)
             db.flush()
@@ -1558,6 +1561,7 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
                 cost=mspec.get('cost'),
                 work_performed=mspec.get('work'),
                 resolution_notes=mspec.get('resolution'),
+                lifecycle_seq=next_asset_lifecycle_seq(db, m_asset),
             )
             db.add(maint)
             db.flush()

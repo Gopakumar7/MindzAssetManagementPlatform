@@ -600,6 +600,10 @@ def create_warehouse_receipt(
                 detail=f"Asset '{asset.asset_number}' has status '{asset.status}', expected 'return_pending'",
             )
 
+        # Transition asset return_pending -> reversed
+        asset.status = "reversed"
+        seq = record_history(db, asset, "returned_to_warehouse", "status", "return_pending", "reversed")
+
         rcpt_line = GoodsReturnWarehouseReceiptLine(
             id=uuid4(),
             company_id=company_id,
@@ -609,12 +613,9 @@ def create_warehouse_receipt(
             asset_id=asset.id,
             condition_on_return=item.condition_on_return,
             notes=item.notes,
+            lifecycle_seq=seq,
         )
         db.add(rcpt_line)
-
-        # Transition asset return_pending -> reversed
-        asset.status = "reversed"
-        record_history(db, asset, "returned_to_warehouse", "status", "return_pending", "reversed")
 
         # Release reservation
         res = db.scalar(
@@ -705,6 +706,14 @@ def correct_warehouse_receipt_line(
     if receipt_line.is_corrected:
         raise HTTPException(status_code=409, detail="Warehouse receipt line has already been corrected")
 
+    # Fail-closed guard (C3-REV-02): prevent SQL `col > NULL` evaluating to UNKNOWN/FALSE
+    # before Stage C5 NOT NULL constraints are applied.
+    if receipt_line.lifecycle_seq is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Warehouse receipt line is missing lifecycle sequence metadata and cannot be safely corrected.",
+        )
+
     # Tier 7 lock on asset
     asset = db.scalar(
         select(Asset)
@@ -728,7 +737,7 @@ def correct_warehouse_receipt_line(
             AssetAssignment.asset_id == asset.id,
             or_(
                 AssetAssignment.status == "active",
-                AssetAssignment.created_at >= receipt_line.created_at,
+                AssetAssignment.lifecycle_seq > receipt_line.lifecycle_seq,
             ),
         )
     )
@@ -745,7 +754,7 @@ def correct_warehouse_receipt_line(
             MaintenanceRequest.asset_id == asset.id,
             or_(
                 MaintenanceRequest.status.in_(["open", "in_progress"]),
-                MaintenanceRequest.created_at >= receipt_line.created_at,
+                MaintenanceRequest.lifecycle_seq > receipt_line.lifecycle_seq,
             ),
         )
     )
@@ -791,8 +800,7 @@ def correct_warehouse_receipt_line(
         select(AssetHistory).where(
             AssetHistory.company_id == company_id,
             AssetHistory.asset_id == asset.id,
-            AssetHistory.occurred_at > receipt_line.created_at,
-            AssetHistory.event_type != "returned_to_warehouse",
+            AssetHistory.lifecycle_seq > receipt_line.lifecycle_seq,
         )
     )
     if subsequent_history is not None:
@@ -849,6 +857,7 @@ def correct_warehouse_receipt_line(
             db.add(correction)
             db.flush()
     except IntegrityError as exc:
+        db.expire(asset, ["lifecycle_seq"])
         orig = getattr(exc, "orig", None)
         sqlstate = getattr(orig, "sqlstate", None)
         constraint_name = None
@@ -864,6 +873,9 @@ def correct_warehouse_receipt_line(
                 status_code=409,
                 detail=f"Asset '{asset.asset_number}' is actively reserved by another return process.",
             ) from exc
+        raise
+    except Exception:
+        db.expire(asset, ["lifecycle_seq"])
         raise
 
     # Recalculate document status

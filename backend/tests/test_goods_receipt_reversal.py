@@ -1,4 +1,5 @@
 from app.authentication import password_hasher
+from app.services import next_asset_lifecycle_seq
 """Milestone 2E.2: Goods Receipt Note (GRN) Reversal Foundation Integration Tests.
 
 Comprehensive integration tests verifying:
@@ -383,6 +384,7 @@ def test_gate_2_active_assignment_ineligible(client, db_session):
 
     # Create active assignment
     user = add_member(db_session, comp["id"], f"user-{uuid4().hex[:6]}@example.invalid")
+    asset_obj = db_session.get(Asset, UUID(asset_id))
     assignment = AssetAssignment(
         id=uuid4(),
         company_id=UUID(comp["id"]),
@@ -391,6 +393,7 @@ def test_gate_2_active_assignment_ineligible(client, db_session):
         effective_date=date.today(),
         status="active",
         ended_at=None,
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_obj),
     )
     db_session.add(assignment)
     db_session.commit()
@@ -416,6 +419,7 @@ def test_gate_3_active_maintenance_ineligible(client, db_session):
     asset_id = grn["lines"][0]["assets"][0]["id"]
 
     user = db_session.scalar(select(User).limit(1))
+    asset_obj = db_session.get(Asset, UUID(asset_id))
     maint = MaintenanceRequest(
         id=uuid4(),
         company_id=UUID(comp["id"]),
@@ -426,6 +430,7 @@ def test_gate_3_active_maintenance_ineligible(client, db_session):
         priority="normal",
         status="open",
         reported_date=date.today(),
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_obj),
     )
     db_session.add(maint)
     db_session.commit()
@@ -604,6 +609,7 @@ def test_independent_partial_reversal_with_ineligible_peer(client, db_session):
 
     # Make Asset 2 ineligible by assigning it
     user = add_member(db_session, comp["id"], f"user-ind-{uuid4().hex[:6]}@example.invalid")
+    asset_2_obj = db_session.get(Asset, UUID(asset_2_id))
     assignment = AssetAssignment(
         id=uuid4(),
         company_id=UUID(comp["id"]),
@@ -612,6 +618,7 @@ def test_independent_partial_reversal_with_ineligible_peer(client, db_session):
         effective_date=date.today(),
         status="active",
         ended_at=None,
+        lifecycle_seq=next_asset_lifecycle_seq(db_session, asset_2_obj),
     )
     db_session.add(assignment)
     db_session.commit()
