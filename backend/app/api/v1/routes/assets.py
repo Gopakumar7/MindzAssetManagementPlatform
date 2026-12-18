@@ -721,7 +721,13 @@ def start_asset_usage(
     actor: CurrentActor = Depends(require_permission('asset.usage.manage')),
     db: Session = Depends(get_db),
 ):
-    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    asset = db.scalar(
+        select(Asset)
+        .where(Asset.company_id == company_id, Asset.id == asset_id)
+        .with_for_update(key_share=True)
+    )
+    if asset is None:
+        raise HTTPException(status_code=404, detail='Asset not found')
     assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     if asset.status == 'reversed':
         raise HTTPException(
@@ -765,7 +771,13 @@ def end_asset_usage(
     actor: CurrentActor = Depends(require_permission('asset.usage.manage')),
     db: Session = Depends(get_db),
 ):
-    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    asset = db.scalar(
+        select(Asset)
+        .where(Asset.company_id == company_id, Asset.id == asset_id)
+        .with_for_update(key_share=True)
+    )
+    if asset is None:
+        raise HTTPException(status_code=404, detail='Asset not found')
     assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset', entity_id=str(asset.id))
     usage = db.scalar(
         select(AssetDepartmentUsage).where(

@@ -888,3 +888,450 @@ def test_pg16_mixed_writers_same_asset_unique_monotonic_seq():
             assert a.lifecycle_seq == 5
     finally:
         engine.dispose()
+
+
+@pytest.mark.skipif(
+    not os.getenv('TEST_DATABASE_URL'),
+    reason='set TEST_DATABASE_URL to run PostgreSQL 16 concurrency tests',
+)
+def test_pg16_c4_pm_v2_01_same_plan_concurrent_workers_no_plan_lock_blocking():
+    """C4-01 (V2-01): OF preventive_maintenance_schedules SKIP LOCKED locks ONLY schedules,
+    so a locked schedule on a plan never blocks or skips a sibling schedule on the same plan."""
+    from datetime import timedelta
+    from app.authentication import password_hasher
+    from app.preventive_maintenance_service import PreventiveMaintenanceService
+
+    engine = create_engine(os.environ['TEST_DATABASE_URL'], pool_pre_ping=True)
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    setup = sessions()
+    try:
+        seed_security_defaults(setup)
+        suffix = f'P1{uuid4().hex[:6]}'
+        company, cat, a1 = _create_company_and_asset(setup, f'{suffix}A')
+        a2 = create_asset(setup, company.id, AssetCreate(category_id=cat.id))
+        admin = models.User(
+            email=f'pm-admin-{suffix}@example.invalid',
+            password_hash=password_hasher.hash('Correct-Horse-42!'),
+            is_active=True,
+        )
+        setup.add(admin)
+        setup.flush()
+
+        plan = models.PreventiveMaintenancePlan(
+            company_id=company.id,
+            plan_reference=f'PMP-{suffix}',
+            title='Shared Plan V2-01',
+            maintenance_type='preventive_service',
+            recurrence_type='monthly',
+            effective_start_date=date.today() - timedelta(days=5),
+            status='active',
+            priority='normal',
+            created_by_id=admin.id,
+        )
+        setup.add(plan)
+        setup.flush()
+
+        sch1 = models.PreventiveMaintenanceSchedule(
+            company_id=company.id,
+            plan_id=plan.id,
+            asset_id=a1.id,
+            scheduled_date=date.today() - timedelta(days=2),
+            due_date=date.today() - timedelta(days=2),
+            status='scheduled',
+        )
+        sch2 = models.PreventiveMaintenanceSchedule(
+            company_id=company.id,
+            plan_id=plan.id,
+            asset_id=a2.id,
+            scheduled_date=date.today() - timedelta(days=1),
+            due_date=date.today() - timedelta(days=1),
+            status='scheduled',
+        )
+        setup.add_all([sch1, sch2])
+        setup.commit()
+
+        company_id, admin_id, sch1_id, sch2_id, a2_id = company.id, admin.id, sch1.id, sch2.id, a2.id
+    finally:
+        setup.close()
+
+    sch1_locked = threading.Event()
+    worker2_done = threading.Event()
+
+    def hold_sch1():
+        with sessions() as s:
+            locked = s.scalar(
+                select(models.PreventiveMaintenanceSchedule)
+                .where(models.PreventiveMaintenanceSchedule.id == sch1_id)
+                .with_for_update()
+            )
+            assert locked is not None
+            sch1_locked.set()
+            assert worker2_done.wait(timeout=15), 'Worker 2 blocked on sibling schedule / plan lock!'
+            s.rollback()
+
+    def run_worker2():
+        assert sch1_locked.wait(timeout=10)
+        with sessions() as s:
+            orders = PreventiveMaintenanceService.generate_due_work_orders(
+                s, company_id=company_id, actor_id=admin_id, target_date=date.today()
+            )
+            s.commit()
+            worker2_done.set()
+            return [o.asset_id for o in orders]
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f1 = executor.submit(hold_sch1)
+            f2 = executor.submit(run_worker2)
+            generated_asset_ids = f2.result(timeout=20)
+            f1.result(timeout=20)
+
+        assert generated_asset_ids == [a2_id], f'Expected only a2 work order, got {generated_asset_ids}'
+        with sessions() as verify:
+            wo = verify.scalar(
+                select(models.MaintenanceRequest).where(
+                    models.MaintenanceRequest.schedule_occurrence_id == sch2_id
+                )
+            )
+            assert wo is not None and wo.lifecycle_seq is not None and wo.lifecycle_seq >= 2
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    not os.getenv('TEST_DATABASE_URL'),
+    reason='set TEST_DATABASE_URL to run PostgreSQL 16 concurrency tests',
+)
+def test_pg16_c4_pm_v2_01_reverse_date_order_vs_multi_asset_reversal_zero_deadlocks():
+    """C4-01 (V2-01): 5-iteration barrier-synchronized race between generate_due_work_orders()
+    (where asset_hi is due earlier than asset_lo) and reverse_goods_receipt() (locking [asset_lo, asset_hi]
+    in ascending Asset.id order). Proves zero SQLSTATE 40P01 deadlocks and clean serialization."""
+    from datetime import timedelta
+    from app.api.v1.routes.procurement import receive_goods, reverse_goods_receipt
+    from app.authentication import password_hasher
+    from app.preventive_maintenance_service import PreventiveMaintenanceService
+    from app.schemas import (
+        GoodsReceiptCreate,
+        GoodsReceiptLineCreate,
+        GoodsReceiptReversalCreate,
+        ReversalLineItem,
+    )
+
+    engine = create_engine(os.environ['TEST_DATABASE_URL'], pool_pre_ping=True)
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    try:
+        for iteration in range(5):
+            setup = sessions()
+            try:
+                seed_security_defaults(setup)
+                suffix = f'V2{iteration}{uuid4().hex[:5]}'
+                company = create_company(
+                    setup,
+                    CompanyCreate(code=f'PMR{suffix}', name=f'PM Rev Co {suffix}', number_prefix=f'P{iteration}'),
+                )
+                cat = setup.scalar(
+                    select(models.AssetCategory).where(
+                        models.AssetCategory.company_id == company.id,
+                        models.AssetCategory.code == 'LAPTOP',
+                    )
+                )
+                supplier = models.Supplier(company_id=company.id, code=f'SUP-{suffix}', name='PM Rev Supplier')
+                admin = models.User(
+                    email=f'pmr-admin-{suffix}@example.invalid',
+                    password_hash=password_hasher.hash('Correct-Horse-42!'),
+                    is_active=True,
+                )
+                setup.add_all([supplier, admin])
+                setup.flush()
+                role_admin = setup.scalar(
+                    select(models.Role).where(models.Role.scope == 'company', models.Role.code == 'company_administrator')
+                )
+                setup.add(models.CompanyMembership(company_id=company.id, user_id=admin.id, role_id=role_admin.id, status='active'))
+                setup.flush()
+
+                po = models.PurchaseOrder(
+                    company_id=company.id,
+                    supplier_id=supplier.id,
+                    order_number=f'PO-{suffix}',
+                    status='open',
+                    ordered_date=date.today(),
+                )
+                setup.add(po)
+                setup.flush()
+                po_line = models.PurchaseOrderLine(
+                    company_id=company.id,
+                    purchase_order_id=po.id,
+                    category_id=cat.id,
+                    description='Dual PM Race Asset',
+                    quantity_ordered=2,
+                    unit_cost=500.0,
+                )
+                setup.add(po_line)
+                setup.flush()
+
+                grn = receive_goods(
+                    company_id=company.id,
+                    purchase_order_id=po.id,
+                    payload=GoodsReceiptCreate(
+                        received_date=date.today(),
+                        lines=[GoodsReceiptLineCreate(
+                            purchase_order_line_id=po_line.id,
+                            quantity_received=2,
+                            serial_numbers=[f'SN-{suffix}-1', f'SN-{suffix}-2'],
+                        )],
+                    ),
+                    db=setup,
+                    actor=CurrentActor(user=admin, session=None),
+                )
+                asset_ids_sorted = sorted([a.id for a in grn.lines[0].assets])
+                asset_lo_id, asset_hi_id = asset_ids_sorted[0], asset_ids_sorted[1]
+
+                plan = models.PreventiveMaintenancePlan(
+                    company_id=company.id,
+                    plan_reference=f'PMP-{suffix}',
+                    title='Reverse Order Race Plan',
+                    maintenance_type='preventive_service',
+                    recurrence_type='monthly',
+                    effective_start_date=date.today() - timedelta(days=5),
+                    status='active',
+                    priority='normal',
+                    created_by_id=admin.id,
+                )
+                setup.add(plan)
+                setup.flush()
+                # Deliberately schedule asset_hi EARLIER than asset_lo to test V2-01 Asset.id ASC lock order
+                setup.add_all([
+                    models.PreventiveMaintenanceSchedule(
+                        company_id=company.id,
+                        plan_id=plan.id,
+                        asset_id=asset_hi_id,
+                        scheduled_date=date.today() - timedelta(days=2),
+                        due_date=date.today() - timedelta(days=2),
+                        status='scheduled',
+                    ),
+                    models.PreventiveMaintenanceSchedule(
+                        company_id=company.id,
+                        plan_id=plan.id,
+                        asset_id=asset_lo_id,
+                        scheduled_date=date.today() - timedelta(days=1),
+                        due_date=date.today() - timedelta(days=1),
+                        status='scheduled',
+                    ),
+                ])
+                setup.commit()
+
+                company_id, admin_id = company.id, admin.id
+                grn_id, grn_line_id = grn.id, grn.lines[0].id
+            finally:
+                setup.close()
+
+            barrier = threading.Barrier(2)
+
+            def run_pm():
+                with sessions() as s:
+                    barrier.wait(timeout=10)
+                    orders = PreventiveMaintenanceService.generate_due_work_orders(
+                        s, company_id=company_id, actor_id=admin_id, target_date=date.today()
+                    )
+                    s.commit()
+                    return ('PM_OK', len(orders))
+
+            def run_reverse():
+                with sessions() as s:
+                    actor = CurrentActor(user=s.get(models.User, admin_id), session=None)
+                    barrier.wait(timeout=10)
+                    try:
+                        reverse_goods_receipt(
+                            company_id=company_id,
+                            goods_receipt_id=grn_id,
+                            payload=GoodsReceiptReversalCreate(
+                                reason=f'PM vs Rev {iteration}',
+                                lines=[ReversalLineItem(
+                                    goods_receipt_line_id=grn_line_id,
+                                    asset_ids=[asset_lo_id, asset_hi_id],
+                                )],
+                            ),
+                            db=s,
+                            actor=actor,
+                        )
+                        return ('REV_OK',)
+                    except HTTPException as exc:
+                        s.rollback()
+                        return ('REV_ERR', exc.status_code)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                fp = executor.submit(run_pm)
+                fr = executor.submit(run_reverse)
+                rp = fp.result(timeout=20)
+                rr = fr.result(timeout=20)
+
+            assert rp[0] == 'PM_OK'
+            if rr[0] == 'REV_OK':
+                # Reversal won: PM must have skipped both reversed assets
+                assert rp[1] == 0, f'iter {iteration}: PM generated WOs on reversed assets: rp={rp}, rr={rr}'
+            else:
+                # PM won: Reversal must be rejected 409 due to open maintenance
+                assert rr == ('REV_ERR', 409) and rp[1] == 2, f'iter {iteration}: rp={rp}, rr={rr}'
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    not os.getenv('TEST_DATABASE_URL'),
+    reason='set TEST_DATABASE_URL to run PostgreSQL 16 concurrency tests',
+)
+def test_pg16_c4_start_usage_vs_reverse_goods_receipt_serialized():
+    """C4-02: 5-iteration barrier-synchronized race between start_asset_usage() (now locking
+    Asset FOR NO KEY UPDATE) and reverse_goods_receipt(). Guarantees zero deadlocks and prevents
+    creating active department usage on a reversed asset."""
+    from app.api.v1.routes.assets import start_asset_usage
+    from app.api.v1.routes.procurement import receive_goods, reverse_goods_receipt
+    from app.authentication import password_hasher
+    from app.schemas import (
+        GoodsReceiptCreate,
+        GoodsReceiptLineCreate,
+        GoodsReceiptReversalCreate,
+        ReversalLineItem,
+        UsageCreate,
+    )
+
+    engine = create_engine(os.environ['TEST_DATABASE_URL'], pool_pre_ping=True)
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    try:
+        for iteration in range(5):
+            setup = sessions()
+            try:
+                seed_security_defaults(setup)
+                suffix = f'U{iteration}{uuid4().hex[:5]}'
+                company = create_company(
+                    setup,
+                    CompanyCreate(code=f'USG{suffix}', name=f'Usage Race Co {suffix}', number_prefix=f'U{iteration}'),
+                )
+                cat = setup.scalar(
+                    select(models.AssetCategory).where(
+                        models.AssetCategory.company_id == company.id,
+                        models.AssetCategory.code == 'LAPTOP',
+                    )
+                )
+                dept = models.Department(company_id=company.id, code=f'DPT-{suffix}', name='Engineering', is_active=True)
+                supplier = models.Supplier(company_id=company.id, code=f'SUP-{suffix}', name='Usage Supplier')
+                admin = models.User(
+                    email=f'usg-admin-{suffix}@example.invalid',
+                    password_hash=password_hasher.hash('Correct-Horse-42!'),
+                    is_active=True,
+                )
+                setup.add_all([dept, supplier, admin])
+                setup.flush()
+                role_admin = setup.scalar(
+                    select(models.Role).where(models.Role.scope == 'company', models.Role.code == 'company_administrator')
+                )
+                setup.add(models.CompanyMembership(company_id=company.id, user_id=admin.id, role_id=role_admin.id, status='active'))
+                setup.flush()
+
+                po = models.PurchaseOrder(
+                    company_id=company.id,
+                    supplier_id=supplier.id,
+                    order_number=f'PO-{suffix}',
+                    status='open',
+                    ordered_date=date.today(),
+                )
+                setup.add(po)
+                setup.flush()
+                po_line = models.PurchaseOrderLine(
+                    company_id=company.id,
+                    purchase_order_id=po.id,
+                    category_id=cat.id,
+                    description='Usage Race Laptop',
+                    quantity_ordered=1,
+                    unit_cost=900.0,
+                )
+                setup.add(po_line)
+                setup.flush()
+
+                grn = receive_goods(
+                    company_id=company.id,
+                    purchase_order_id=po.id,
+                    payload=GoodsReceiptCreate(
+                        received_date=date.today(),
+                        lines=[GoodsReceiptLineCreate(
+                            purchase_order_line_id=po_line.id,
+                            quantity_received=1,
+                            serial_numbers=[f'SN-{suffix}'],
+                        )],
+                    ),
+                    db=setup,
+                    actor=CurrentActor(user=admin, session=None),
+                )
+                setup.commit()
+
+                company_id, admin_id, dept_id = company.id, admin.id, dept.id
+                asset_id = grn.lines[0].assets[0].id
+                grn_id, grn_line_id = grn.id, grn.lines[0].id
+            finally:
+                setup.close()
+
+            barrier = threading.Barrier(2)
+
+            def run_usage():
+                with sessions() as s:
+                    actor = CurrentActor(user=s.get(models.User, admin_id), session=None)
+                    barrier.wait(timeout=10)
+                    try:
+                        start_asset_usage(
+                            company_id=company_id,
+                            asset_id=asset_id,
+                            payload=UsageCreate(department_id=dept_id, purpose='Lab test'),
+                            actor=actor,
+                            db=s,
+                        )
+                        return ('USAGE_OK',)
+                    except HTTPException as exc:
+                        s.rollback()
+                        return ('USAGE_ERR', exc.status_code)
+
+            def run_reverse():
+                with sessions() as s:
+                    actor = CurrentActor(user=s.get(models.User, admin_id), session=None)
+                    barrier.wait(timeout=10)
+                    try:
+                        reverse_goods_receipt(
+                            company_id=company_id,
+                            goods_receipt_id=grn_id,
+                            payload=GoodsReceiptReversalCreate(
+                                reason=f'Usage vs Rev {iteration}',
+                                lines=[ReversalLineItem(goods_receipt_line_id=grn_line_id, asset_ids=[asset_id])],
+                            ),
+                            db=s,
+                            actor=actor,
+                        )
+                        return ('REV_OK',)
+                    except HTTPException as exc:
+                        s.rollback()
+                        return ('REV_ERR', exc.status_code)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                fu = executor.submit(run_usage)
+                fr = executor.submit(run_reverse)
+                ru = fu.result(timeout=20)
+                rr = fr.result(timeout=20)
+
+            with sessions() as verify:
+                a = verify.get(models.Asset, asset_id)
+                usages = verify.scalars(
+                    select(models.AssetDepartmentUsage).where(models.AssetDepartmentUsage.asset_id == asset_id)
+                ).all()
+                hist_seqs = verify.scalars(
+                    select(models.AssetHistory.lifecycle_seq).where(models.AssetHistory.asset_id == asset_id)
+                ).all()
+                assert all(seq is not None for seq in hist_seqs)
+                assert len(hist_seqs) == len(set(hist_seqs))
+                if ru[0] == 'USAGE_ERR':
+                    assert ru[1] == 409 and rr[0] == 'REV_OK'
+                    assert a.status == 'reversed' and len(usages) == 0
+                else:
+                    assert ru[0] == 'USAGE_OK' and len(usages) == 1
+    finally:
+        engine.dispose()

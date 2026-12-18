@@ -348,7 +348,7 @@ def update_purchase_order(
     order = db.scalar(
         select(PurchaseOrder)
         .where(PurchaseOrder.company_id == company_id, PurchaseOrder.id == purchase_order_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     )
     if order is None:
         raise HTTPException(status_code=404, detail='Purchase order not found')
@@ -574,7 +574,7 @@ def cancel_purchase_order(
             PurchaseOrder.company_id == company_id,
             PurchaseOrder.id == purchase_order_id,
         )
-        .with_for_update()
+        .with_for_update(key_share=True)
     )
     if order is None:
         raise HTTPException(status_code=404, detail='Purchase order not found')
@@ -697,7 +697,7 @@ def receive_goods(
     order = db.scalar(
         select(PurchaseOrder)
         .where(PurchaseOrder.company_id == company_id, PurchaseOrder.id == purchase_order_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     )
     if order is None:
         raise HTTPException(status_code=404, detail='Purchase order not found')
@@ -717,7 +717,9 @@ def receive_goods(
                 PurchaseOrderLine.company_id == company_id,
                 PurchaseOrderLine.purchase_order_id == order.id,
                 PurchaseOrderLine.id.in_(submitted_ids),
-            ).with_for_update()
+            )
+            .order_by(PurchaseOrderLine.id)
+            .with_for_update(key_share=True)
         ).all()
     }
     if len(order_lines) != len(submitted_ids):

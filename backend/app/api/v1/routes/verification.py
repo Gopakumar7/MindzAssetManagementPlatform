@@ -1399,7 +1399,12 @@ def resolve_discrepancy(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail='Cannot update master data for a discrepancy with no linked asset. Use registration for unregistered assets.',
             )
-        asset = db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == disc.asset_id))
+        asset = db.scalar(
+            select(Asset)
+            .where(Asset.company_id == company_id, Asset.id == disc.asset_id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
         if asset is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Asset not found')
 

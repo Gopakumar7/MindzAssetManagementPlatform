@@ -297,7 +297,13 @@ def create_asset(
 
 
 def update_asset(db: Session, company_id: UUID, asset_id: UUID, payload: AssetUpdate) -> Asset:
-    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    asset = db.scalar(
+        select(Asset)
+        .where(Asset.company_id == company_id, Asset.id == asset_id)
+        .with_for_update(key_share=True)
+    )
+    if asset is None:
+        raise HTTPException(status_code=404, detail='Asset not found')
     updates = payload.model_dump(exclude_unset=True)
     target = {**{key: getattr(asset, key) for key in ('category_id', 'site_id', 'location_id', 'responsible_department_id', 'cost_center_id')},
               **{key: updates[key] for key in updates if key in {'category_id', 'site_id', 'location_id', 'responsible_department_id', 'cost_center_id'}}}

@@ -573,10 +573,28 @@ class PreventiveMaintenanceService:
                     PreventiveMaintenancePlan.status == 'active',
                 )
                 .order_by(PreventiveMaintenanceSchedule.scheduled_date.asc())
-                .with_for_update(skip_locked=True)
+                .with_for_update(of=PreventiveMaintenanceSchedule, skip_locked=True)
             )
             due_stmt = apply_asset_site_scope(due_stmt, allowed_site_ids)
             due_schedules = db.scalars(due_stmt).all()
+
+            # Stage C4 (V2-01): Pre-lock unique target Asset rows in ascending Asset.id order
+            # (FOR NO KEY UPDATE) before ReferenceNumberService.allocate() and next_asset_lifecycle_seq().
+            locked_assets: dict[UUID, Asset] = {}
+            if due_schedules:
+                target_asset_ids = sorted({s.asset_id for s in due_schedules})
+                locked_assets = {
+                    a.id: a
+                    for a in db.scalars(
+                        select(Asset)
+                        .where(
+                            Asset.company_id == company_id,
+                            Asset.id.in_(target_asset_ids),
+                        )
+                        .order_by(Asset.id.asc())
+                        .with_for_update(key_share=True)
+                    ).all()
+                }
 
             generated_orders = []
             for schedule in due_schedules:
@@ -584,7 +602,7 @@ class PreventiveMaintenanceService:
                 if not plan or plan.status != 'active':
                     continue
 
-                asset = db.get(Asset, schedule.asset_id)
+                asset = locked_assets.get(schedule.asset_id)
                 if not asset or asset.status == 'reversed':
                     schedule.status = 'skipped'
                     continue
