@@ -35,6 +35,7 @@ from app.models import (
     GoodsReturnAssetReservation,
     GoodsReturnLine,
     GoodsReturnWarehouseReceipt,
+    GoodsReturnWarehouseReceiptCorrection,
     GoodsReturnWarehouseReceiptLine,
     Role,
     User,
@@ -795,12 +796,12 @@ def test_warehouse_receipt_correction_ledger_immutability(client, db_session):
     )
     assert corr_res.status_code == 200
 
-    corr_row = db_session.execute(
-        text("SELECT id FROM goods_return_warehouse_receipt_corrections WHERE warehouse_receipt_line_id = :line_id"),
-        {"line_id": wr_line_id},
-    ).fetchone()
-    assert corr_row is not None
-    corr_id = corr_row[0]
+    corr_id = db_session.scalar(
+        select(GoodsReturnWarehouseReceiptCorrection.id).where(
+            GoodsReturnWarehouseReceiptCorrection.warehouse_receipt_line_id == UUID(wr_line_id)
+        )
+    )
+    assert corr_id is not None
 
     dialect = db_session.bind.dialect.name
     if dialect == "postgresql":
