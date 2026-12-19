@@ -8,18 +8,19 @@ def install_postgresql_triggers(engine):
             CREATE OR REPLACE FUNCTION trg_fn_prevent_warehouse_receipt_mutation()
             RETURNS TRIGGER AS $$
             BEGIN
-                IF TG_TABLE_NAME = 'goods_return_warehouse_receipts' THEN
-                    RAISE EXCEPTION 'Warehouse receipt headers are strictly immutable and cannot be modified or deleted';
-                ELSIF TG_TABLE_NAME = 'goods_return_warehouse_receipt_lines' THEN
-                    IF TG_OP = 'DELETE' THEN
-                        RAISE EXCEPTION 'Warehouse receipt lines cannot be deleted';
-                    ELSIF TG_OP = 'UPDATE' THEN
-                        IF (NEW.warehouse_receipt_id <> OLD.warehouse_receipt_id OR
-                            NEW.goods_return_id <> OLD.goods_return_id OR
-                            NEW.goods_return_line_id <> OLD.goods_return_line_id OR
-                            NEW.asset_id <> OLD.asset_id OR
-                            NEW.condition_on_return <> OLD.condition_on_return) THEN
-                            RAISE EXCEPTION 'Core warehouse receipt line fields are immutable and cannot be modified';
+                IF (TG_OP = 'DELETE') THEN
+                    RAISE EXCEPTION 'Warehouse receipt event records are immutable ledger entries and cannot be deleted.';
+                ELSIF (TG_OP = 'UPDATE') THEN
+                    IF (TG_TABLE_NAME = 'goods_return_warehouse_receipts') THEN
+                        RAISE EXCEPTION 'Warehouse receipt event headers are immutable ledger entries and cannot be modified.';
+                    ELSIF (TG_TABLE_NAME = 'goods_return_warehouse_receipt_lines') THEN
+                        IF (OLD.warehouse_receipt_id IS DISTINCT FROM NEW.warehouse_receipt_id OR
+                            OLD.goods_return_id IS DISTINCT FROM NEW.goods_return_id OR
+                            OLD.goods_return_line_id IS DISTINCT FROM NEW.goods_return_line_id OR
+                            OLD.asset_id IS DISTINCT FROM NEW.asset_id OR
+                            OLD.condition_on_return IS DISTINCT FROM NEW.condition_on_return OR
+                            OLD.lifecycle_seq IS DISTINCT FROM NEW.lifecycle_seq) THEN
+                            RAISE EXCEPTION 'Core warehouse receipt line attributes are immutable and cannot be modified.';
                         END IF;
                     END IF;
                 END IF;

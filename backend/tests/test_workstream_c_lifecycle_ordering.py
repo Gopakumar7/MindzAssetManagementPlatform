@@ -193,18 +193,22 @@ def test_allocator_missing_asset_raises_runtime_error(client, db_session):
         next_asset_lifecycle_seq(db_session, ghost_asset)
 
 
-def test_asset_lifecycle_seq_non_negative_check_and_nullable_child_columns(client, db_session):
+def test_asset_lifecycle_seq_non_negative_check_and_strict_child_constraints(client, db_session):
     _, _, asset = _create_company_and_asset(db_session, 'CHK1')
 
-    # Child table columns must remain temporarily nullable in Stage C1
-    for cls in (
-        models.AssetHistory,
-        models.AssetAssignment,
-        models.GoodsReturnWarehouseReceiptLine,
-        models.MaintenanceRequest,
-    ):
+    # Stage C5: All four lifecycle child tables must enforce NOT NULL, CHECK (> 0), and UNIQUE
+    expected_constraints = (
+        (models.AssetHistory, 'ck_asset_history_lifecycle_seq_positive', 'uq_asset_history_company_asset_seq'),
+        (models.AssetAssignment, 'ck_asset_assignments_lifecycle_seq_positive', 'uq_asset_assignments_company_asset_seq'),
+        (models.GoodsReturnWarehouseReceiptLine, 'ck_gr_wr_lines_lifecycle_seq_positive', 'uq_gr_wr_lines_company_asset_seq'),
+        (models.MaintenanceRequest, 'ck_maint_requests_lifecycle_seq_positive', 'uq_maint_requests_company_asset_seq'),
+    )
+    for cls, ck_name, uq_name in expected_constraints:
         col = cls.__table__.c['lifecycle_seq']
-        assert col.nullable is True, f'{cls.__name__}.lifecycle_seq must be temporarily nullable in Stage C1'
+        assert col.nullable is False, f'{cls.__name__}.lifecycle_seq must be NOT NULL in Stage C5'
+        constraint_names = {c.name for c in cls.__table__.constraints if c.name}
+        assert ck_name in constraint_names, f'Missing CHECK constraint {ck_name} on {cls.__name__}'
+        assert uq_name in constraint_names, f'Missing UNIQUE constraint {uq_name} on {cls.__name__}'
 
     # AssetHistory created by create_asset() now allocates lifecycle_seq=1 in Stage C3
     hist = db_session.scalar(
@@ -546,8 +550,10 @@ def test_c3_zero_null_lifecycle_seq_after_core_workflows(client, db_session):
 
 
 def test_c3_correct_warehouse_receipt_line_rejects_null_lifecycle_seq(client, db_session):
-    """C3-REV-02: correct_warehouse_receipt_line() must fail closed with HTTP 409 when
-    receipt_line.lifecycle_seq is NULL (pre-C5 nullable window) before running guards or mutations."""
+    """Stage C5 + C3-REV-02: DB NOT NULL rejects setting lifecycle_seq=NULL, AND the defensive
+    service-level guard in correct_warehouse_receipt_line() still fails closed with HTTP 409."""
+    from sqlalchemy.orm.attributes import set_committed_value
+
     company, asset, actor, grr, grr_line = _setup_dispatched_goods_return(client, db_session, 'NULLSQ')
     wr = create_warehouse_receipt(
         db_session,
@@ -567,14 +573,29 @@ def test_c3_correct_warehouse_receipt_line_rejects_null_lifecycle_seq(client, db
         )
     )
     assert wr_line is not None
-    # Simulate an unbackfilled / NULL lifecycle_seq receipt line in pre-C5 schema
-    db_session.execute(
-        update(models.GoodsReturnWarehouseReceiptLine)
-        .where(models.GoodsReturnWarehouseReceiptLine.id == wr_line.id)
-        .values(lifecycle_seq=None)
-    )
-    db_session.commit()
-    db_session.expire_all()
+
+    # 1. Stage C5 DB-level enforcement rejects setting lifecycle_seq = NULL:
+    #    - SQLite raises IntegrityError (NOT NULL)
+    #    - PostgreSQL BEFORE UPDATE immutability trigger fires first (DBAPIError)
+    from sqlalchemy.exc import DBAPIError
+
+    with pytest.raises((IntegrityError, DBAPIError)) as db_exc:
+        db_session.execute(
+            update(models.GoodsReturnWarehouseReceiptLine)
+            .where(models.GoodsReturnWarehouseReceiptLine.id == wr_line.id)
+            .values(lifecycle_seq=None)
+        )
+        db_session.flush()
+    if db_session.bind is not None and db_session.bind.dialect.name == 'postgresql':
+        assert 'immutable' in str(db_exc.value).lower() or isinstance(db_exc.value, IntegrityError)
+    else:
+        assert isinstance(db_exc.value, IntegrityError)
+    db_session.rollback()
+
+    # 2. Defensive service-level guard (C3-REV-02) still fails closed with HTTP 409
+    wr_line = db_session.get(models.GoodsReturnWarehouseReceiptLine, wr_line.id)
+    assert wr_line is not None
+    set_committed_value(wr_line, 'lifecycle_seq', None)
 
     with pytest.raises(HTTPException) as exc_info:
         correct_warehouse_receipt_line(
@@ -1333,5 +1354,570 @@ def test_pg16_c4_start_usage_vs_reverse_goods_receipt_serialized():
                     assert a.status == 'reversed' and len(usages) == 0
                 else:
                     assert ru[0] == 'USAGE_OK' and len(usages) == 1
+    finally:
+        engine.dispose()
+
+
+def test_c5_child_tables_reject_null_zero_negative_and_duplicate_lifecycle_seq(client, db_session):
+    """Stage C5: All four lifecycle child tables must reject NULL, 0, -1, and duplicate
+    (company_id, asset_id, lifecycle_seq) values with IntegrityError."""
+    from datetime import datetime, timezone
+    from app.authentication import password_hasher
+
+    company, asset, actor, grr, grr_line = _setup_dispatched_goods_return(client, db_session, 'C5NEG')
+    admin = actor.user
+    role_ro = db_session.scalar(
+        select(models.Role).where(models.Role.scope == 'company', models.Role.code == 'read_only_user')
+    )
+    recipient = models.User(
+        email='c5-neg-recip@example.invalid',
+        password_hash=password_hasher.hash('Correct-Horse-42!'),
+        is_active=True,
+    )
+    db_session.add(recipient)
+    db_session.flush()
+    db_session.add(
+        models.CompanyMembership(
+            company_id=company.id,
+            user_id=recipient.id,
+            role_id=role_ro.id,
+            status='active',
+        )
+    )
+    db_session.commit()
+
+    # Create a real warehouse receipt so wr_line exists (and shares seq with AssetHistory per V2-02)
+    wr = create_warehouse_receipt(
+        db_session,
+        company_id=company.id,
+        return_id=grr.id,
+        payload=GoodsReturnWarehouseReceiptCreate(
+            receipt_date=date(2026, 11, 4),
+            reason='Returned to warehouse',
+            lines=[GoodsReturnWarehouseReceiptLineCreate(goods_return_line_id=grr_line.id)],
+        ),
+        actor=actor,
+    )
+    db_session.commit()
+    wr_line = db_session.scalar(
+        select(models.GoodsReturnWarehouseReceiptLine).where(
+            models.GoodsReturnWarehouseReceiptLine.warehouse_receipt_id == wr.id
+        )
+    )
+    assert wr_line is not None
+    existing_wr_seq = wr_line.lifecycle_seq
+
+    # Seed one valid AssetAssignment (returned) and one MaintenanceRequest for duplicate tests
+    asg_seq = next_asset_lifecycle_seq(db_session, asset)
+    db_session.add(
+        models.AssetAssignment(
+            id=uuid4(),
+            company_id=company.id,
+            asset_id=asset.id,
+            recipient_id=recipient.id,
+            effective_date=date(2026, 11, 5),
+            status='returned',
+            ended_at=datetime.now(timezone.utc),
+            lifecycle_seq=asg_seq,
+        )
+    )
+    maint_seq = next_asset_lifecycle_seq(db_session, asset)
+    db_session.add(
+        models.MaintenanceRequest(
+            id=uuid4(),
+            company_id=company.id,
+            asset_id=asset.id,
+            requester_id=admin.id,
+            title='Valid C5 maint',
+            issue_description='Baseline',
+            priority='normal',
+            status='open',
+            reported_date=date(2026, 11, 5),
+            lifecycle_seq=maint_seq,
+        )
+    )
+    db_session.commit()
+
+    # 1. AssetHistory: NULL, 0, -1, duplicate
+    for bad_seq in (None, 0, -1, existing_wr_seq):
+        db_session.add(
+            models.AssetHistory(
+                company_id=company.id,
+                asset_id=asset.id,
+                event_type='updated',
+                field_name='notes',
+                old_value=None,
+                new_value='bad',
+                lifecycle_seq=bad_seq,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+    # 2. AssetAssignment: NULL, 0, -1, duplicate
+    for bad_seq in (None, 0, -1, asg_seq):
+        db_session.add(
+            models.AssetAssignment(
+                id=uuid4(),
+                company_id=company.id,
+                asset_id=asset.id,
+                recipient_id=recipient.id,
+                effective_date=date(2026, 11, 6),
+                status='returned',
+                ended_at=datetime.now(timezone.utc),
+                lifecycle_seq=bad_seq,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+    # 3. MaintenanceRequest: NULL, 0, -1, duplicate
+    for bad_seq in (None, 0, -1, maint_seq):
+        db_session.add(
+            models.MaintenanceRequest(
+                id=uuid4(),
+                company_id=company.id,
+                asset_id=asset.id,
+                requester_id=admin.id,
+                title='Bad C5 maint',
+                issue_description='Invalid seq',
+                priority='normal',
+                status='open',
+                reported_date=date(2026, 11, 6),
+                lifecycle_seq=bad_seq,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+    # 4. GoodsReturnWarehouseReceiptLine: NULL, 0, -1, duplicate
+    # Use is_corrected=True to bypass uq_gr_wr_lines_return_line so lifecycle_seq constraints are isolated
+    for bad_seq in (None, 0, -1, existing_wr_seq):
+        db_session.add(
+            models.GoodsReturnWarehouseReceiptLine(
+                id=uuid4(),
+                company_id=company.id,
+                warehouse_receipt_id=wr.id,
+                goods_return_id=grr.id,
+                goods_return_line_id=grr_line.id,
+                asset_id=asset.id,
+                condition_on_return='intact',
+                is_corrected=True,
+                lifecycle_seq=bad_seq,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+
+@pytest.mark.skipif(
+    not os.getenv('TEST_DATABASE_URL'),
+    reason='set TEST_DATABASE_URL to run PostgreSQL 16 C5 trigger and migration tests',
+)
+def test_pg16_c5_trigger_immutability_and_v2_04_function_parity():
+    """Stage C5 (V2-04): Verify direct UPDATE of goods_return_warehouse_receipt_lines.lifecycle_seq
+    is unconditionally blocked by trg_fn_prevent_warehouse_receipt_mutation(), and pg_get_functiondef()
+    matches byte-for-byte between the freshly Alembic-migrated trigger and
+    conftest.install_postgresql_triggers()."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+    from tests.conftest import install_postgresql_triggers
+
+    db_url = os.environ['TEST_DATABASE_URL']
+    backend_dir = Path(__file__).resolve().parents[1]
+    env = {**os.environ, 'DATABASE_URL': db_url}
+
+    def run_alembic(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, '-m', 'alembic', *args],
+            cwd=str(backend_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    # Guarantee the DB function is installed by Alembic (never stale from an earlier conftest call)
+    r_down = run_alembic('downgrade', '20261217_lifecycle_seq_backfill')
+    assert r_down.returncode == 0, f'Downgrade failed:\n{r_down.stdout}\n{r_down.stderr}'
+    r_up = run_alembic('upgrade', '20261219_lifecycle_seq_strict')
+    assert r_up.returncode == 0, f'Upgrade failed:\n{r_up.stdout}\n{r_up.stderr}'
+
+    engine = create_engine(db_url, pool_pre_ping=True)
+    try:
+        with engine.connect() as conn:
+            alembic_fn_def = conn.execute(
+                text("SELECT pg_get_functiondef('trg_fn_prevent_warehouse_receipt_mutation()'::regprocedure)")
+            ).scalar_one()
+
+        install_postgresql_triggers(engine)
+        with engine.connect() as conn:
+            conftest_fn_def = conn.execute(
+                text("SELECT pg_get_functiondef('trg_fn_prevent_warehouse_receipt_mutation()'::regprocedure)")
+            ).scalar_one()
+
+        assert alembic_fn_def.strip() == conftest_fn_def.strip(), (
+            f'V2-04 trigger parity mismatch!\nAlembic:\n{alembic_fn_def}\n\nconftest.py:\n{conftest_fn_def}'
+        )
+        assert 'lifecycle_seq' in alembic_fn_def
+
+        # Unconditionally seed a real GoodsReturnWarehouseReceiptLine in a rolled-back transaction
+        # and verify direct SQL UPDATE of lifecycle_seq is blocked by the immutability trigger.
+        sfx = uuid4().hex[:6]
+        co_id, cat_id, sup_id, user_id = uuid4(), uuid4(), uuid4(), uuid4()
+        asset_id, po_id, pol_id, grn_id, grnl_id = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
+        rev_id, revl_id, reva_id, grr_id, grrl_id = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
+        wr_id, wrl_id = uuid4(), uuid4()
+
+        with engine.connect() as conn:
+            outer_tx = conn.begin()
+            try:
+                conn.execute(
+                    text(
+                        "INSERT INTO companies (id, code, name, reference_number, is_active) "
+                        "VALUES (:id, :code, :name, :ref, TRUE)"
+                    ),
+                    {'id': co_id, 'code': f'C5T{sfx}', 'name': f'C5 Trig {sfx}', 'ref': f'CMP-{sfx}'},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO asset_categories (id, company_id, code, name, is_active) "
+                        "VALUES (:id, :co_id, :code, 'C5 Cat', TRUE)"
+                    ),
+                    {'id': cat_id, 'co_id': co_id, 'code': f'CAT-{sfx}'},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO suppliers (id, company_id, code, name, is_active) "
+                        "VALUES (:id, :co_id, :code, 'C5 Sup', TRUE)"
+                    ),
+                    {'id': sup_id, 'co_id': co_id, 'code': f'SUP-{sfx}'},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO users (id, email, password_hash, is_active) "
+                        "VALUES (:id, :email, 'hash-unused', TRUE)"
+                    ),
+                    {'id': user_id, 'email': f'c5trig-{sfx}@example.invalid'},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO assets (id, company_id, category_id, asset_number, status, lifecycle_seq) "
+                        "VALUES (:id, :co_id, :cat_id, :anum, 'reversed', 1)"
+                    ),
+                    {'id': asset_id, 'co_id': co_id, 'cat_id': cat_id, 'anum': f'C5T-AST-{sfx}'},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO purchase_orders (id, company_id, supplier_id, order_number, status, ordered_date) "
+                        "VALUES (:id, :co_id, :sup_id, :num, 'received', DATE '2026-11-01')"
+                    ),
+                    {'id': po_id, 'co_id': co_id, 'sup_id': sup_id, 'num': f'C5T-PO-{sfx}'},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO purchase_order_lines "
+                        "(id, company_id, purchase_order_id, category_id, description, quantity_ordered, unit_cost) "
+                        "VALUES (:id, :co_id, :po_id, :cat_id, 'C5 Item', 1, 100.00)"
+                    ),
+                    {'id': pol_id, 'co_id': co_id, 'po_id': po_id, 'cat_id': cat_id},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO goods_receipts "
+                        "(id, company_id, purchase_order_id, receipt_number, received_date, status) "
+                        "VALUES (:id, :co_id, :po_id, :num, DATE '2026-11-02', 'reversed')"
+                    ),
+                    {'id': grn_id, 'co_id': co_id, 'po_id': po_id, 'num': f'C5T-GRN-{sfx}'},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO goods_receipt_lines "
+                        "(id, company_id, goods_receipt_id, purchase_order_id, purchase_order_line_id, "
+                        "quantity_received, quantity_rejected, quantity_reversed) "
+                        "VALUES (:id, :co_id, :grn_id, :po_id, :pol_id, 1, 0, 1)"
+                    ),
+                    {'id': grnl_id, 'co_id': co_id, 'grn_id': grn_id, 'po_id': po_id, 'pol_id': pol_id},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO goods_receipt_reversals "
+                        "(id, company_id, goods_receipt_id, purchase_order_id, reversal_reference, reason, reversed_by_id) "
+                        "VALUES (:id, :co_id, :grn_id, :po_id, :ref, 'Defective', :uid)"
+                    ),
+                    {'id': rev_id, 'co_id': co_id, 'grn_id': grn_id, 'po_id': po_id, 'ref': f'C5T-REV-{sfx}', 'uid': user_id},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO goods_receipt_reversal_lines "
+                        "(id, company_id, reversal_id, goods_receipt_line_id, purchase_order_line_id, quantity_reversed) "
+                        "VALUES (:id, :co_id, :rev_id, :grnl_id, :pol_id, 1)"
+                    ),
+                    {'id': revl_id, 'co_id': co_id, 'rev_id': rev_id, 'grnl_id': grnl_id, 'pol_id': pol_id},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO goods_receipt_reversal_assets "
+                        "(id, company_id, reversal_id, reversal_line_id, goods_receipt_line_id, asset_id, asset_number) "
+                        "VALUES (:id, :co_id, :rev_id, :revl_id, :grnl_id, :aid, :anum)"
+                    ),
+                    {
+                        'id': reva_id,
+                        'co_id': co_id,
+                        'rev_id': rev_id,
+                        'revl_id': revl_id,
+                        'grnl_id': grnl_id,
+                        'aid': asset_id,
+                        'anum': f'C5T-AST-{sfx}',
+                    },
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO goods_returns "
+                        "(id, company_id, goods_receipt_reversal_id, original_goods_receipt_id, purchase_order_id, "
+                        "supplier_id, return_number, status, return_date, return_reason, created_by_id) "
+                        "VALUES (:id, :co_id, :rev_id, :grn_id, :po_id, :sup_id, :num, 'returned_to_warehouse', "
+                        "DATE '2026-11-05', 'Vendor return', :uid)"
+                    ),
+                    {
+                        'id': grr_id,
+                        'co_id': co_id,
+                        'rev_id': rev_id,
+                        'grn_id': grn_id,
+                        'po_id': po_id,
+                        'sup_id': sup_id,
+                        'num': f'C5T-GRR-{sfx}',
+                        'uid': user_id,
+                    },
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO goods_return_lines "
+                        "(id, company_id, goods_return_id, goods_receipt_reversal_id, goods_receipt_reversal_asset_id, "
+                        "goods_receipt_reversal_line_id, goods_receipt_line_id, asset_id, return_condition) "
+                        "VALUES (:id, :co_id, :grr_id, :rev_id, :reva_id, :revl_id, :grnl_id, :aid, 'defective')"
+                    ),
+                    {
+                        'id': grrl_id,
+                        'co_id': co_id,
+                        'grr_id': grr_id,
+                        'rev_id': rev_id,
+                        'reva_id': reva_id,
+                        'revl_id': revl_id,
+                        'grnl_id': grnl_id,
+                        'aid': asset_id,
+                    },
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO goods_return_warehouse_receipts "
+                        "(id, company_id, goods_return_id, receipt_number, receipt_date, received_by_id, reason) "
+                        "VALUES (:id, :co_id, :grr_id, :num, DATE '2026-11-06', :uid, 'Carrier return')"
+                    ),
+                    {'id': wr_id, 'co_id': co_id, 'grr_id': grr_id, 'num': f'WR-C5T-{sfx}', 'uid': user_id},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO goods_return_warehouse_receipt_lines "
+                        "(id, company_id, warehouse_receipt_id, goods_return_id, goods_return_line_id, "
+                        "asset_id, lifecycle_seq) "
+                        "VALUES (:id, :co_id, :wr_id, :grr_id, :grrl_id, :aid, 1)"
+                    ),
+                    {
+                        'id': wrl_id,
+                        'co_id': co_id,
+                        'wr_id': wr_id,
+                        'grr_id': grr_id,
+                        'grrl_id': grrl_id,
+                        'aid': asset_id,
+                    },
+                )
+
+                # Direct SQL UPDATE of lifecycle_seq MUST be rejected by the trigger
+                sp = conn.begin_nested()
+                with pytest.raises(DBAPIError) as exc_info:
+                    conn.execute(
+                        text(
+                            'UPDATE goods_return_warehouse_receipt_lines '
+                            'SET lifecycle_seq = 999 WHERE id = :lid'
+                        ),
+                        {'lid': wrl_id},
+                    )
+                assert 'immutable' in str(exc_info.value).lower()
+                sp.rollback()
+            finally:
+                outer_tx.rollback()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    not os.getenv('TEST_DATABASE_URL'),
+    reason='set TEST_DATABASE_URL to run PostgreSQL 16 C5 migration tests',
+)
+def test_pg16_c5_migration_upgrade_downgrade_upgrade_and_preflight():
+    """Stage C5: Verify upgrade -> downgrade -> pre-flight fail-fast guard (NULL, <= 0, duplicate)
+    -> cleanup -> re-upgrade round-trip on a disposable PostgreSQL 16 database."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    from sqlalchemy import text
+
+    db_url = os.environ['TEST_DATABASE_URL']
+    backend_dir = Path(__file__).resolve().parents[1]
+    env = {**os.environ, 'DATABASE_URL': db_url}
+
+    def run_alembic(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, '-m', 'alembic', *args],
+            cwd=str(backend_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    c5_constraint_query = text(
+        "SELECT conname FROM pg_constraint WHERE conname IN ("
+        "'ck_asset_history_lifecycle_seq_positive', "
+        "'ck_asset_assignments_lifecycle_seq_positive', "
+        "'ck_gr_wr_lines_lifecycle_seq_positive', "
+        "'ck_maint_requests_lifecycle_seq_positive', "
+        "'uq_asset_history_company_asset_seq', "
+        "'uq_asset_assignments_company_asset_seq', "
+        "'uq_gr_wr_lines_company_asset_seq', "
+        "'uq_maint_requests_company_asset_seq')"
+    )
+    nullable_query = text(
+        "SELECT table_name, is_nullable FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND column_name = 'lifecycle_seq' AND table_name IN ("
+        "'asset_history', 'asset_assignments', "
+        "'goods_return_warehouse_receipt_lines', 'maintenance_requests')"
+    )
+
+    # 1. Downgrade from head (C5) to C2
+    r_down = run_alembic('downgrade', '20261217_lifecycle_seq_backfill')
+    assert r_down.returncode == 0, f'Downgrade failed:\n{r_down.stdout}\n{r_down.stderr}'
+
+    # 2. Verify nullable=YES (all 4 tables), 0 C5 constraints, and trigger reverted to pre-C5
+    engine = create_engine(db_url, pool_pre_ping=True)
+    try:
+        with engine.connect() as conn:
+            nullables = dict(conn.execute(nullable_query).all())
+            assert len(nullables) == 4, f'Expected 4 child tables, found: {nullables}'
+            assert all(v == 'YES' for v in nullables.values()), f'Expected YES after downgrade: {nullables}'
+
+            down_constraints = {row[0] for row in conn.execute(c5_constraint_query).all()}
+            assert len(down_constraints) == 0, f'Expected 0 C5 constraints after downgrade, found {down_constraints}'
+
+            pre_c5_fn = conn.execute(
+                text("SELECT pg_get_functiondef('trg_fn_prevent_warehouse_receipt_mutation()'::regprocedure)")
+            ).scalar_one()
+            assert 'lifecycle_seq' not in pre_c5_fn, 'Downgrade did not revert trigger function to pre-C5'
+    finally:
+        engine.dispose()
+
+    # 3. Exercise _validate_preflight() fail-fast guard with NULL, <= 0, and duplicate rows at C2
+    sfx = uuid4().hex[:6]
+    co_id, cat_id, asset_id = uuid4(), uuid4(), uuid4()
+    h_null_id, h_zero_id, h_dup1_id, h_dup2_id = uuid4(), uuid4(), uuid4(), uuid4()
+
+    engine = create_engine(db_url, pool_pre_ping=True)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO companies (id, code, name, reference_number, is_active) "
+                    "VALUES (:id, :code, :name, :ref, TRUE)"
+                ),
+                {'id': co_id, 'code': f'C5P{sfx}', 'name': f'C5 Preflight {sfx}', 'ref': f'CMP-P{sfx}'},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO asset_categories (id, company_id, code, name, is_active) "
+                    "VALUES (:id, :co_id, :code, 'C5 PF Cat', TRUE)"
+                ),
+                {'id': cat_id, 'co_id': co_id, 'code': f'PF-{sfx}'},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO assets (id, company_id, category_id, asset_number, status, lifecycle_seq) "
+                    "VALUES (:id, :co_id, :cat_id, :anum, 'in_stock', 42)"
+                ),
+                {'id': asset_id, 'co_id': co_id, 'cat_id': cat_id, 'anum': f'C5PF-AST-{sfx}'},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO asset_history (id, company_id, asset_id, event_type, occurred_at, lifecycle_seq) VALUES "
+                    "(:h_null, :co_id, :aid, 'updated', NOW(), NULL), "
+                    "(:h_zero, :co_id, :aid, 'updated', NOW(), 0), "
+                    "(:h_dup1, :co_id, :aid, 'updated', NOW(), 42), "
+                    "(:h_dup2, :co_id, :aid, 'updated', NOW(), 42)"
+                ),
+                {
+                    'h_null': h_null_id,
+                    'h_zero': h_zero_id,
+                    'h_dup1': h_dup1_id,
+                    'h_dup2': h_dup2_id,
+                    'co_id': co_id,
+                    'aid': asset_id,
+                },
+            )
+
+        try:
+            r_fail = run_alembic('upgrade', '20261219_lifecycle_seq_strict')
+            combined_out = f'{r_fail.stdout}\n{r_fail.stderr}'
+            assert r_fail.returncode != 0, 'Pre-flight guard MUST fail on NULL / <= 0 / duplicate rows'
+            assert 'Stage C5 pre-flight validation failed' in combined_out, combined_out
+            assert 'NULL lifecycle_seq' in combined_out, combined_out
+            assert 'lifecycle_seq <= 0' in combined_out, combined_out
+            assert 'duplicate (company_id, asset_id, lifecycle_seq)' in combined_out, combined_out
+
+            # Verify zero silent data mutation and alembic_version stayed at C2
+            with engine.connect() as conn:
+                rev = conn.execute(text('SELECT version_num FROM alembic_version')).scalar_one()
+                assert rev == '20261217_lifecycle_seq_backfill'
+                rows = dict(
+                    conn.execute(
+                        text('SELECT id, lifecycle_seq FROM asset_history WHERE asset_id = :aid'),
+                        {'aid': asset_id},
+                    ).all()
+                )
+                assert rows[h_null_id] is None
+                assert rows[h_zero_id] == 0
+                assert rows[h_dup1_id] == 42 and rows[h_dup2_id] == 42
+        finally:
+            with engine.begin() as conn:
+                conn.execute(text('DELETE FROM asset_history WHERE asset_id = :aid'), {'aid': asset_id})
+                conn.execute(text('DELETE FROM assets WHERE id = :aid'), {'aid': asset_id})
+                conn.execute(text('DELETE FROM asset_categories WHERE id = :cid'), {'cid': cat_id})
+                conn.execute(text('DELETE FROM companies WHERE id = :co_id'), {'co_id': co_id})
+    finally:
+        engine.dispose()
+
+    # 4. Re-upgrade to C5 head after invalid rows are removed
+    r_up = run_alembic('upgrade', '20261219_lifecycle_seq_strict')
+    assert r_up.returncode == 0, f'Re-upgrade failed:\n{r_up.stdout}\n{r_up.stderr}'
+
+    # 5. Verify NOT NULL (all 4 tables), 4 CHECK, 4 UNIQUE constraints, and C5 trigger on PG16
+    engine = create_engine(db_url, pool_pre_ping=True)
+    try:
+        with engine.connect() as conn:
+            nullables = dict(conn.execute(nullable_query).all())
+            assert len(nullables) == 4, f'Expected 4 child tables, found: {nullables}'
+            assert all(v == 'NO' for v in nullables.values()), f'Expected NO after C5 upgrade: {nullables}'
+
+            constraints = {row[0] for row in conn.execute(c5_constraint_query).all()}
+            assert len(constraints) == 8, f'Expected all 8 C5 constraints, found {constraints}'
+
+            post_c5_fn = conn.execute(
+                text("SELECT pg_get_functiondef('trg_fn_prevent_warehouse_receipt_mutation()'::regprocedure)")
+            ).scalar_one()
+            assert 'lifecycle_seq' in post_c5_fn
     finally:
         engine.dispose()

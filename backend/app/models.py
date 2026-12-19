@@ -263,7 +263,11 @@ class AssetDepartmentUsage(Base):
 
 class AssetHistory(Base):
     __tablename__ = 'asset_history'
-    __table_args__ = (ForeignKeyConstraint(['company_id', 'asset_id'], ['assets.company_id', 'assets.id'], ondelete='RESTRICT'),)
+    __table_args__ = (
+        CheckConstraint('lifecycle_seq > 0', name='ck_asset_history_lifecycle_seq_positive'),
+        UniqueConstraint('company_id', 'asset_id', 'lifecycle_seq', name='uq_asset_history_company_asset_seq'),
+        ForeignKeyConstraint(['company_id', 'asset_id'], ['assets.company_id', 'assets.id'], ondelete='RESTRICT'),
+    )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
@@ -272,7 +276,7 @@ class AssetHistory(Base):
     field_name: Mapped[str | None] = mapped_column(String(80))
     old_value: Mapped[str | None] = mapped_column(Text)
     new_value: Mapped[str | None] = mapped_column(Text)
-    lifecycle_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    lifecycle_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
@@ -288,6 +292,8 @@ class AssetAssignment(Base):
             "next_asset_status IS NULL OR next_asset_status IN ('in_stock', 'maintenance')",
             name='ck_asset_assignments_next_asset_status',
         ),
+        CheckConstraint('lifecycle_seq > 0', name='ck_asset_assignments_lifecycle_seq_positive'),
+        UniqueConstraint('company_id', 'asset_id', 'lifecycle_seq', name='uq_asset_assignments_company_asset_seq'),
         ForeignKeyConstraint(['company_id', 'asset_id'], ['assets.company_id', 'assets.id'], ondelete='RESTRICT'),
         ForeignKeyConstraint(
             ['company_id', 'responsible_department_id'],
@@ -332,7 +338,7 @@ class AssetAssignment(Base):
     next_asset_status: Mapped[str | None] = mapped_column(String(16))
     transfer_reason: Mapped[str | None] = mapped_column(Text)
     previous_assignment_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
-    lifecycle_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    lifecycle_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     recipient: Mapped['User'] = relationship()
 
@@ -986,6 +992,8 @@ class GoodsReturnWarehouseReceiptLine(Base):
     __tablename__ = 'goods_return_warehouse_receipt_lines'
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_gr_wr_lines_company_id_id'),
+        CheckConstraint('lifecycle_seq > 0', name='ck_gr_wr_lines_lifecycle_seq_positive'),
+        UniqueConstraint('company_id', 'asset_id', 'lifecycle_seq', name='uq_gr_wr_lines_company_asset_seq'),
         ForeignKeyConstraint(
             ['company_id', 'warehouse_receipt_id', 'goods_return_id'],
             ['goods_return_warehouse_receipts.company_id', 'goods_return_warehouse_receipts.id', 'goods_return_warehouse_receipts.goods_return_id'],
@@ -1029,7 +1037,7 @@ class GoodsReturnWarehouseReceiptLine(Base):
     correction_reason: Mapped[str | None] = mapped_column(Text)
     corrected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     corrected_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
-    lifecycle_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    lifecycle_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
@@ -1269,6 +1277,8 @@ class MaintenanceRequest(Base):
             "(status NOT IN ('resolved', 'closed')) OR (completed_date IS NOT NULL)",
             name='ck_maintenance_requests_completed_date',
         ),
+        CheckConstraint('lifecycle_seq > 0', name='ck_maint_requests_lifecycle_seq_positive'),
+        UniqueConstraint('company_id', 'asset_id', 'lifecycle_seq', name='uq_maint_requests_company_asset_seq'),
         ForeignKeyConstraint(['company_id', 'asset_id'], ['assets.company_id', 'assets.id'], ondelete='RESTRICT'),
         ForeignKeyConstraint(
             ['company_id', 'assignee_id'],
@@ -1315,7 +1325,7 @@ class MaintenanceRequest(Base):
     resolution_notes: Mapped[str | None] = mapped_column(Text)
     completed_date: Mapped[date | None] = mapped_column(Date)
     cost: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
-    lifecycle_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    lifecycle_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
