@@ -20,10 +20,12 @@ from app.models import (
     AssetNumberRule,
     Company,
     CostCenter,
+    CurrencyRegistry,
     Department,
     GoodsReceiptLine,
     GoodsReceiptReversalAsset,
     Location,
+    LocalizationPack,
     MaintenanceRequest,
     PurchaseOrder,
     PurchaseOrderLine,
@@ -64,6 +66,37 @@ def get_scoped(db: Session, model, company_id: UUID, item_id: UUID, label: str):
     return item
 
 
+def validate_company_metadata_references(
+    db: Session,
+    *,
+    functional_currency: str | None = None,
+    local_reporting_currency: str | None = None,
+    localization_pack_code: str | None = None,
+) -> LocalizationPack | None:
+    """Validate optional Company currency and localization pack foreign references."""
+    for field_label, code in (
+        ('functional_currency', functional_currency),
+        ('local_reporting_currency', local_reporting_currency),
+    ):
+        if code is not None:
+            currency = db.scalar(select(CurrencyRegistry).where(CurrencyRegistry.code == code))
+            if currency is None or not currency.is_active:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f'Invalid or inactive {field_label}: {code}',
+                )
+
+    pack: LocalizationPack | None = None
+    if localization_pack_code is not None:
+        pack = db.scalar(select(LocalizationPack).where(LocalizationPack.code == localization_pack_code))
+        if pack is None or not pack.is_active:
+            raise HTTPException(
+                status_code=422,
+                detail=f'Invalid or inactive localization_pack_code: {localization_pack_code}',
+            )
+    return pack
+
+
 def create_company(db: Session, payload: CompanyCreate) -> Company:
     # 1. Allocate platform-wide system-generated company reference number (CMP-0001, etc.)
     company_ref = ReferenceNumberService.allocate_company_reference(db)
@@ -77,11 +110,45 @@ def create_company(db: Session, payload: CompanyCreate) -> Company:
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    pack = validate_company_metadata_references(
+        db,
+        functional_currency=payload.functional_currency,
+        local_reporting_currency=payload.local_reporting_currency,
+        localization_pack_code=payload.localization_pack_code,
+    )
+
+    # Apply pack defaults ONLY when an explicit localization_pack_code is selected;
+    # never fabricate India-only defaults when no localization pack is requested.
+    country_code = payload.country_code
+    functional_currency = payload.functional_currency
+    primary_framework = payload.primary_accounting_framework
+    fy_start_month = 4
+    proration_mode = 'full_month'
+    if pack is not None:
+        if country_code is None and pack.country_code is not None:
+            country_code = pack.country_code
+        if functional_currency is None:
+            functional_currency = pack.default_currency
+        if primary_framework is None:
+            primary_framework = pack.default_accounting_framework
+        fy_start_month = pack.default_fy_start_month
+        proration_mode = pack.default_proration_mode
+
     company = Company(
         reference_number=company_ref,
         code=payload.code.strip(),
         name=payload.name.strip(),
         is_active=payload.is_active,
+        fiscal_year_start_month=fy_start_month,
+        depreciation_proration_mode=proration_mode,
+        country_code=country_code,
+        tax_jurisdiction=payload.tax_jurisdiction.strip() if payload.tax_jurisdiction else None,
+        functional_currency=functional_currency,
+        local_reporting_currency=payload.local_reporting_currency,
+        primary_accounting_framework=primary_framework,
+        timezone=payload.timezone,
+        localization_pack_code=payload.localization_pack_code,
+        organization_group_id=payload.organization_group_id,
     )
     db.add(company)
     db.flush()
@@ -126,6 +193,16 @@ def create_company(db: Session, payload: CompanyCreate) -> Company:
                 'code': company.code,
                 'name': company.name,
                 'is_active': company.is_active,
+                'fiscal_year_start_month': company.fiscal_year_start_month,
+                'depreciation_proration_mode': company.depreciation_proration_mode,
+                'country_code': company.country_code,
+                'tax_jurisdiction': company.tax_jurisdiction,
+                'functional_currency': company.functional_currency,
+                'local_reporting_currency': company.local_reporting_currency,
+                'primary_accounting_framework': company.primary_accounting_framework,
+                'timezone': company.timezone,
+                'localization_pack_code': company.localization_pack_code,
+                'organization_group_id': str(company.organization_group_id) if company.organization_group_id else None,
             },
         },
     )

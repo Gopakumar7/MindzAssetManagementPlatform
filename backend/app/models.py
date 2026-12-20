@@ -50,6 +50,61 @@ class HealthCheck(Base):
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
 
+class CurrencyRegistry(Base):
+    __tablename__ = 'currency_registry'
+    __table_args__ = (
+        CheckConstraint('code = UPPER(code) AND LENGTH(code) = 3', name='ck_currency_registry_code_upper'),
+        CheckConstraint('minor_unit_scale >= 0 AND minor_unit_scale <= 4', name='ck_currency_registry_minor_unit_scale'),
+        CheckConstraint("rounding_mode IN ('ROUND_HALF_UP')", name='ck_currency_registry_rounding_mode'),
+    )
+
+    code: Mapped[str] = mapped_column(String(3), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    minor_unit_scale: Mapped[int] = mapped_column(Integer, nullable=False)
+    rounding_mode: Mapped[str] = mapped_column(String(24), nullable=False, default='ROUND_HALF_UP', server_default='ROUND_HALF_UP')
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default='true')
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class LocalizationPack(Base):
+    __tablename__ = 'localization_packs'
+    __table_args__ = (
+        CheckConstraint(
+            'country_code IS NULL OR (country_code = UPPER(country_code) AND LENGTH(country_code) = 2)',
+            name='ck_localization_packs_country_code',
+        ),
+        CheckConstraint('default_fy_start_month >= 1 AND default_fy_start_month <= 12', name='ck_localization_packs_fy_start_month'),
+        CheckConstraint(
+            "default_proration_mode IN ('full_month', 'pro_rata_daily')",
+            name='ck_localization_packs_proration_mode',
+        ),
+        CheckConstraint(
+            'default_residual_percent >= 0 AND default_residual_percent <= 100',
+            name='ck_localization_packs_residual_pct',
+        ),
+        CheckConstraint(
+            "default_accounting_framework IN ('IND_AS', 'INDIAN_AS', 'IFRS', 'IFRS_SME', 'SOCPA_IFRS', 'US_GAAP', 'CUSTOM')",
+            name='ck_localization_packs_framework',
+        ),
+    )
+
+    code: Mapped[str] = mapped_column(String(32), primary_key=True)
+    version: Mapped[str] = mapped_column(String(16), nullable=False)
+    country_code: Mapped[str | None] = mapped_column(String(2))
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    default_currency: Mapped[str] = mapped_column(
+        String(3), ForeignKey('currency_registry.code', ondelete='RESTRICT'), nullable=False
+    )
+    default_fy_start_month: Mapped[int] = mapped_column(Integer, nullable=False)
+    default_accounting_framework: Mapped[str] = mapped_column(String(32), nullable=False)
+    default_proration_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    default_residual_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default='true')
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
 class Company(Base):
     __tablename__ = 'companies'
     __table_args__ = (
@@ -57,6 +112,14 @@ class Company(Base):
         CheckConstraint(
             "depreciation_proration_mode IN ('full_month', 'pro_rata_daily')",
             name='ck_companies_depr_proration_mode',
+        ),
+        CheckConstraint(
+            'country_code IS NULL OR (country_code = UPPER(country_code) AND LENGTH(country_code) = 2)',
+            name='ck_companies_country_code',
+        ),
+        CheckConstraint(
+            "primary_accounting_framework IS NULL OR primary_accounting_framework IN ('IND_AS', 'INDIAN_AS', 'IFRS', 'IFRS_SME', 'SOCPA_IFRS', 'US_GAAP', 'CUSTOM')",
+            name='ck_companies_accounting_framework',
         ),
     )
 
@@ -71,6 +134,20 @@ class Company(Base):
         String(16), nullable=False, default='full_month', server_default='full_month'
     )
     require_disposal_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
+    country_code: Mapped[str | None] = mapped_column(String(2))
+    tax_jurisdiction: Mapped[str | None] = mapped_column(String(32))
+    functional_currency: Mapped[str | None] = mapped_column(
+        String(3), ForeignKey('currency_registry.code', ondelete='RESTRICT', name='fk_companies_functional_currency')
+    )
+    local_reporting_currency: Mapped[str | None] = mapped_column(
+        String(3), ForeignKey('currency_registry.code', ondelete='RESTRICT', name='fk_companies_local_reporting_currency')
+    )
+    primary_accounting_framework: Mapped[str | None] = mapped_column(String(32))
+    timezone: Mapped[str | None] = mapped_column(String(64))
+    localization_pack_code: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey('localization_packs.code', ondelete='RESTRICT', name='fk_companies_localization_pack')
+    )
+    organization_group_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
@@ -99,6 +176,9 @@ class Site(Base):
     code: Mapped[str] = mapped_column(String(32), nullable=False)
     name: Mapped[str] = mapped_column(String(160), nullable=False)
     address: Mapped[str | None] = mapped_column(Text)
+    country_code: Mapped[str | None] = mapped_column(String(2))
+    region_state: Mapped[str | None] = mapped_column(String(32))
+    timezone: Mapped[str | None] = mapped_column(String(64))
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
@@ -106,6 +186,10 @@ class Site(Base):
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_sites_company_id_id'),
         UniqueConstraint('company_id', 'code', name='uq_sites_company_code'),
+        CheckConstraint(
+            'country_code IS NULL OR (country_code = UPPER(country_code) AND LENGTH(country_code) = 2)',
+            name='ck_sites_country_code',
+        ),
     )
 
 
@@ -223,7 +307,7 @@ class Asset(Base):
     manufacturer: Mapped[str | None] = mapped_column(String(120))
     model: Mapped[str | None] = mapped_column(String(120))
     acquisition_date: Mapped[date | None] = mapped_column(Date)
-    acquisition_cost: Mapped[float | None] = mapped_column(Numeric(14, 2))
+    acquisition_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
     status: Mapped[str] = mapped_column(String(32), nullable=False, default='in_stock')
     site_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     location_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
@@ -1728,14 +1812,14 @@ class AssetFinancial(Base):
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
     asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
-    capitalised_cost: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    capitalised_cost: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default='INR', server_default='INR')
     depreciation_method: Mapped[str] = mapped_column(String(32), nullable=False, default='straight_line')
     useful_life_months: Mapped[int] = mapped_column(Integer, nullable=False)
-    residual_value: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=Decimal('0.00'))
+    residual_value: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal('0.00'))
     depreciation_start_date: Mapped[date] = mapped_column(Date, nullable=False)
-    accumulated_depreciation: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=Decimal('0.00'))
-    current_book_value: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    accumulated_depreciation: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal('0.00'))
+    current_book_value: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     financial_status: Mapped[str] = mapped_column(String(32), nullable=False, default='active')
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
@@ -1764,9 +1848,9 @@ class AssetDepreciationEntry(Base):
     period: Mapped[str] = mapped_column(String(7), nullable=False)  # 'YYYY-MM'
     period_start_date: Mapped[date] = mapped_column(Date, nullable=False)
     period_end_date: Mapped[date] = mapped_column(Date, nullable=False)
-    depreciation_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
-    accumulated_depreciation_after: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
-    book_value_after: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    depreciation_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    accumulated_depreciation_after: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    book_value_after: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     method: Mapped[str] = mapped_column(String(32), nullable=False, default='straight_line')
     posted_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
@@ -1801,9 +1885,9 @@ class AssetDisposal(Base):
     disposal_date: Mapped[date] = mapped_column(Date, nullable=False)
     disposal_reason: Mapped[str] = mapped_column(String(32), nullable=False)
     disposal_method: Mapped[str] = mapped_column(String(32), nullable=False)
-    sale_proceeds: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False, default=Decimal('0.00'))
-    net_book_value_at_disposal: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
-    gain_loss: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    sale_proceeds: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal('0.00'))
+    net_book_value_at_disposal: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    gain_loss: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     notes: Mapped[str | None] = mapped_column(Text)
     disposed_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
@@ -1873,7 +1957,7 @@ class AssetCategoryFinancialPolicy(Base):
         Numeric(5, 2), nullable=False, default=Decimal('5.00'), server_default='5.00'
     )
     capitalization_threshold: Mapped[Decimal] = mapped_column(
-        Numeric(14, 2), nullable=False, default=Decimal('0.00'), server_default='0.00'
+        Numeric(18, 4), nullable=False, default=Decimal('0.00'), server_default='0.00'
     )
     wdv_annual_rate: Mapped[Decimal | None] = mapped_column(Numeric(7, 4))
     asset_gl_code: Mapped[str | None] = mapped_column(String(32))

@@ -6,7 +6,22 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import AssetCategory, AssetNumberRule, Company, CompanyMembership, CostCenter, Department, Location, Role, Site
+from app.models import (
+    AssetCategory,
+    AssetDepreciationEntry,
+    AssetDisposal,
+    AssetFinancial,
+    AssetNumberRule,
+    Company,
+    CompanyMembership,
+    CostCenter,
+    CurrencyRegistry,
+    Department,
+    Location,
+    LocalizationPack,
+    Role,
+    Site,
+)
 from app.audit import record_security_event
 from app.schemas import (
     CompanySettingsUpdate,
@@ -19,12 +34,14 @@ from app.schemas import (
     CostCenterCreate,
     CostCenterRead,
     CostCenterUpdate,
+    CurrencyRegistryRead,
     DepartmentCreate,
     DepartmentRead,
     DepartmentUpdate,
     LocationCreate,
     LocationRead,
     LocationUpdate,
+    LocalizationPackRead,
     MasterCreate,
     NumberRuleRead,
     NumberRuleWrite,
@@ -33,7 +50,7 @@ from app.schemas import (
     SiteRead,
     SiteUpdate,
 )
-from app.services import create_company, get_company, get_scoped
+from app.services import create_company, get_company, get_scoped, validate_company_metadata_references
 from app.reference_service import (
     ALLOWED_NUMBER_SEPARATORS,
     PrefixImmutabilityError,
@@ -58,6 +75,28 @@ def commit(db: Session) -> None:
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail='The record conflicts with existing company data') from exc
+
+
+@router.get('/currencies', response_model=list[CurrencyRegistryRead])
+def list_currencies(
+    active_only: bool = Query(default=True),
+    db: Session = Depends(get_db),
+):
+    query = select(CurrencyRegistry).order_by(CurrencyRegistry.code)
+    if active_only:
+        query = query.where(CurrencyRegistry.is_active.is_(True))
+    return db.scalars(query).all()
+
+
+@router.get('/localization-packs', response_model=list[LocalizationPackRead])
+def list_localization_packs(
+    active_only: bool = Query(default=True),
+    db: Session = Depends(get_db),
+):
+    query = select(LocalizationPack).order_by(LocalizationPack.code)
+    if active_only:
+        query = query.where(LocalizationPack.is_active.is_(True))
+    return db.scalars(query).all()
 
 
 @router.get('/companies', response_model=list[CompanyRead])
@@ -103,7 +142,13 @@ def read_company(company_id: UUID, db: Session = Depends(get_db)):
 
 @router.patch('/companies/{company_id}', response_model=CompanyRead, dependencies=[Depends(require_permission('company.update'))])
 def edit_company(company_id: UUID, payload: CompanyUpdate, db: Session = Depends(get_db)):
-    company = get_company(db, company_id)
+    company = db.scalar(
+        select(Company)
+        .where(Company.id == company_id)
+        .with_for_update()
+    )
+    if company is None:
+        raise HTTPException(status_code=404, detail='Company not found')
     update_data = payload.model_dump(exclude_unset=True)
     if 'reference_number' in update_data and update_data['reference_number'] != company.reference_number:
         raise HTTPException(
@@ -115,6 +160,50 @@ def edit_company(company_id: UUID, payload: CompanyUpdate, db: Session = Depends
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail='Company code is locked during normal company editing.',
         )
+
+    validate_company_metadata_references(
+        db,
+        functional_currency=update_data.get('functional_currency'),
+        local_reporting_currency=update_data.get('local_reporting_currency'),
+        localization_pack_code=update_data.get('localization_pack_code'),
+    )
+
+    # Lock functional_currency and country_code once financial profiles or posted history exist
+    changing_currency = (
+        'functional_currency' in update_data
+        and update_data['functional_currency'] != company.functional_currency
+    )
+    changing_country = (
+        'country_code' in update_data
+        and update_data['country_code'] != company.country_code
+    )
+    if changing_currency or changing_country:
+        has_financial_history = (
+            db.scalar(
+                select(AssetFinancial.id)
+                .where(AssetFinancial.company_id == company.id)
+                .limit(1)
+            )
+            is not None
+            or db.scalar(
+                select(AssetDepreciationEntry.id)
+                .where(AssetDepreciationEntry.company_id == company.id)
+                .limit(1)
+            )
+            is not None
+            or db.scalar(
+                select(AssetDisposal.id)
+                .where(AssetDisposal.company_id == company.id)
+                .limit(1)
+            )
+            is not None
+        )
+        if has_financial_history:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail='Cannot change company country_code or functional_currency after financial records have been created.',
+            )
+
     for key, value in update_data.items():
         if key not in ('reference_number', 'code'):
             setattr(company, key, value)

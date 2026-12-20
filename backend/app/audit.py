@@ -20,10 +20,12 @@ from app.models import (
     Company,
     CompanyMembership,
     CostCenter,
+    CurrencyRegistry,
     Department,
     GoodsReceipt,
     GoodsReceiptLine,
     Location,
+    LocalizationPack,
     MaintenanceRequest,
     PurchaseOrder,
     PurchaseOrderLine,
@@ -53,12 +55,20 @@ from app.models import (
 )
 
 _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
+    CurrencyRegistry: ('code', 'name', 'minor_unit_scale', 'rounding_mode', 'is_active'),
+    LocalizationPack: (
+        'code', 'version', 'country_code', 'name', 'default_currency',
+        'default_fy_start_month', 'default_accounting_framework',
+        'default_proration_mode', 'default_residual_percent', 'is_active',
+    ),
     Company: (
         'reference_number', 'code', 'name', 'is_active',
         'fiscal_year_start_month', 'depreciation_proration_mode', 'require_disposal_approval',
+        'country_code', 'tax_jurisdiction', 'functional_currency', 'local_reporting_currency',
+        'primary_accounting_framework', 'timezone', 'localization_pack_code', 'organization_group_id',
     ),
     Department: ('company_id', 'code', 'name', 'is_active'),
-    Site: ('company_id', 'code', 'name', 'is_active'),
+    Site: ('company_id', 'code', 'name', 'country_code', 'region_state', 'timezone', 'is_active'),
     Location: ('company_id', 'site_id', 'code', 'name', 'is_active'),
     CostCenter: ('company_id', 'code', 'name', 'is_active'),
     AssetCategory: ('company_id', 'code', 'name', 'description', 'is_active'),
@@ -274,7 +284,11 @@ def audit_unit_of_work(db: Session) -> None:
                 db,
                 action=action,
                 entity_type=type(entity).__name__,
-                entity_id=str(getattr(entity, 'id', None) or getattr(entity, 'membership_id', '')),
+                entity_id=str(
+                    getattr(entity, 'id', None)
+                    or getattr(entity, 'membership_id', None)
+                    or getattr(entity, 'code', '')
+                ),
                 company_id=_company_id(entity),
                 changes=changes,
             )

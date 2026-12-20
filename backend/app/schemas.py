@@ -112,6 +112,31 @@ class AuditEventRead(Record):
     changes: dict | None
 
 
+class CurrencyRegistryRead(Record):
+    code: str
+    name: str
+    minor_unit_scale: int
+    rounding_mode: str
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class LocalizationPackRead(Record):
+    code: str
+    version: str
+    country_code: str | None
+    name: str
+    default_currency: str
+    default_fy_start_month: int
+    default_accounting_framework: str
+    default_proration_mode: str
+    default_residual_percent: Decimal
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+
 class CompanyCreate(BaseModel):
     code: str = Field(min_length=1, max_length=32, pattern=r'^[A-Za-z0-9_-]+$')
     name: str = Field(min_length=1, max_length=160)
@@ -120,6 +145,32 @@ class CompanyCreate(BaseModel):
     number_separator: str = Field(default='-', max_length=3)
     number_padding: int = Field(default=6, ge=1, le=12)
     reference_number: str | None = Field(default=None)
+    country_code: str | None = Field(default=None, min_length=2, max_length=2, pattern=r'^[A-Za-z]{2}$')
+    tax_jurisdiction: str | None = Field(default=None, min_length=1, max_length=32)
+    functional_currency: str | None = Field(default=None, min_length=3, max_length=3, pattern=r'^[A-Za-z]{3}$')
+    local_reporting_currency: str | None = Field(default=None, min_length=3, max_length=3, pattern=r'^[A-Za-z]{3}$')
+    primary_accounting_framework: str | None = Field(
+        default=None,
+        pattern=r'^(IND_AS|INDIAN_AS|IFRS|IFRS_SME|SOCPA_IFRS|US_GAAP|CUSTOM)$',
+    )
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    localization_pack_code: str | None = Field(default=None, min_length=1, max_length=32)
+    organization_group_id: UUID | None = None
+
+    @field_validator('country_code', 'functional_currency', 'local_reporting_currency')
+    @classmethod
+    def normalize_iso_codes(cls, v: str | None) -> str | None:
+        return v.upper() if v is not None else None
+
+    @field_validator('timezone')
+    @classmethod
+    def validate_timezone(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned or ' ' in cleaned:
+            raise ValueError('timezone must be a valid non-blank IANA timezone identifier')
+        return cleaned
 
     @model_validator(mode='after')
     def validate_numbering(self):
@@ -144,6 +195,32 @@ class CompanyUpdate(BaseModel):
     is_active: bool | None = None
     code: str | None = Field(default=None)
     reference_number: str | None = Field(default=None)
+    country_code: str | None = Field(default=None, min_length=2, max_length=2, pattern=r'^[A-Za-z]{2}$')
+    tax_jurisdiction: str | None = Field(default=None, min_length=1, max_length=32)
+    functional_currency: str | None = Field(default=None, min_length=3, max_length=3, pattern=r'^[A-Za-z]{3}$')
+    local_reporting_currency: str | None = Field(default=None, min_length=3, max_length=3, pattern=r'^[A-Za-z]{3}$')
+    primary_accounting_framework: str | None = Field(
+        default=None,
+        pattern=r'^(IND_AS|INDIAN_AS|IFRS|IFRS_SME|SOCPA_IFRS|US_GAAP|CUSTOM)$',
+    )
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    localization_pack_code: str | None = Field(default=None, min_length=1, max_length=32)
+    organization_group_id: UUID | None = None
+
+    @field_validator('country_code', 'functional_currency', 'local_reporting_currency')
+    @classmethod
+    def normalize_iso_codes(cls, v: str | None) -> str | None:
+        return v.upper() if v is not None else None
+
+    @field_validator('timezone')
+    @classmethod
+    def validate_timezone(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned or ' ' in cleaned:
+            raise ValueError('timezone must be a valid non-blank IANA timezone identifier')
+        return cleaned
 
     @field_validator('code')
     @classmethod
@@ -178,6 +255,14 @@ class CompanyRead(Record):
     fiscal_year_start_month: int = 4
     depreciation_proration_mode: str = 'full_month'
     require_disposal_approval: bool = False
+    country_code: str | None = None
+    tax_jurisdiction: str | None = None
+    functional_currency: str | None = None
+    local_reporting_currency: str | None = None
+    primary_accounting_framework: str | None = None
+    timezone: str | None = None
+    localization_pack_code: str | None = None
+    organization_group_id: UUID | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -209,6 +294,24 @@ class DepartmentUpdate(BaseModel):
 
 class SiteCreate(MasterCreate):
     address: str | None = None
+    country_code: str | None = Field(default=None, min_length=2, max_length=2, pattern=r'^[A-Za-z]{2}$')
+    region_state: str | None = Field(default=None, min_length=1, max_length=32)
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator('country_code')
+    @classmethod
+    def normalize_country_code(cls, v: str | None) -> str | None:
+        return v.upper() if v is not None else None
+
+    @field_validator('timezone')
+    @classmethod
+    def validate_timezone(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned or ' ' in cleaned:
+            raise ValueError('timezone must be a valid non-blank IANA timezone identifier')
+        return cleaned
 
 
 class SiteRead(Record):
@@ -217,6 +320,9 @@ class SiteRead(Record):
     code: str
     name: str
     address: str | None
+    country_code: str | None = None
+    region_state: str | None = None
+    timezone: str | None = None
     is_active: bool
     created_at: datetime
     updated_at: datetime
@@ -225,7 +331,25 @@ class SiteRead(Record):
 class SiteUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=160)
     address: str | None = None
+    country_code: str | None = Field(default=None, min_length=2, max_length=2, pattern=r'^[A-Za-z]{2}$')
+    region_state: str | None = Field(default=None, min_length=1, max_length=32)
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
     is_active: bool | None = None
+
+    @field_validator('country_code')
+    @classmethod
+    def normalize_country_code(cls, v: str | None) -> str | None:
+        return v.upper() if v is not None else None
+
+    @field_validator('timezone')
+    @classmethod
+    def validate_timezone(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned or ' ' in cleaned:
+            raise ValueError('timezone must be a valid non-blank IANA timezone identifier')
+        return cleaned
 
 
 class LocationCreate(MasterCreate):

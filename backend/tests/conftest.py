@@ -103,6 +103,7 @@ from app.database import Base, get_db
 from app.main import app
 from app import models
 from app.authentication import password_hasher
+from app.currency_service import seed_currency_and_localization_defaults
 from app.security_seed import seed_security_defaults
 
 
@@ -135,6 +136,7 @@ def client():
     TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     with TestingSession() as session:
         seed_security_defaults(session)
+        seed_currency_and_localization_defaults(session)
         role = session.query(models.Role).filter_by(scope='system', code='system_administrator').one()
         admin = models.User(email='test-admin@example.invalid', password_hash=password_hasher.hash('Correct-Horse-42!'), is_active=True)
         session.add(admin)
