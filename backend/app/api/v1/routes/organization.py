@@ -126,7 +126,12 @@ def edit_company(company_id: UUID, payload: CompanyUpdate, db: Session = Depends
 @router.get('/companies/{company_id}/settings', response_model=dict, dependencies=[Depends(require_permission('company.read'))])
 def get_company_settings(company_id: UUID, db: Session = Depends(get_db)):
     company = get_company(db, company_id)
-    return company.settings or {}
+    return {
+        **(company.settings or {}),
+        'fiscal_year_start_month': company.fiscal_year_start_month,
+        'depreciation_proration_mode': company.depreciation_proration_mode,
+        'require_disposal_approval': company.require_disposal_approval,
+    }
 
 
 @router.put('/companies/{company_id}/settings', response_model=dict, dependencies=[Depends(require_permission('company.update'))])
@@ -142,36 +147,67 @@ def update_company_settings(
         .where(Company.id == company_id)
         .with_for_update()
     )
-    if company is None:
+    if company is None or not company.is_active:
         raise HTTPException(status_code=404, detail="Company not found")
 
     settings_dict = dict(company.settings or {})
-    prev_value = settings_dict.get('procurement_different_person_return_approval', True)
-    new_value = payload.procurement_different_person_return_approval
+    changed = False
 
-    if new_value is not None:
-        settings_dict['procurement_different_person_return_approval'] = new_value
-        company.settings = settings_dict
+    if payload.procurement_different_person_return_approval is not None:
+        prev_value = settings_dict.get('procurement_different_person_return_approval', True)
+        new_value = payload.procurement_different_person_return_approval
+        if new_value != prev_value:
+            settings_dict['procurement_different_person_return_approval'] = new_value
+            company.settings = settings_dict
+            record_security_event(
+                db,
+                action="company.setting_changed",
+                entity_type="Company",
+                entity_id=str(company.id),
+                actor_id=actor.user.id,
+                company_id=company.id,
+                changes={
+                    "setting_key": "procurement_different_person_return_approval",
+                    "previous_value": prev_value,
+                    "new_value": new_value,
+                    "reason": payload.reason,
+                },
+            )
+            changed = True
+
+    for field_name in ('fiscal_year_start_month', 'depreciation_proration_mode', 'require_disposal_approval'):
+        new_val = getattr(payload, field_name)
+        if new_val is not None:
+            prev_val = getattr(company, field_name)
+            if new_val != prev_val:
+                setattr(company, field_name, new_val)
+                record_security_event(
+                    db,
+                    action="company.setting_changed",
+                    entity_type="Company",
+                    entity_id=str(company.id),
+                    actor_id=actor.user.id,
+                    company_id=company.id,
+                    changes={
+                        "setting_key": field_name,
+                        "previous_value": prev_val,
+                        "new_value": new_val,
+                        "reason": payload.reason,
+                    },
+                )
+                changed = True
+
+    if changed:
         db.add(company)
-
-        record_security_event(
-            db,
-            action="company.setting_changed",
-            entity_type="Company",
-            entity_id=str(company.id),
-            actor_id=actor.user.id,
-            company_id=company.id,
-            changes={
-                "setting_key": "procurement_different_person_return_approval",
-                "previous_value": prev_value,
-                "new_value": new_value,
-                "reason": payload.reason,
-            },
-        )
         commit(db)
         db.refresh(company)
 
-    return company.settings
+    return {
+        **(company.settings or {}),
+        'fiscal_year_start_month': company.fiscal_year_start_month,
+        'depreciation_proration_mode': company.depreciation_proration_mode,
+        'require_disposal_approval': company.require_disposal_approval,
+    }
 
 
 def list_scoped(db: Session, model, company_id: UUID):

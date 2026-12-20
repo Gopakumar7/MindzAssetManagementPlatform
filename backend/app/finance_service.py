@@ -1,7 +1,15 @@
+"""Fixed Asset Financial Lifecycle Service.
+
+Canonical PostgreSQL Lock Order (aligned with Workstream C global lock hierarchy):
+  Tier 1: AccountingPeriod (FOR SHARE for posting/mutations; FOR UPDATE for close/reopen)
+  Tier 2: Asset (ORDER BY Asset.id ASC, FOR NO KEY UPDATE — allows FK FOR KEY SHARE checks)
+  Tier 3: AssetFinancial (ORDER BY AssetFinancial.asset_id ASC, FOR UPDATE)
+"""
+
 import calendar
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
@@ -11,14 +19,19 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from app.audit import record_security_event
 from app.models import (
+    AccountingPeriod,
     Asset,
     AssetAssignment,
+    AssetCategory,
+    AssetCategoryFinancialPolicy,
     AssetDepreciationEntry,
     AssetDisposal,
     AssetFinancial,
+    Company,
     User,
 )
 from app.schemas import (
+    AssetCategoryFinancialPolicyUpsert,
     AssetDisposalCreate,
     AssetFinancialAdjust,
     AssetFinancialCreate,
@@ -27,6 +40,374 @@ from app.schemas import (
     DepreciationScheduleItem,
 )
 from app.services import get_scoped, record_history
+
+
+def assert_period_open(db: Session, company_id: UUID, period: str) -> AccountingPeriod | None:
+    """Enforce FA-1 accounting period existence & open-state guard.
+
+    Policy:
+    - If a matching AccountingPeriod row exists for (company_id, period), lock it with
+      FOR SHARE (concurrent open-period postings on disjoint assets proceed in parallel,
+      while close_accounting_period / reopen_accounting_period FOR UPDATE strictly serializes)
+      and reject with HTTP 409 if status == 'closed'.
+    - If no matching row exists:
+      * If the company has generated at least one AccountingPeriod, reject with HTTP 409.
+      * If the company has never generated any AccountingPeriod, preserve legacy behavior
+        and return None.
+    """
+    period_row = db.scalar(
+        select(AccountingPeriod)
+        .where(
+            AccountingPeriod.company_id == company_id,
+            AccountingPeriod.period == period,
+        )
+        .with_for_update(read=True)
+    )
+    if period_row is not None:
+        if period_row.status == 'closed':
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f'Accounting period {period} is closed',
+            )
+        return period_row
+
+    any_period = db.scalar(
+        select(AccountingPeriod.id)
+        .where(AccountingPeriod.company_id == company_id)
+        .limit(1)
+    )
+    if any_period is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Accounting period {period} does not exist. Generate or open the accounting period before posting.',
+        )
+    return None
+
+
+def generate_fiscal_year_periods(
+    db: Session,
+    company_id: UUID,
+    fiscal_year_start_year: int,
+    user_id: UUID,
+) -> list[AccountingPeriod]:
+    """Generate 12 contiguous monthly AccountingPeriod rows for a company's fiscal year."""
+    company = db.scalar(
+        select(Company)
+        .where(Company.id == company_id)
+        .with_for_update(key_share=True)
+    )
+    if company is None:
+        raise HTTPException(status_code=404, detail='Company not found')
+
+    start_month = company.fiscal_year_start_month
+    if start_month == 1:
+        fy_label = f'FY{fiscal_year_start_year}'
+    else:
+        fy_label = f'FY{fiscal_year_start_year}-{str(fiscal_year_start_year + 1)[-2:]}'
+
+    planned: list[tuple[str, date, date]] = []
+    for offset in range(12):
+        total_month = (start_month - 1) + offset
+        yr = fiscal_year_start_year + (total_month // 12)
+        mo = (total_month % 12) + 1
+        days_in_mo = calendar.monthrange(yr, mo)[1]
+        planned.append((f'{yr:04d}-{mo:02d}', date(yr, mo, 1), date(yr, mo, days_in_mo)))
+
+    planned_keys = [p[0] for p in planned]
+    existing = db.scalars(
+        select(AccountingPeriod.period).where(
+            AccountingPeriod.company_id == company_id,
+            AccountingPeriod.period.in_(planned_keys),
+        )
+    ).all()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Accounting periods already exist for {fy_label}: {", ".join(sorted(existing))}',
+        )
+
+    created: list[AccountingPeriod] = []
+    for period_key, start_dt, end_dt in planned:
+        row = AccountingPeriod(
+            company_id=company_id,
+            fiscal_year_label=fy_label,
+            period=period_key,
+            start_date=start_dt,
+            end_date=end_dt,
+            status='open',
+        )
+        db.add(row)
+        created.append(row)
+
+    record_security_event(
+        db,
+        action='accounting_periods_generated',
+        entity_type='AccountingPeriod',
+        entity_id=fy_label,
+        actor_id=user_id,
+        company_id=company_id,
+        changes={
+            'fiscal_year_label': fy_label,
+            'start_month': start_month,
+            'periods': planned_keys,
+        },
+    )
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Accounting periods for {fy_label} were concurrently generated',
+        ) from exc
+
+    for row in created:
+        db.refresh(row)
+    return created
+
+
+def list_accounting_periods(
+    db: Session,
+    company_id: UUID,
+    fiscal_year_label: str | None = None,
+    status_filter: str | None = None,
+) -> list[AccountingPeriod]:
+    stmt = select(AccountingPeriod).where(AccountingPeriod.company_id == company_id)
+    if fiscal_year_label:
+        stmt = stmt.where(AccountingPeriod.fiscal_year_label == fiscal_year_label)
+    if status_filter:
+        stmt = stmt.where(AccountingPeriod.status == status_filter)
+    return list(db.scalars(stmt.order_by(AccountingPeriod.period.asc())).all())
+
+
+def close_accounting_period(
+    db: Session,
+    company_id: UUID,
+    period_id: UUID,
+    user_id: UUID,
+) -> AccountingPeriod:
+    period_row = db.scalar(
+        select(AccountingPeriod)
+        .where(
+            AccountingPeriod.company_id == company_id,
+            AccountingPeriod.id == period_id,
+        )
+        .with_for_update()
+    )
+    if period_row is None:
+        raise HTTPException(status_code=404, detail='Accounting period not found')
+    if period_row.status == 'closed':
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Accounting period {period_row.period} is already closed',
+        )
+
+    period_row.status = 'closed'
+    period_row.closed_by_id = user_id
+    period_row.closed_at = datetime.now(timezone.utc)
+
+    record_security_event(
+        db,
+        action='accounting_period_closed',
+        entity_type='AccountingPeriod',
+        entity_id=str(period_row.id),
+        actor_id=user_id,
+        company_id=company_id,
+        changes={
+            'period': period_row.period,
+            'fiscal_year_label': period_row.fiscal_year_label,
+            'status': 'closed',
+        },
+    )
+    db.commit()
+    db.refresh(period_row)
+    return period_row
+
+
+def reopen_accounting_period(
+    db: Session,
+    company_id: UUID,
+    period_id: UUID,
+    reason: str,
+    user_id: UUID,
+) -> AccountingPeriod:
+    cleaned_reason = (reason or '').strip()
+    if not cleaned_reason:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='Reopen reason must not be blank',
+        )
+
+    period_row = db.scalar(
+        select(AccountingPeriod)
+        .where(
+            AccountingPeriod.company_id == company_id,
+            AccountingPeriod.id == period_id,
+        )
+        .with_for_update()
+    )
+    if period_row is None:
+        raise HTTPException(status_code=404, detail='Accounting period not found')
+    if period_row.status != 'closed':
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Accounting period {period_row.period} is already open',
+        )
+
+    period_row.status = 'open'
+    period_row.reopened_by_id = user_id
+    period_row.reopened_at = datetime.now(timezone.utc)
+    period_row.reopen_reason = cleaned_reason
+
+    record_security_event(
+        db,
+        action='accounting_period_reopened',
+        entity_type='AccountingPeriod',
+        entity_id=str(period_row.id),
+        actor_id=user_id,
+        company_id=company_id,
+        changes={
+            'period': period_row.period,
+            'fiscal_year_label': period_row.fiscal_year_label,
+            'status': 'open',
+            'reason': cleaned_reason,
+        },
+    )
+    db.commit()
+    db.refresh(period_row)
+    return period_row
+
+
+def list_category_financial_policies(
+    db: Session,
+    company_id: UUID,
+) -> list[AssetCategoryFinancialPolicy]:
+    return list(
+        db.scalars(
+            select(AssetCategoryFinancialPolicy)
+            .where(AssetCategoryFinancialPolicy.company_id == company_id)
+            .order_by(AssetCategoryFinancialPolicy.category_id.asc())
+        ).all()
+    )
+
+
+def get_category_financial_policy(
+    db: Session,
+    company_id: UUID,
+    category_id: UUID,
+) -> AssetCategoryFinancialPolicy:
+    # Ensure category belongs to company (prevents cross-company probing)
+    get_scoped(db, AssetCategory, company_id, category_id, 'AssetCategory')
+    policy = db.scalar(
+        select(AssetCategoryFinancialPolicy).where(
+            AssetCategoryFinancialPolicy.company_id == company_id,
+            AssetCategoryFinancialPolicy.category_id == category_id,
+        )
+    )
+    if policy is None:
+        raise HTTPException(status_code=404, detail='Asset category financial policy is not configured')
+    return policy
+
+
+def upsert_category_financial_policy(
+    db: Session,
+    company_id: UUID,
+    category_id: UUID,
+    payload: AssetCategoryFinancialPolicyUpsert,
+    user_id: UUID,
+) -> AssetCategoryFinancialPolicy:
+    # Lock category FOR NO KEY UPDATE to serialize concurrent policy upserts for the same category
+    category = db.scalar(
+        select(AssetCategory)
+        .where(
+            AssetCategory.company_id == company_id,
+            AssetCategory.id == category_id,
+        )
+        .with_for_update(key_share=True)
+    )
+    if category is None:
+        raise HTTPException(status_code=404, detail='AssetCategory not found')
+
+    policy = db.scalar(
+        select(AssetCategoryFinancialPolicy)
+        .where(
+            AssetCategoryFinancialPolicy.company_id == company_id,
+            AssetCategoryFinancialPolicy.category_id == category_id,
+        )
+        .with_for_update()
+    )
+
+    created = policy is None
+    before_snapshot: dict | None = None
+    if policy is None:
+        policy = AssetCategoryFinancialPolicy(
+            id=uuid4(),
+            company_id=company_id,
+            category_id=category_id,
+        )
+        db.add(policy)
+    else:
+        before_snapshot = {
+            'is_fixed_asset_class': policy.is_fixed_asset_class,
+            'depreciation_method': policy.depreciation_method,
+            'useful_life_months': policy.useful_life_months,
+            'residual_value_percent': str(policy.residual_value_percent),
+            'capitalization_threshold': str(policy.capitalization_threshold),
+            'wdv_annual_rate': str(policy.wdv_annual_rate) if policy.wdv_annual_rate is not None else None,
+            'asset_gl_code': policy.asset_gl_code,
+            'accum_depr_gl_code': policy.accum_depr_gl_code,
+            'depr_expense_gl_code': policy.depr_expense_gl_code,
+        }
+
+    policy.is_fixed_asset_class = payload.is_fixed_asset_class
+    policy.depreciation_method = payload.depreciation_method
+    policy.useful_life_months = payload.useful_life_months
+    policy.residual_value_percent = payload.residual_value_percent
+    policy.capitalization_threshold = payload.capitalization_threshold
+    policy.wdv_annual_rate = payload.wdv_annual_rate
+    policy.asset_gl_code = payload.asset_gl_code
+    policy.accum_depr_gl_code = payload.accum_depr_gl_code
+    policy.depr_expense_gl_code = payload.depr_expense_gl_code
+
+    after_snapshot = {
+        'is_fixed_asset_class': policy.is_fixed_asset_class,
+        'depreciation_method': policy.depreciation_method,
+        'useful_life_months': policy.useful_life_months,
+        'residual_value_percent': str(policy.residual_value_percent),
+        'capitalization_threshold': str(policy.capitalization_threshold),
+        'wdv_annual_rate': str(policy.wdv_annual_rate) if policy.wdv_annual_rate is not None else None,
+        'asset_gl_code': policy.asset_gl_code,
+        'accum_depr_gl_code': policy.accum_depr_gl_code,
+        'depr_expense_gl_code': policy.depr_expense_gl_code,
+    }
+
+    # Note: Do NOT call db.flush() before db.commit() so audit_unit_of_work captures ORM diffs too.
+    record_security_event(
+        db,
+        action='category_financial_policy_created' if created else 'category_financial_policy_updated',
+        entity_type='AssetCategoryFinancialPolicy',
+        entity_id=str(policy.id),
+        actor_id=user_id,
+        company_id=company_id,
+        changes={
+            'category_id': str(category_id),
+            'before': before_snapshot,
+            'after': after_snapshot,
+        },
+    )
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Category financial policy was concurrently modified; refresh and retry',
+        ) from exc
+
+    db.refresh(policy)
+    return policy
 
 
 def calculate_monthly_depreciation(
@@ -49,6 +430,8 @@ def get_or_create_financial(
     company_id: UUID,
     asset: Asset,
     defaults: AssetFinancialCreate | None = None,
+    *,
+    flush: bool = True,
 ) -> AssetFinancial:
     """Retrieves existing financial profile or creates a default one derived from asset / procurement data."""
     financial = db.scalar(
@@ -78,6 +461,7 @@ def get_or_create_financial(
     financial_status = 'disposed' if asset.status == 'disposed' else ('fully_depreciated' if cost <= residual else 'active')
 
     financial = AssetFinancial(
+        id=uuid4(),
         company_id=company_id,
         asset_id=asset.id,
         capitalised_cost=cost,
@@ -91,8 +475,17 @@ def get_or_create_financial(
         financial_status=financial_status,
     )
     db.add(financial)
-    db.flush()
+    if flush:
+        db.flush()
     return financial
+
+
+def _assert_supported_depreciation_method(method: str) -> None:
+    if method != 'straight_line':
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Depreciation method '{method}' is not yet supported by the calculation engine (straight_line only in FA-1)",
+        )
 
 
 def calculate_depreciation_schedule(
@@ -110,6 +503,7 @@ def calculate_depreciation_schedule(
     )
     if financial is None:
         raise HTTPException(status_code=404, detail='Asset financial profile is not configured')
+    _assert_supported_depreciation_method(financial.depreciation_method)
 
     posted_entries = {
         entry.period: entry
@@ -196,6 +590,7 @@ def _calculate_period_depreciation(
     posted_count: int,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """Helper calculating prospective (period_amount, accumulated_after, book_value_after)."""
+    _assert_supported_depreciation_method(financial.depreciation_method)
     depreciable_basis = financial.capitalised_cost - financial.residual_value
     remaining_basis = depreciable_basis - financial.accumulated_depreciation
     if remaining_basis <= Decimal('0.00'):
@@ -237,17 +632,21 @@ def post_single_depreciation(
     period_start = date(year, month, 1)
     period_end = date(year, month, days_in_month)
 
-    # Row lock asset and financial
+    # Tier 1: AccountingPeriod (FOR NO KEY UPDATE)
+    assert_period_open(db, company_id, period)
+
+    # Tier 2: Asset (FOR NO KEY UPDATE — compatible with FK FOR KEY SHARE)
     asset = db.scalar(
         select(Asset)
         .where(Asset.company_id == company_id, Asset.id == asset_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     )
     if asset is None:
         raise HTTPException(status_code=404, detail='Asset not found')
     if asset.status == 'reversed':
         raise HTTPException(status_code=409, detail='Cannot post depreciation for a reversed asset')
 
+    # Tier 3: AssetFinancial (FOR UPDATE)
     financial = db.scalar(
         select(AssetFinancial)
         .where(AssetFinancial.company_id == company_id, AssetFinancial.asset_id == asset_id)
@@ -385,8 +784,12 @@ def post_batch_depreciation(
     period: str,
     user_id: UUID,
     notes: str | None = None,
+    allowed_site_ids: set[UUID] | None = None,
 ) -> BatchDepreciationResult:
-    """Authoritative service for posting batch monthly depreciation with transaction atomicity."""
+    """Authoritative service for posting batch monthly depreciation with transaction atomicity.
+
+    Lock order: AccountingPeriod (FOR NO KEY UPDATE) -> Asset (id ASC, FOR NO KEY UPDATE) -> AssetFinancial (asset_id ASC, FOR UPDATE).
+    """
     try:
         parts = period.split('-')
         year = int(parts[0])
@@ -400,16 +803,58 @@ def post_batch_depreciation(
     period_start = date(year, month, 1)
     period_end = date(year, month, days_in_month)
 
-    # Candidate active financial profiles in this company, ordered by id to prevent deadlocks
-    candidates = db.scalars(
-        select(AssetFinancial)
+    # Tier 1: AccountingPeriod (FOR NO KEY UPDATE)
+    assert_period_open(db, company_id, period)
+
+    # Identify candidate asset IDs in deterministic ascending Asset.id order (respecting site scope)
+    asset_id_stmt = (
+        select(AssetFinancial.asset_id)
+        .join(
+            Asset,
+            (Asset.company_id == AssetFinancial.company_id) & (Asset.id == AssetFinancial.asset_id),
+        )
         .where(
             AssetFinancial.company_id == company_id,
             AssetFinancial.financial_status == 'active',
         )
-        .order_by(AssetFinancial.id.asc())
-        .with_for_update()
-    ).all()
+        .order_by(AssetFinancial.asset_id.asc())
+    )
+    if allowed_site_ids is not None:
+        if not allowed_site_ids:
+            candidate_asset_ids: list[UUID] = []
+        else:
+            candidate_asset_ids = list(
+                db.scalars(asset_id_stmt.where(Asset.site_id.in_(allowed_site_ids))).all()
+            )
+    else:
+        candidate_asset_ids = list(db.scalars(asset_id_stmt).all())
+
+    # Tier 2: Lock Assets FIRST in ascending Asset.id order (FOR NO KEY UPDATE)
+    locked_assets: dict[UUID, Asset] = {}
+    candidates: list[AssetFinancial] = []
+    if candidate_asset_ids:
+        locked_assets = {
+            a.id: a
+            for a in db.scalars(
+                select(Asset)
+                .where(Asset.company_id == company_id, Asset.id.in_(candidate_asset_ids))
+                .order_by(Asset.id.asc())
+                .with_for_update(key_share=True)
+            ).all()
+        }
+        # Tier 3: Lock AssetFinancial rows SECOND in ascending asset_id order (FOR UPDATE)
+        candidates = list(
+            db.scalars(
+                select(AssetFinancial)
+                .where(
+                    AssetFinancial.company_id == company_id,
+                    AssetFinancial.asset_id.in_(list(locked_assets.keys())),
+                    AssetFinancial.financial_status == 'active',
+                )
+                .order_by(AssetFinancial.asset_id.asc())
+                .with_for_update()
+            ).all()
+        )
 
     processed_count = 0
     posted_count = 0
@@ -419,10 +864,12 @@ def post_batch_depreciation(
     skipped_summary: list[dict] = []
 
     for fin in candidates:
-        processed_count += 1
-        asset = db.get(Asset, fin.asset_id)
+        asset = locked_assets.get(fin.asset_id)
         if asset is None:
             continue
+        if allowed_site_ids is not None and asset.site_id not in allowed_site_ids:
+            continue
+        processed_count += 1
 
         # FIN-04: Exclude reversed and disposed assets from batch depreciation
         if asset.status == 'reversed':
@@ -578,10 +1025,15 @@ def dispose_asset(
     user_id: UUID,
 ) -> AssetDisposal:
     """Authoritative asset retirement/disposal workflow with cutoff enforcement and gain/loss calculation."""
+    # Tier 1: AccountingPeriod (FOR NO KEY UPDATE)
+    disposal_cutoff_period = payload.disposal_date.strftime('%Y-%m')
+    assert_period_open(db, company_id, disposal_cutoff_period)
+
+    # Tier 2: Asset (FOR NO KEY UPDATE — compatible with FK FOR KEY SHARE checks)
     asset = db.scalar(
         select(Asset)
         .where(Asset.company_id == company_id, Asset.id == asset_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
     )
     if asset is None:
         raise HTTPException(status_code=404, detail='Asset not found')
@@ -590,9 +1042,10 @@ def dispose_asset(
     if asset.status == 'disposed':
         raise HTTPException(status_code=409, detail='Asset is already disposed')
 
-    # Guard: Active assignment must be returned before disposal
+    # Guard: Active assignment must be returned before disposal (tenant-scoped)
     active_assignment = db.scalar(
         select(AssetAssignment.id).where(
+            AssetAssignment.company_id == company_id,
             AssetAssignment.asset_id == asset_id,
             AssetAssignment.status == 'active',
         )
@@ -603,6 +1056,7 @@ def dispose_asset(
             detail='The asset has an active assignment. Return the asset before disposing.',
         )
 
+    # Tier 3: AssetFinancial (FOR UPDATE)
     financial = db.scalar(
         select(AssetFinancial)
         .where(AssetFinancial.company_id == company_id, AssetFinancial.asset_id == asset_id)
@@ -613,7 +1067,6 @@ def dispose_asset(
         db.flush()
 
     # Disposal cutoff validation:
-    disposal_cutoff_period = payload.disposal_date.strftime('%Y-%m')
     future_posted = db.scalar(
         select(AssetDepreciationEntry.period).where(
             AssetDepreciationEntry.company_id == company_id,
@@ -682,7 +1135,19 @@ def update_financial_profile(
     user_id: UUID,
 ) -> AssetFinancial:
     """Updates financial profile, enforcing historical integrity if depreciation was already posted."""
-    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    # Tier 2: Asset (FOR NO KEY UPDATE) before Tier 3: AssetFinancial (FOR UPDATE)
+    asset = db.scalar(
+        select(Asset)
+        .where(Asset.company_id == company_id, Asset.id == asset_id)
+        .with_for_update(key_share=True)
+    )
+    if asset is None:
+        raise HTTPException(status_code=404, detail='Asset not found')
+    if asset.status in ('disposed', 'reversed'):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Cannot modify financial profile of a {asset.status} asset',
+        )
     financial = db.scalar(
         select(AssetFinancial)
         .where(AssetFinancial.company_id == company_id, AssetFinancial.asset_id == asset_id)
@@ -691,6 +1156,11 @@ def update_financial_profile(
     if financial is None:
         financial = get_or_create_financial(db, company_id, asset)
         db.flush()
+    if financial.financial_status == 'disposed':
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Cannot modify financial profile of a disposed asset',
+        )
 
     posted_count = db.scalar(
         select(func.count(AssetDepreciationEntry.id)).where(
@@ -700,10 +1170,15 @@ def update_financial_profile(
     ) or 0
 
     updates = payload.model_dump(exclude_unset=True)
+    if 'depreciation_method' in updates and updates['depreciation_method'] is not None:
+        _assert_supported_depreciation_method(updates['depreciation_method'])
 
     if posted_count > 0:
         # Cannot modify core calculation parameters directly once depreciation has been posted
-        disallowed_fields = {'capitalised_cost', 'useful_life_months', 'residual_value', 'depreciation_start_date'}
+        disallowed_fields = {
+            'capitalised_cost', 'useful_life_months', 'residual_value',
+            'depreciation_start_date', 'currency', 'depreciation_method',
+        }
         attempted = [k for k in updates if k in disallowed_fields and updates[k] != getattr(financial, k)]
         if attempted:
             raise HTTPException(
@@ -740,7 +1215,22 @@ def adjust_financial_profile(
     user_id: UUID,
 ) -> AssetFinancial:
     """Prospective adjustment of useful life or residual value without rewriting historical posted entries."""
-    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    # Tier 1: AccountingPeriod (block prospective estimate adjustments when current UTC period is closed)
+    assert_period_open(db, company_id, datetime.now(timezone.utc).date().strftime('%Y-%m'))
+
+    # Tier 2: Asset (FOR NO KEY UPDATE) before Tier 3: AssetFinancial (FOR UPDATE)
+    asset = db.scalar(
+        select(Asset)
+        .where(Asset.company_id == company_id, Asset.id == asset_id)
+        .with_for_update(key_share=True)
+    )
+    if asset is None:
+        raise HTTPException(status_code=404, detail='Asset not found')
+    if asset.status in ('disposed', 'reversed'):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Cannot adjust financial profile of a {asset.status} asset',
+        )
     financial = db.scalar(
         select(AssetFinancial)
         .where(AssetFinancial.company_id == company_id, AssetFinancial.asset_id == asset_id)

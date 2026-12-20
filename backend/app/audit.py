@@ -41,6 +41,8 @@ from app.models import (
     AssetFinancial,
     AssetDepreciationEntry,
     AssetDisposal,
+    AccountingPeriod,
+    AssetCategoryFinancialPolicy,
     AssetAlert,
     AssetTransfer,
     CompanyMembershipScope,
@@ -51,7 +53,10 @@ from app.models import (
 )
 
 _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
-    Company: ('reference_number', 'code', 'name', 'is_active'),
+    Company: (
+        'reference_number', 'code', 'name', 'is_active',
+        'fiscal_year_start_month', 'depreciation_proration_mode', 'require_disposal_approval',
+    ),
     Department: ('company_id', 'code', 'name', 'is_active'),
     Site: ('company_id', 'code', 'name', 'is_active'),
     Location: ('company_id', 'site_id', 'code', 'name', 'is_active'),
@@ -163,6 +168,15 @@ _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
     AssetDisposal: (
         'company_id', 'asset_id', 'disposal_date', 'disposal_reason', 'disposal_method',
         'sale_proceeds', 'net_book_value_at_disposal', 'gain_loss', 'notes', 'disposed_by_id',
+    ),
+    AccountingPeriod: (
+        'company_id', 'fiscal_year_label', 'period', 'start_date', 'end_date',
+        'status', 'closed_by_id', 'closed_at', 'reopened_by_id', 'reopened_at', 'reopen_reason',
+    ),
+    AssetCategoryFinancialPolicy: (
+        'company_id', 'category_id', 'is_fixed_asset_class', 'depreciation_method',
+        'useful_life_months', 'residual_value_percent', 'capitalization_threshold',
+        'wdv_annual_rate', 'asset_gl_code', 'accum_depr_gl_code', 'depr_expense_gl_code',
     ),
     AssetAlert: (
         'company_id', 'alert_type', 'severity', 'status', 'title', 'entity_type', 'entity_id',

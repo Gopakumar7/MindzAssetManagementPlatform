@@ -52,6 +52,13 @@ class HealthCheck(Base):
 
 class Company(Base):
     __tablename__ = 'companies'
+    __table_args__ = (
+        CheckConstraint('fiscal_year_start_month >= 1 AND fiscal_year_start_month <= 12', name='ck_companies_fy_start_month'),
+        CheckConstraint(
+            "depreciation_proration_mode IN ('full_month', 'pro_rata_daily')",
+            name='ck_companies_depr_proration_mode',
+        ),
+    )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     reference_number: Mapped[str] = mapped_column(String(32), nullable=False, unique=True, index=True)
@@ -59,6 +66,11 @@ class Company(Base):
     name: Mapped[str] = mapped_column(String(160), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     settings: Mapped[dict] = mapped_column(JSON, nullable=False, server_default=text('\'{}\''), default=dict)
+    fiscal_year_start_month: Mapped[int] = mapped_column(Integer, nullable=False, default=4, server_default='4')
+    depreciation_proration_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default='full_month', server_default='full_month'
+    )
+    require_disposal_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
@@ -1795,6 +1807,80 @@ class AssetDisposal(Base):
     notes: Mapped[str | None] = mapped_column(Text)
     disposed_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class AccountingPeriod(Base):
+    __tablename__ = 'accounting_periods'
+    __table_args__ = (
+        UniqueConstraint('company_id', 'id', name='uq_accounting_periods_company_id_id'),
+        UniqueConstraint('company_id', 'period', name='uq_accounting_periods_company_period'),
+        CheckConstraint('start_date <= end_date', name='ck_accounting_periods_date_range'),
+        CheckConstraint("status IN ('open', 'closed')", name='ck_accounting_periods_status'),
+        Index('ix_accounting_periods_company_fy', 'company_id', 'fiscal_year_label'),
+        Index('ix_accounting_periods_company_status', 'company_id', 'status'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    fiscal_year_label: Mapped[str] = mapped_column(String(16), nullable=False)
+    period: Mapped[str] = mapped_column(String(7), nullable=False)  # 'YYYY-MM'
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default='open', server_default='open')
+    closed_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reopened_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    reopened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reopen_reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class AssetCategoryFinancialPolicy(Base):
+    __tablename__ = 'asset_category_financial_policies'
+    __table_args__ = (
+        UniqueConstraint('company_id', 'id', name='uq_cat_fin_policies_company_id_id'),
+        UniqueConstraint('company_id', 'category_id', name='uq_cat_fin_policies_company_category'),
+        CheckConstraint("depreciation_method IN ('straight_line', 'wdv')", name='ck_cat_fin_policies_method'),
+        CheckConstraint('useful_life_months > 0', name='ck_cat_fin_policies_useful_life'),
+        CheckConstraint('residual_value_percent >= 0 AND residual_value_percent <= 100', name='ck_cat_fin_policies_residual_pct'),
+        CheckConstraint('capitalization_threshold >= 0', name='ck_cat_fin_policies_cap_threshold'),
+        CheckConstraint(
+            'wdv_annual_rate IS NULL OR (wdv_annual_rate > 0 AND wdv_annual_rate <= 100)',
+            name='ck_cat_fin_policies_wdv_rate',
+        ),
+        CheckConstraint(
+            "depreciation_method != 'straight_line' OR wdv_annual_rate IS NULL",
+            name='ck_cat_fin_policies_slm_no_wdv_rate',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'category_id'],
+            ['asset_categories.company_id', 'asset_categories.id'],
+            ondelete='RESTRICT',
+        ),
+        Index('ix_cat_fin_policies_company', 'company_id'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    category_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    is_fixed_asset_class: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default='true')
+    depreciation_method: Mapped[str] = mapped_column(
+        String(32), nullable=False, default='straight_line', server_default='straight_line'
+    )
+    useful_life_months: Mapped[int] = mapped_column(Integer, nullable=False, default=36, server_default='36')
+    residual_value_percent: Mapped[Decimal] = mapped_column(
+        Numeric(5, 2), nullable=False, default=Decimal('5.00'), server_default='5.00'
+    )
+    capitalization_threshold: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2), nullable=False, default=Decimal('0.00'), server_default='0.00'
+    )
+    wdv_annual_rate: Mapped[Decimal | None] = mapped_column(Numeric(7, 4))
+    asset_gl_code: Mapped[str | None] = mapped_column(String(32))
+    accum_depr_gl_code: Mapped[str | None] = mapped_column(String(32))
+    depr_expense_gl_code: Mapped[str | None] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
 
 class AssetAlert(Base):

@@ -162,6 +162,9 @@ class CompanyUpdate(BaseModel):
 
 class CompanySettingsUpdate(BaseModel):
     procurement_different_person_return_approval: bool | None = None
+    fiscal_year_start_month: int | None = Field(default=None, ge=1, le=12)
+    depreciation_proration_mode: str | None = Field(default=None, pattern=r'^(full_month|pro_rata_daily)$')
+    require_disposal_approval: bool | None = None
     reason: str = Field(min_length=10, description='Mandatory business reason for changing company policy')
 
 
@@ -172,6 +175,9 @@ class CompanyRead(Record):
     name: str
     is_active: bool
     settings: dict = Field(default_factory=dict)
+    fiscal_year_start_month: int = 4
+    depreciation_proration_mode: str = 'full_month'
+    require_disposal_approval: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -1547,7 +1553,7 @@ class VerificationDiscrepancyReportItem(BaseModel):
 class AssetFinancialCreate(BaseModel):
     capitalised_cost: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
     currency: str = Field(default='INR', min_length=3, max_length=3)
-    depreciation_method: str = Field(default='straight_line')
+    depreciation_method: str = Field(default='straight_line', pattern=r'^straight_line$')
     useful_life_months: int = Field(ge=1, le=1200)
     residual_value: Decimal = Field(default=Decimal('0.00'), ge=0, max_digits=14, decimal_places=2)
     depreciation_start_date: date
@@ -1562,7 +1568,7 @@ class AssetFinancialCreate(BaseModel):
 class AssetFinancialUpdate(BaseModel):
     capitalised_cost: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
     currency: str | None = Field(default=None, min_length=3, max_length=3)
-    depreciation_method: str | None = Field(default=None)
+    depreciation_method: str | None = Field(default=None, pattern=r'^straight_line$')
     useful_life_months: int | None = Field(default=None, ge=1, le=1200)
     residual_value: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
     depreciation_start_date: date | None = None
@@ -1665,6 +1671,82 @@ class AssetDisposalRead(Record):
     notes: str | None
     disposed_by_id: UUID
     created_at: datetime
+
+
+class AccountingPeriodGenerateFY(BaseModel):
+    fiscal_year_start_year: int = Field(ge=2000, le=2100)
+
+
+class AccountingPeriodReopen(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator('reason')
+    @classmethod
+    def validate_non_blank_reason(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError('Reopen reason must not be blank')
+        return cleaned
+
+
+class AccountingPeriodRead(Record):
+    id: UUID
+    company_id: UUID
+    fiscal_year_label: str
+    period: str
+    start_date: date
+    end_date: date
+    status: str
+    closed_by_id: UUID | None = None
+    closed_at: datetime | None = None
+    reopened_by_id: UUID | None = None
+    reopened_at: datetime | None = None
+    reopen_reason: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class AssetCategoryFinancialPolicyUpsert(BaseModel):
+    is_fixed_asset_class: bool = True
+    depreciation_method: str = Field(default='straight_line', pattern=r'^(straight_line|wdv)$')
+    useful_life_months: int = Field(default=36, ge=1, le=1200)
+    residual_value_percent: Decimal = Field(default=Decimal('5.00'), ge=0, le=100, max_digits=5, decimal_places=2)
+    capitalization_threshold: Decimal = Field(default=Decimal('0.00'), ge=0, max_digits=14, decimal_places=2)
+    wdv_annual_rate: Decimal | None = Field(default=None, gt=0, le=100, max_digits=7, decimal_places=4)
+    asset_gl_code: str | None = Field(default=None, max_length=32)
+    accum_depr_gl_code: str | None = Field(default=None, max_length=32)
+    depr_expense_gl_code: str | None = Field(default=None, max_length=32)
+
+    @field_validator('asset_gl_code', 'accum_depr_gl_code', 'depr_expense_gl_code')
+    @classmethod
+    def normalize_gl_code(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
+    @model_validator(mode='after')
+    def validate_method_rate_consistency(self):
+        if self.depreciation_method == 'straight_line' and self.wdv_annual_rate is not None:
+            raise ValueError('wdv_annual_rate must be null when depreciation_method is straight_line')
+        return self
+
+
+class AssetCategoryFinancialPolicyRead(Record):
+    id: UUID
+    company_id: UUID
+    category_id: UUID
+    is_fixed_asset_class: bool
+    depreciation_method: str
+    useful_life_months: int
+    residual_value_percent: Decimal
+    capitalization_threshold: Decimal
+    wdv_annual_rate: Decimal | None = None
+    asset_gl_code: str | None = None
+    accum_depr_gl_code: str | None = None
+    depr_expense_gl_code: str | None = None
+    created_at: datetime
+    updated_at: datetime
 
 
 class AssetDepreciationReportItem(BaseModel):
