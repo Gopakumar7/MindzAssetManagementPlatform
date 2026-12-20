@@ -10,15 +10,19 @@ from app.finance_service import (
     adjust_financial_profile,
     calculate_depreciation_schedule,
     close_accounting_period,
+    create_asset_book,
     dispose_asset,
     generate_fiscal_year_periods,
     get_category_financial_policy,
     get_or_create_financial,
     list_accounting_periods,
+    list_asset_books,
     list_category_financial_policies,
     post_batch_depreciation,
     post_single_depreciation,
     reopen_accounting_period,
+    resolve_company_book,
+    update_asset_book,
     update_financial_profile,
     upsert_category_financial_policy,
 )
@@ -27,6 +31,9 @@ from app.schemas import (
     AccountingPeriodGenerateFY,
     AccountingPeriodRead,
     AccountingPeriodReopen,
+    AssetBookCreate,
+    AssetBookRead,
+    AssetBookUpdate,
     AssetCategoryFinancialPolicyRead,
     AssetCategoryFinancialPolicyUpsert,
     AssetDepreciationEntryRead,
@@ -43,8 +50,10 @@ from app.schemas import (
 )
 from app.security import (
     CurrentActor,
+    assert_book_in_scope,
     assert_site_in_scope,
     current_actor,
+    get_actor_book_scope,
     get_actor_site_scope,
     require_permission,
 )
@@ -66,6 +75,72 @@ def _require_company_wide_scope(db: Session, actor: CurrentActor, company_id: UU
         )
 
 
+# ---------------------------------------------------------------------------
+# Stage 1 CP2: Asset Books (Company-Scoped)
+# ---------------------------------------------------------------------------
+
+@router.get('/books', response_model=list[AssetBookRead])
+def get_books(
+    company_id: UUID,
+    status_filter: str | None = Query(default=None, alias='status'),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
+):
+    get_company(db, company_id)
+    allowed_books = get_actor_book_scope(db, actor.user.id, company_id)
+    return list_asset_books(db, company_id, allowed_book_ids=allowed_books, status_filter=status_filter)
+
+
+@router.post('/books', response_model=AssetBookRead, status_code=status.HTTP_201_CREATED)
+def add_book(
+    company_id: UUID,
+    payload: AssetBookCreate,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.manage')),
+):
+    get_company(db, company_id, active=True)
+    _require_company_wide_scope(db, actor, company_id)
+    if get_actor_book_scope(db, actor.user.id, company_id) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Creating accounting books requires unrestricted book-level access',
+        )
+    return create_asset_book(db, company_id, payload, actor.user.id)
+
+
+@router.get('/books/{book_id}', response_model=AssetBookRead)
+def get_book(
+    company_id: UUID,
+    book_id: UUID,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
+):
+    get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id)
+    return book
+
+
+@router.patch('/books/{book_id}', response_model=AssetBookRead)
+def edit_book(
+    company_id: UUID,
+    book_id: UUID,
+    payload: AssetBookUpdate,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.manage')),
+):
+    get_company(db, company_id, active=True)
+    _require_company_wide_scope(db, actor, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id)
+    return update_asset_book(db, company_id, book.id, payload, actor.user.id)
+
+
+# ---------------------------------------------------------------------------
+# Asset Financial Routes (Transitional CP2 bridge: optional book_id query param
+# defaults to company primary book until S1-CP4 introduces explicit /books/{book_id}/... routes)
+# ---------------------------------------------------------------------------
+
 @router.get(
     '/assets/{asset_id}/financial',
     response_model=AssetFinancialRead,
@@ -73,15 +148,19 @@ def _require_company_wide_scope(db: Session, actor: CurrentActor, company_id: UU
 def get_asset_financial(
     company_id: UUID,
     asset_id: UUID,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.read')),
 ):
     get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
     assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     financial = db.scalar(
         select(AssetFinancial).where(
             AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
             AssetFinancial.asset_id == asset.id,
         )
     )
@@ -98,10 +177,14 @@ def configure_asset_financial(
     company_id: UUID,
     asset_id: UUID,
     payload: AssetFinancialCreate,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.manage')),
 ):
     get_company(db, company_id, active=True)
+    # Tier 0: AssetBook (FOR KEY SHARE) before Tier 2: Asset (FOR NO KEY UPDATE)
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
     asset = db.scalar(
         select(Asset)
         .where(Asset.company_id == company_id, Asset.id == asset_id)
@@ -113,6 +196,7 @@ def configure_asset_financial(
     existing = db.scalar(
         select(AssetFinancial).where(
             AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
             AssetFinancial.asset_id == asset_id,
         )
     )
@@ -123,8 +207,9 @@ def configure_asset_financial(
                 detail=f'Cannot configure financial profile of a {asset.status} asset',
             )
         try:
-            # flush=False lets audit_unit_of_work capture AssetFinancial creation on commit
-            financial = get_or_create_financial(db, company_id, asset, defaults=payload, flush=False)
+            financial = get_or_create_financial(
+                db, company_id, asset, defaults=payload, book_id=book.id, flush=False
+            )
             db.commit()
             db.refresh(financial)
             return financial
@@ -136,7 +221,7 @@ def configure_asset_financial(
             ) from exc
     else:
         update_payload = AssetFinancialUpdate(**payload.model_dump())
-        return update_financial_profile(db, company_id, asset_id, update_payload, actor.user.id)
+        return update_financial_profile(db, company_id, asset_id, update_payload, actor.user.id, book_id=book.id)
 
 
 @router.patch(
@@ -147,13 +232,16 @@ def edit_asset_financial(
     company_id: UUID,
     asset_id: UUID,
     payload: AssetFinancialUpdate,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.manage')),
 ):
     get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
     assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
-    return update_financial_profile(db, company_id, asset_id, payload, actor.user.id)
+    return update_financial_profile(db, company_id, asset_id, payload, actor.user.id, book_id=book.id)
 
 
 @router.post(
@@ -164,13 +252,16 @@ def adjust_financial(
     company_id: UUID,
     asset_id: UUID,
     payload: AssetFinancialAdjust,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.manage')),
 ):
     get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
     assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
-    return adjust_financial_profile(db, company_id, asset_id, payload, actor.user.id)
+    return adjust_financial_profile(db, company_id, asset_id, payload, actor.user.id, book_id=book.id)
 
 
 @router.get(
@@ -180,13 +271,16 @@ def adjust_financial(
 def get_depreciation_schedule(
     company_id: UUID,
     asset_id: UUID,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.read')),
 ):
     get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
     assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
-    return calculate_depreciation_schedule(db, company_id, asset_id)
+    return calculate_depreciation_schedule(db, company_id, asset_id, book_id=book.id)
 
 
 @router.post(
@@ -198,10 +292,13 @@ def post_depreciation(
     company_id: UUID,
     asset_id: UUID,
     payload: DepreciationPostRequest,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.manage')),
 ):
     get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetDepreciationEntry')
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
     assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     return post_single_depreciation(
@@ -211,6 +308,7 @@ def post_depreciation(
         period=payload.period,
         user_id=actor.user.id,
         notes=payload.notes,
+        book_id=book.id,
     )
 
 
@@ -221,16 +319,20 @@ def post_depreciation(
 def list_depreciation_entries(
     company_id: UUID,
     asset_id: UUID,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.read')),
 ):
     get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetDepreciationEntry')
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
     assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     return db.scalars(
         select(AssetDepreciationEntry)
         .where(
             AssetDepreciationEntry.company_id == company_id,
+            AssetDepreciationEntry.book_id == book.id,
             AssetDepreciationEntry.asset_id == asset_id,
         )
         .order_by(AssetDepreciationEntry.period.desc())
@@ -244,10 +346,13 @@ def list_depreciation_entries(
 def batch_post_depreciation(
     company_id: UUID,
     payload: BatchDepreciationRequest,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.manage')),
 ):
     get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetDepreciationEntry')
     allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
     return post_batch_depreciation(
         db,
@@ -256,6 +361,7 @@ def batch_post_depreciation(
         user_id=actor.user.id,
         notes=payload.notes,
         allowed_site_ids=allowed_sites,
+        book_id=book.id,
     )
 
 
@@ -268,10 +374,13 @@ def dispose(
     company_id: UUID,
     asset_id: UUID,
     payload: AssetDisposalCreate,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.manage')),
 ):
     get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetDisposal')
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
     assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     return dispose_asset(
@@ -280,6 +389,7 @@ def dispose(
         asset_id=asset_id,
         payload=payload,
         user_id=actor.user.id,
+        book_id=book.id,
     )
 
 
@@ -290,15 +400,19 @@ def dispose(
 def get_asset_disposal(
     company_id: UUID,
     asset_id: UUID,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.read')),
 ):
     get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetDisposal')
     asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
     assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     disposal = db.scalar(
         select(AssetDisposal).where(
             AssetDisposal.company_id == company_id,
+            AssetDisposal.book_id == book.id,
             AssetDisposal.asset_id == asset_id,
         )
     )
@@ -308,26 +422,30 @@ def get_asset_disposal(
 
 
 # ---------------------------------------------------------------------------
-# Phase FA-1: Accounting Periods (Company-Scoped)
+# Phase FA-1 / Stage 1 CP2: Accounting Periods (Book-Scoped)
 # ---------------------------------------------------------------------------
 
 @router.get(
     '/accounting-periods',
     response_model=list[AccountingPeriodRead],
-    dependencies=[Depends(require_permission('finance.read'))],
 )
 def get_accounting_periods(
     company_id: UUID,
+    book_id: UUID | None = Query(default=None),
     fiscal_year_label: str | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias='status'),
     db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
 ):
     get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
     return list_accounting_periods(
         db,
         company_id=company_id,
         fiscal_year_label=fiscal_year_label,
         status_filter=status_filter,
+        book_id=book.id,
     )
 
 
@@ -339,16 +457,20 @@ def get_accounting_periods(
 def generate_fy_periods(
     company_id: UUID,
     payload: AccountingPeriodGenerateFY,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.period.manage')),
 ):
     get_company(db, company_id, active=True)
     _require_company_wide_scope(db, actor, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
     return generate_fiscal_year_periods(
         db,
         company_id=company_id,
         fiscal_year_start_year=payload.fiscal_year_start_year,
         user_id=actor.user.id,
+        book_id=book.id,
     )
 
 
@@ -359,12 +481,15 @@ def generate_fy_periods(
 def close_period(
     company_id: UUID,
     period_id: UUID,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.period.manage')),
 ):
     get_company(db, company_id, active=True)
     _require_company_wide_scope(db, actor, company_id)
-    return close_accounting_period(db, company_id=company_id, period_id=period_id, user_id=actor.user.id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
+    return close_accounting_period(db, company_id=company_id, period_id=period_id, user_id=actor.user.id, book_id=book.id)
 
 
 @router.post(
@@ -375,49 +500,59 @@ def reopen_period(
     company_id: UUID,
     period_id: UUID,
     payload: AccountingPeriodReopen,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.period.manage')),
 ):
     get_company(db, company_id, active=True)
     _require_company_wide_scope(db, actor, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
     return reopen_accounting_period(
         db,
         company_id=company_id,
         period_id=period_id,
         reason=payload.reason,
         user_id=actor.user.id,
+        book_id=book.id,
     )
 
 
 # ---------------------------------------------------------------------------
-# Phase FA-1: Asset Category Financial Policies (Company-Scoped)
+# Phase FA-1 / Stage 1 CP2: Asset Category Financial Policies (Book-Scoped)
 # ---------------------------------------------------------------------------
 
 @router.get(
     '/fixed-assets/policies',
     response_model=list[AssetCategoryFinancialPolicyRead],
-    dependencies=[Depends(require_permission('finance.read'))],
 )
 def list_policies(
     company_id: UUID,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
 ):
     get_company(db, company_id)
-    return list_category_financial_policies(db, company_id=company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetCategoryFinancialPolicy')
+    return list_category_financial_policies(db, company_id=company_id, book_id=book.id)
 
 
 @router.get(
     '/fixed-assets/policies/{category_id}',
     response_model=AssetCategoryFinancialPolicyRead,
-    dependencies=[Depends(require_permission('finance.read'))],
 )
 def get_policy(
     company_id: UUID,
     category_id: UUID,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
 ):
     get_company(db, company_id)
-    return get_category_financial_policy(db, company_id=company_id, category_id=category_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetCategoryFinancialPolicy')
+    return get_category_financial_policy(db, company_id=company_id, category_id=category_id, book_id=book.id)
 
 
 @router.put(
@@ -428,16 +563,20 @@ def upsert_policy(
     company_id: UUID,
     category_id: UUID,
     payload: AssetCategoryFinancialPolicyUpsert,
+    book_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('finance.manage')),
 ):
     get_company(db, company_id, active=True)
     _require_company_wide_scope(db, actor, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetCategoryFinancialPolicy')
     return upsert_category_financial_policy(
         db,
         company_id=company_id,
         category_id=category_id,
         payload=payload,
         user_id=actor.user.id,
+        book_id=book.id,
     )
 

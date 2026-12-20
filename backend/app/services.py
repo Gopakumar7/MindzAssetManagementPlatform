@@ -11,6 +11,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.models import (
     Asset,
     AssetAssignment,
+    AssetBook,
     AssetCategory,
     AssetDepartmentUsage,
     AssetDepreciationEntry,
@@ -179,6 +180,28 @@ def create_company(db: Session, payload: CompanyCreate) -> Company:
     )
     for code, name in INITIAL_CATEGORIES:
         db.add(AssetCategory(company_id=company.id, code=code, name=name, is_active=True))
+
+    # Provision exactly one primary statutory AssetBook per company (Stage 1 CP2).
+    # Currency and framework derive from explicit Company/LocalizationPack metadata;
+    # fallback to INR/INDIAN_AS only when legacy minimal payloads omit both.
+    primary_book_currency = company.functional_currency or 'INR'
+    primary_book_framework = company.primary_accounting_framework or 'INDIAN_AS'
+    db.add(
+        AssetBook(
+            company_id=company.id,
+            book_code='statutory',
+            name='Primary Statutory Book',
+            book_type='statutory',
+            accounting_framework=primary_book_framework,
+            currency=primary_book_currency,
+            fiscal_year_start_month=company.fiscal_year_start_month,
+            proration_mode=company.depreciation_proration_mode,
+            localization_pack_code=company.localization_pack_code,
+            is_primary=True,
+            status='active',
+            effective_from=datetime.now(timezone.utc).date(),
+        )
+    )
 
     record_security_event(
         db,
@@ -566,17 +589,19 @@ def check_asset_reversal_eligibility(db: Session, asset: Asset) -> list[str]:
     if depreciation_count > 0:
         violations.append(f"Asset has {depreciation_count} posted depreciation entries")
 
-    financial = db.scalar(
+    financials = db.scalars(
         select(AssetFinancial).where(
             AssetFinancial.company_id == asset.company_id,
             AssetFinancial.asset_id == asset.id,
         )
-    )
-    if financial is not None:
+    ).all()
+    for financial in financials:
         if financial.accumulated_depreciation > Decimal('0.00'):
-            violations.append(f"Asset has accumulated depreciation of {financial.accumulated_depreciation}")
+            violations.append(
+                f"Asset has accumulated depreciation of {financial.accumulated_depreciation} in book {financial.book_id}"
+            )
         elif financial.financial_status == 'fully_depreciated':
-            violations.append("Asset financial status is fully_depreciated")
+            violations.append(f"Asset financial status is fully_depreciated in book {financial.book_id}")
 
     # Gate 5: No disposal history
     disposal = db.scalar(

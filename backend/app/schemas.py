@@ -1674,13 +1674,81 @@ class VerificationDiscrepancyReportItem(BaseModel):
     created_at: datetime
 
 
+class AssetBookCreate(BaseModel):
+    book_code: str = Field(min_length=1, max_length=32, pattern=r'^[A-Za-z0-9_-]+$')
+    name: str = Field(min_length=1, max_length=120)
+    book_type: str = Field(pattern=r'^(statutory|group_reporting|tax|management)$')
+    accounting_framework: str = Field(
+        pattern=r'^(IND_AS|INDIAN_AS|IFRS|IFRS_SME|SOCPA_IFRS|US_GAAP|CUSTOM)$'
+    )
+    currency: str = Field(min_length=3, max_length=3, pattern=r'^[A-Za-z]{3}$')
+    fiscal_year_start_month: int = Field(ge=1, le=12)
+    proration_mode: str = Field(pattern=r'^(full_month|pro_rata_daily)$')
+    localization_pack_code: str | None = Field(default=None, min_length=1, max_length=32)
+    is_primary: bool = False
+    effective_from: date
+    effective_to: date | None = None
+
+    @field_validator('currency')
+    @classmethod
+    def normalize_currency(cls, v: str) -> str:
+        return v.upper()
+
+    @model_validator(mode='after')
+    def validate_effective_dates(self):
+        if self.effective_to is not None and self.effective_to < self.effective_from:
+            raise ValueError('effective_to cannot precede effective_from')
+        return self
+
+
+class AssetBookUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    accounting_framework: str | None = Field(
+        default=None,
+        pattern=r'^(IND_AS|INDIAN_AS|IFRS|IFRS_SME|SOCPA_IFRS|US_GAAP|CUSTOM)$',
+    )
+    fiscal_year_start_month: int | None = Field(default=None, ge=1, le=12)
+    proration_mode: str | None = Field(default=None, pattern=r'^(full_month|pro_rata_daily)$')
+    status: str | None = Field(default=None, pattern=r'^(active|inactive)$')
+    effective_to: date | None = None
+
+
+class AssetBookRead(Record):
+    id: UUID
+    company_id: UUID
+    book_code: str
+    name: str
+    book_type: str
+    accounting_framework: str
+    currency: str
+    fiscal_year_start_month: int
+    proration_mode: str
+    localization_pack_code: str | None = None
+    is_primary: bool
+    status: str
+    effective_from: date
+    effective_to: date | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
 class AssetFinancialCreate(BaseModel):
-    capitalised_cost: Decimal = Field(ge=0, max_digits=14, decimal_places=2)
+    capitalised_cost: Decimal = Field(ge=0, max_digits=18, decimal_places=4)
     currency: str = Field(default='INR', min_length=3, max_length=3)
+    transaction_currency: str | None = Field(default=None, min_length=3, max_length=3, pattern=r'^[A-Za-z]{3}$')
+    transaction_cost: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    historical_fx_rate: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=8)
+    fx_rate_date: date | None = None
+    fx_rate_source: str | None = Field(default=None, max_length=64)
     depreciation_method: str = Field(default='straight_line', pattern=r'^straight_line$')
     useful_life_months: int = Field(ge=1, le=1200)
-    residual_value: Decimal = Field(default=Decimal('0.00'), ge=0, max_digits=14, decimal_places=2)
+    residual_value: Decimal = Field(default=Decimal('0.00'), ge=0, max_digits=18, decimal_places=4)
     depreciation_start_date: date
+
+    @field_validator('currency', 'transaction_currency')
+    @classmethod
+    def normalize_currency_codes(cls, v: str | None) -> str | None:
+        return v.upper() if v is not None else None
 
     @model_validator(mode='after')
     def validate_residual_le_cost(self):
@@ -1690,12 +1758,22 @@ class AssetFinancialCreate(BaseModel):
 
 
 class AssetFinancialUpdate(BaseModel):
-    capitalised_cost: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    capitalised_cost: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
     currency: str | None = Field(default=None, min_length=3, max_length=3)
+    transaction_currency: str | None = Field(default=None, min_length=3, max_length=3, pattern=r'^[A-Za-z]{3}$')
+    transaction_cost: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    historical_fx_rate: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=8)
+    fx_rate_date: date | None = None
+    fx_rate_source: str | None = Field(default=None, max_length=64)
     depreciation_method: str | None = Field(default=None, pattern=r'^straight_line$')
     useful_life_months: int | None = Field(default=None, ge=1, le=1200)
-    residual_value: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    residual_value: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
     depreciation_start_date: date | None = None
+
+    @field_validator('currency', 'transaction_currency')
+    @classmethod
+    def normalize_currency_codes(cls, v: str | None) -> str | None:
+        return v.upper() if v is not None else None
 
     @model_validator(mode='after')
     def validate_residual_le_cost(self):
@@ -1707,16 +1785,22 @@ class AssetFinancialUpdate(BaseModel):
 
 class AssetFinancialAdjust(BaseModel):
     useful_life_months: int | None = Field(default=None, ge=1, le=1200)
-    residual_value: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
+    residual_value: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
     notes: str | None = None
 
 
 class AssetFinancialRead(Record):
     id: UUID
     company_id: UUID
+    book_id: UUID
     asset_id: UUID
     capitalised_cost: Decimal
     currency: str
+    transaction_currency: str | None = None
+    transaction_cost: Decimal | None = None
+    historical_fx_rate: Decimal | None = None
+    fx_rate_date: date | None = None
+    fx_rate_source: str | None = None
     depreciation_method: str
     useful_life_months: int
     residual_value: Decimal
@@ -1761,6 +1845,7 @@ class BatchDepreciationResult(BaseModel):
 class AssetDepreciationEntryRead(Record):
     id: UUID
     company_id: UUID
+    book_id: UUID
     asset_id: UUID
     period: str
     period_start_date: date
@@ -1778,18 +1863,30 @@ class AssetDisposalCreate(BaseModel):
     disposal_date: date
     disposal_reason: str = Field(min_length=1, max_length=32)
     disposal_method: str = Field(min_length=1, max_length=32)
-    sale_proceeds: Decimal = Field(default=Decimal('0.00'), ge=0, max_digits=14, decimal_places=2)
+    sale_proceeds: Decimal = Field(default=Decimal('0.00'), ge=0, max_digits=18, decimal_places=4)
+    transaction_currency: str | None = Field(default=None, min_length=3, max_length=3, pattern=r'^[A-Za-z]{3}$')
+    transaction_proceeds: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    disposal_fx_rate: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=8)
     notes: str | None = None
+
+    @field_validator('transaction_currency')
+    @classmethod
+    def normalize_tx_currency(cls, v: str | None) -> str | None:
+        return v.upper() if v is not None else None
 
 
 class AssetDisposalRead(Record):
     id: UUID
     company_id: UUID
+    book_id: UUID
     asset_id: UUID
     disposal_date: date
     disposal_reason: str
     disposal_method: str
     sale_proceeds: Decimal
+    transaction_currency: str | None = None
+    transaction_proceeds: Decimal | None = None
+    disposal_fx_rate: Decimal | None = None
     net_book_value_at_disposal: Decimal
     gain_loss: Decimal
     notes: str | None
@@ -1816,6 +1913,7 @@ class AccountingPeriodReopen(BaseModel):
 class AccountingPeriodRead(Record):
     id: UUID
     company_id: UUID
+    book_id: UUID
     fiscal_year_label: str
     period: str
     start_date: date
@@ -1835,7 +1933,7 @@ class AssetCategoryFinancialPolicyUpsert(BaseModel):
     depreciation_method: str = Field(default='straight_line', pattern=r'^(straight_line|wdv)$')
     useful_life_months: int = Field(default=36, ge=1, le=1200)
     residual_value_percent: Decimal = Field(default=Decimal('5.00'), ge=0, le=100, max_digits=5, decimal_places=2)
-    capitalization_threshold: Decimal = Field(default=Decimal('0.00'), ge=0, max_digits=14, decimal_places=2)
+    capitalization_threshold: Decimal = Field(default=Decimal('0.00'), ge=0, max_digits=18, decimal_places=4)
     wdv_annual_rate: Decimal | None = Field(default=None, gt=0, le=100, max_digits=7, decimal_places=4)
     asset_gl_code: str | None = Field(default=None, max_length=32)
     accum_depr_gl_code: str | None = Field(default=None, max_length=32)
@@ -1859,6 +1957,7 @@ class AssetCategoryFinancialPolicyUpsert(BaseModel):
 class AssetCategoryFinancialPolicyRead(Record):
     id: UUID
     company_id: UUID
+    book_id: UUID
     category_id: UUID
     is_fixed_asset_class: bool
     depreciation_method: str

@@ -327,9 +327,13 @@ def test_fa1_category_financial_policy_crud_boundaries_constraints_and_isolation
 
     # DB-level CHECK constraint check
     cat_b = client.post(f'/api/v1/companies/{cid1}/categories', json={'code': 'CAT-BAD', 'name': 'Bad'}).json()['id']
+    primary_book_1 = db_session.scalar(
+        select(models.AssetBook).where(models.AssetBook.company_id == UUID(cid1), models.AssetBook.is_primary.is_(True))
+    )
     db_session.add(
         models.AssetCategoryFinancialPolicy(
             company_id=UUID(cid1),
+            book_id=primary_book_1.id,
             category_id=UUID(cat_b),
             useful_life_months=0,
         )
@@ -790,6 +794,21 @@ def _pg16_seed_company_assets(session, suffix: str, asset_count: int = 2):
     )
     session.add_all([user, co])
     session.flush()
+    book = models.AssetBook(
+        company_id=co.id,
+        book_code='statutory',
+        name='Primary Statutory Book',
+        book_type='statutory',
+        accounting_framework='INDIAN_AS',
+        currency='INR',
+        fiscal_year_start_month=4,
+        proration_mode='full_month',
+        is_primary=True,
+        status='active',
+        effective_from=date(2026, 1, 1),
+    )
+    session.add(book)
+    session.flush()
     cat = models.AssetCategory(company_id=co.id, code=f'CAT-{suffix[:4]}', name='Servers')
     session.add(cat)
     session.flush()
@@ -807,6 +826,7 @@ def _pg16_seed_company_assets(session, suffix: str, asset_count: int = 2):
         session.flush()
         fin = models.AssetFinancial(
             company_id=co.id,
+            book_id=book.id,
             asset_id=a.id,
             capitalised_cost=Decimal('12000.00'),
             currency='INR',

@@ -1,9 +1,10 @@
 """Fixed Asset Financial Lifecycle Service.
 
-Canonical PostgreSQL Lock Order (aligned with Workstream C global lock hierarchy):
+Canonical 4-Tier PostgreSQL Lock Order (aligned with Workstream C & Stage 1 CP2):
+  Tier 0: AssetBook (FOR KEY SHARE for financial mutations/periods/policies; FOR UPDATE for book config)
   Tier 1: AccountingPeriod (FOR SHARE for posting/mutations; FOR UPDATE for close/reopen)
   Tier 2: Asset (ORDER BY Asset.id ASC, FOR NO KEY UPDATE — allows FK FOR KEY SHARE checks)
-  Tier 3: AssetFinancial (ORDER BY AssetFinancial.asset_id ASC, FOR UPDATE)
+  Tier 3: AssetFinancial (ORDER BY AssetFinancial.book_id ASC, AssetFinancial.asset_id ASC, FOR UPDATE)
 """
 
 import calendar
@@ -22,15 +23,20 @@ from app.models import (
     AccountingPeriod,
     Asset,
     AssetAssignment,
+    AssetBook,
     AssetCategory,
     AssetCategoryFinancialPolicy,
     AssetDepreciationEntry,
     AssetDisposal,
     AssetFinancial,
     Company,
+    CurrencyRegistry,
+    LocalizationPack,
     User,
 )
 from app.schemas import (
+    AssetBookCreate,
+    AssetBookUpdate,
     AssetCategoryFinancialPolicyUpsert,
     AssetDisposalCreate,
     AssetFinancialAdjust,
@@ -42,23 +48,186 @@ from app.schemas import (
 from app.services import get_scoped, record_history
 
 
-def assert_period_open(db: Session, company_id: UUID, period: str) -> AccountingPeriod | None:
-    """Enforce FA-1 accounting period existence & open-state guard.
+def resolve_company_book(
+    db: Session,
+    company_id: UUID,
+    book_id: UUID | None = None,
+    *,
+    require_active: bool = True,
+    lock_mode: str | None = None,
+) -> AssetBook:
+    """Resolve and optionally lock an AssetBook belonging to company_id (Tier 0).
 
-    Policy:
-    - If a matching AccountingPeriod row exists for (company_id, period), lock it with
-      FOR SHARE (concurrent open-period postings on disjoint assets proceed in parallel,
-      while close_accounting_period / reopen_accounting_period FOR UPDATE strictly serializes)
-      and reject with HTTP 409 if status == 'closed'.
-    - If no matching row exists:
-      * If the company has generated at least one AccountingPeriod, reject with HTTP 409.
-      * If the company has never generated any AccountingPeriod, preserve legacy behavior
-        and return None.
+    Transitional CP2 bridge (scheduled for removal in S1-CP4): when book_id is None,
+    resolves the company's single primary statutory book. When book_id is provided,
+    strictly enforces company ownership (404 on mismatch).
     """
+    if book_id is not None:
+        stmt = select(AssetBook).where(
+            AssetBook.company_id == company_id,
+            AssetBook.id == book_id,
+        )
+    else:
+        stmt = select(AssetBook).where(
+            AssetBook.company_id == company_id,
+            AssetBook.is_primary.is_(True),
+        )
+
+    if lock_mode == 'update':
+        stmt = stmt.with_for_update()
+    elif lock_mode == 'key_share':
+        stmt = stmt.with_for_update(read=True, key_share=True)
+    elif lock_mode == 'share':
+        stmt = stmt.with_for_update(read=True)
+
+    book = db.scalar(stmt)
+    if book is None:
+        if book_id is not None:
+            raise HTTPException(status_code=404, detail='Accounting book not found in this company')
+        raise HTTPException(status_code=404, detail='Primary accounting book not found for this company')
+    if require_active and book.status != 'active':
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Accounting book '{book.book_code}' is inactive",
+        )
+    return book
+
+
+def list_asset_books(
+    db: Session,
+    company_id: UUID,
+    *,
+    allowed_book_ids: frozenset[UUID] | None = None,
+    status_filter: str | None = None,
+) -> list[AssetBook]:
+    stmt = select(AssetBook).where(AssetBook.company_id == company_id)
+    if allowed_book_ids is not None:
+        if not allowed_book_ids:
+            return []
+        stmt = stmt.where(AssetBook.id.in_(allowed_book_ids))
+    if status_filter:
+        stmt = stmt.where(AssetBook.status == status_filter)
+    return list(db.scalars(stmt.order_by(AssetBook.is_primary.desc(), AssetBook.book_code.asc())).all())
+
+
+def create_asset_book(
+    db: Session,
+    company_id: UUID,
+    payload: AssetBookCreate,
+    user_id: UUID,
+) -> AssetBook:
+    currency = db.scalar(select(CurrencyRegistry).where(CurrencyRegistry.code == payload.currency))
+    if currency is None or not currency.is_active:
+        raise HTTPException(status_code=422, detail=f'Invalid or inactive currency: {payload.currency}')
+    if payload.localization_pack_code is not None:
+        pack = db.scalar(select(LocalizationPack).where(LocalizationPack.code == payload.localization_pack_code))
+        if pack is None or not pack.is_active:
+            raise HTTPException(
+                status_code=422,
+                detail=f'Invalid or inactive localization_pack_code: {payload.localization_pack_code}',
+            )
+
+    book = AssetBook(
+        id=uuid4(),
+        company_id=company_id,
+        book_code=payload.book_code.strip(),
+        name=payload.name.strip(),
+        book_type=payload.book_type,
+        accounting_framework=payload.accounting_framework,
+        currency=payload.currency,
+        fiscal_year_start_month=payload.fiscal_year_start_month,
+        proration_mode=payload.proration_mode,
+        localization_pack_code=payload.localization_pack_code,
+        is_primary=payload.is_primary,
+        status='active',
+        effective_from=payload.effective_from,
+        effective_to=payload.effective_to,
+    )
+    db.add(book)
+    record_security_event(
+        db,
+        action='asset_book.created',
+        entity_type='AssetBook',
+        entity_id=str(book.id),
+        actor_id=user_id,
+        company_id=company_id,
+        changes={
+            'book_code': book.book_code,
+            'book_type': book.book_type,
+            'currency': book.currency,
+            'accounting_framework': book.accounting_framework,
+            'is_primary': book.is_primary,
+        },
+    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Asset book code already exists or company already has a primary book',
+        ) from exc
+    db.refresh(book)
+    return book
+
+
+def update_asset_book(
+    db: Session,
+    company_id: UUID,
+    book_id: UUID,
+    payload: AssetBookUpdate,
+    user_id: UUID,
+) -> AssetBook:
+    # Tier 0 lock: FOR UPDATE on book config mutation
+    book = resolve_company_book(db, company_id, book_id, require_active=False, lock_mode='update')
+    updates = payload.model_dump(exclude_unset=True)
+    if updates.get('status') == 'inactive' and book.is_primary:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Primary statutory book cannot be deactivated',
+        )
+    if 'effective_to' in updates and updates['effective_to'] is not None:
+        if updates['effective_to'] < book.effective_from:
+            raise HTTPException(status_code=422, detail='effective_to cannot precede effective_from')
+
+    before = {k: str(getattr(book, k)) for k in updates}
+    for key, val in updates.items():
+        if val is not None or key == 'effective_to':
+            setattr(book, key, val)
+    after = {k: str(getattr(book, k)) for k in updates}
+    record_security_event(
+        db,
+        action='asset_book.updated',
+        entity_type='AssetBook',
+        entity_id=str(book.id),
+        actor_id=user_id,
+        company_id=company_id,
+        changes={'before': before, 'after': after},
+    )
+    db.commit()
+    db.refresh(book)
+    return book
+
+
+def assert_period_open(
+    db: Session,
+    company_id: UUID,
+    period: str,
+    *,
+    book_id: UUID | None = None,
+) -> AccountingPeriod | None:
+    """Enforce book-scoped accounting period existence & open-state guard (Tier 1).
+
+    Caller MUST hold Tier 0 AssetBook lock (or provide book_id after locking AssetBook).
+    """
+    resolved_book_id = book_id if book_id is not None else resolve_company_book(
+        db, company_id, None, lock_mode='key_share'
+    ).id
     period_row = db.scalar(
         select(AccountingPeriod)
         .where(
             AccountingPeriod.company_id == company_id,
+            AccountingPeriod.book_id == resolved_book_id,
             AccountingPeriod.period == period,
         )
         .with_for_update(read=True)
@@ -73,7 +242,10 @@ def assert_period_open(db: Session, company_id: UUID, period: str) -> Accounting
 
     any_period = db.scalar(
         select(AccountingPeriod.id)
-        .where(AccountingPeriod.company_id == company_id)
+        .where(
+            AccountingPeriod.company_id == company_id,
+            AccountingPeriod.book_id == resolved_book_id,
+        )
         .limit(1)
     )
     if any_period is not None:
@@ -89,8 +261,12 @@ def generate_fiscal_year_periods(
     company_id: UUID,
     fiscal_year_start_year: int,
     user_id: UUID,
+    *,
+    book_id: UUID | None = None,
 ) -> list[AccountingPeriod]:
-    """Generate 12 contiguous monthly AccountingPeriod rows for a company's fiscal year."""
+    """Generate 12 contiguous monthly AccountingPeriod rows for a book's fiscal year."""
+    # Tier 0: AssetBook (FOR UPDATE to serialize concurrent FY generation on the same book)
+    book = resolve_company_book(db, company_id, book_id, lock_mode='update')
     company = db.scalar(
         select(Company)
         .where(Company.id == company_id)
@@ -99,7 +275,8 @@ def generate_fiscal_year_periods(
     if company is None:
         raise HTTPException(status_code=404, detail='Company not found')
 
-    start_month = company.fiscal_year_start_month
+    # For primary book, honor company.fiscal_year_start_month if updated via legacy settings endpoint
+    start_month = company.fiscal_year_start_month if book.is_primary else book.fiscal_year_start_month
     if start_month == 1:
         fy_label = f'FY{fiscal_year_start_year}'
     else:
@@ -117,6 +294,7 @@ def generate_fiscal_year_periods(
     existing = db.scalars(
         select(AccountingPeriod.period).where(
             AccountingPeriod.company_id == company_id,
+            AccountingPeriod.book_id == book.id,
             AccountingPeriod.period.in_(planned_keys),
         )
     ).all()
@@ -130,6 +308,7 @@ def generate_fiscal_year_periods(
     for period_key, start_dt, end_dt in planned:
         row = AccountingPeriod(
             company_id=company_id,
+            book_id=book.id,
             fiscal_year_label=fy_label,
             period=period_key,
             start_date=start_dt,
@@ -147,6 +326,7 @@ def generate_fiscal_year_periods(
         actor_id=user_id,
         company_id=company_id,
         changes={
+            'book_id': str(book.id),
             'fiscal_year_label': fy_label,
             'start_month': start_month,
             'periods': planned_keys,
@@ -172,8 +352,14 @@ def list_accounting_periods(
     company_id: UUID,
     fiscal_year_label: str | None = None,
     status_filter: str | None = None,
+    *,
+    book_id: UUID | None = None,
 ) -> list[AccountingPeriod]:
-    stmt = select(AccountingPeriod).where(AccountingPeriod.company_id == company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    stmt = select(AccountingPeriod).where(
+        AccountingPeriod.company_id == company_id,
+        AccountingPeriod.book_id == book.id,
+    )
     if fiscal_year_label:
         stmt = stmt.where(AccountingPeriod.fiscal_year_label == fiscal_year_label)
     if status_filter:
@@ -186,11 +372,28 @@ def close_accounting_period(
     company_id: UUID,
     period_id: UUID,
     user_id: UUID,
+    *,
+    book_id: UUID | None = None,
 ) -> AccountingPeriod:
+    # Tier 0: AssetBook (FOR KEY SHARE) before Tier 1: AccountingPeriod (FOR UPDATE)
+    if book_id is not None:
+        book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+    else:
+        target_book_id = db.scalar(
+            select(AccountingPeriod.book_id).where(
+                AccountingPeriod.company_id == company_id,
+                AccountingPeriod.id == period_id,
+            )
+        )
+        if target_book_id is None:
+            raise HTTPException(status_code=404, detail='Accounting period not found')
+        book = resolve_company_book(db, company_id, target_book_id, lock_mode='key_share')
+
     period_row = db.scalar(
         select(AccountingPeriod)
         .where(
             AccountingPeriod.company_id == company_id,
+            AccountingPeriod.book_id == book.id,
             AccountingPeriod.id == period_id,
         )
         .with_for_update()
@@ -215,6 +418,7 @@ def close_accounting_period(
         actor_id=user_id,
         company_id=company_id,
         changes={
+            'book_id': str(book.id),
             'period': period_row.period,
             'fiscal_year_label': period_row.fiscal_year_label,
             'status': 'closed',
@@ -231,6 +435,8 @@ def reopen_accounting_period(
     period_id: UUID,
     reason: str,
     user_id: UUID,
+    *,
+    book_id: UUID | None = None,
 ) -> AccountingPeriod:
     cleaned_reason = (reason or '').strip()
     if not cleaned_reason:
@@ -239,10 +445,25 @@ def reopen_accounting_period(
             detail='Reopen reason must not be blank',
         )
 
+    # Tier 0: AssetBook (FOR KEY SHARE) before Tier 1: AccountingPeriod (FOR UPDATE)
+    if book_id is not None:
+        book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+    else:
+        target_book_id = db.scalar(
+            select(AccountingPeriod.book_id).where(
+                AccountingPeriod.company_id == company_id,
+                AccountingPeriod.id == period_id,
+            )
+        )
+        if target_book_id is None:
+            raise HTTPException(status_code=404, detail='Accounting period not found')
+        book = resolve_company_book(db, company_id, target_book_id, lock_mode='key_share')
+
     period_row = db.scalar(
         select(AccountingPeriod)
         .where(
             AccountingPeriod.company_id == company_id,
+            AccountingPeriod.book_id == book.id,
             AccountingPeriod.id == period_id,
         )
         .with_for_update()
@@ -268,6 +489,7 @@ def reopen_accounting_period(
         actor_id=user_id,
         company_id=company_id,
         changes={
+            'book_id': str(book.id),
             'period': period_row.period,
             'fiscal_year_label': period_row.fiscal_year_label,
             'status': 'open',
@@ -282,11 +504,17 @@ def reopen_accounting_period(
 def list_category_financial_policies(
     db: Session,
     company_id: UUID,
+    *,
+    book_id: UUID | None = None,
 ) -> list[AssetCategoryFinancialPolicy]:
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
     return list(
         db.scalars(
             select(AssetCategoryFinancialPolicy)
-            .where(AssetCategoryFinancialPolicy.company_id == company_id)
+            .where(
+                AssetCategoryFinancialPolicy.company_id == company_id,
+                AssetCategoryFinancialPolicy.book_id == book.id,
+            )
             .order_by(AssetCategoryFinancialPolicy.category_id.asc())
         ).all()
     )
@@ -296,12 +524,15 @@ def get_category_financial_policy(
     db: Session,
     company_id: UUID,
     category_id: UUID,
+    *,
+    book_id: UUID | None = None,
 ) -> AssetCategoryFinancialPolicy:
-    # Ensure category belongs to company (prevents cross-company probing)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
     get_scoped(db, AssetCategory, company_id, category_id, 'AssetCategory')
     policy = db.scalar(
         select(AssetCategoryFinancialPolicy).where(
             AssetCategoryFinancialPolicy.company_id == company_id,
+            AssetCategoryFinancialPolicy.book_id == book.id,
             AssetCategoryFinancialPolicy.category_id == category_id,
         )
     )
@@ -316,8 +547,13 @@ def upsert_category_financial_policy(
     category_id: UUID,
     payload: AssetCategoryFinancialPolicyUpsert,
     user_id: UUID,
+    *,
+    book_id: UUID | None = None,
 ) -> AssetCategoryFinancialPolicy:
-    # Lock category FOR NO KEY UPDATE to serialize concurrent policy upserts for the same category
+    # Tier 0: AssetBook (FOR KEY SHARE)
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+
+    # Lock category FOR NO KEY UPDATE to serialize concurrent policy upserts for the same (book, category)
     category = db.scalar(
         select(AssetCategory)
         .where(
@@ -333,6 +569,7 @@ def upsert_category_financial_policy(
         select(AssetCategoryFinancialPolicy)
         .where(
             AssetCategoryFinancialPolicy.company_id == company_id,
+            AssetCategoryFinancialPolicy.book_id == book.id,
             AssetCategoryFinancialPolicy.category_id == category_id,
         )
         .with_for_update()
@@ -344,6 +581,7 @@ def upsert_category_financial_policy(
         policy = AssetCategoryFinancialPolicy(
             id=uuid4(),
             company_id=company_id,
+            book_id=book.id,
             category_id=category_id,
         )
         db.add(policy)
@@ -382,7 +620,6 @@ def upsert_category_financial_policy(
         'depr_expense_gl_code': policy.depr_expense_gl_code,
     }
 
-    # Note: Do NOT call db.flush() before db.commit() so audit_unit_of_work captures ORM diffs too.
     record_security_event(
         db,
         action='category_financial_policy_created' if created else 'category_financial_policy_updated',
@@ -391,6 +628,7 @@ def upsert_category_financial_policy(
         actor_id=user_id,
         company_id=company_id,
         changes={
+            'book_id': str(book.id),
             'category_id': str(category_id),
             'before': before_snapshot,
             'after': after_snapshot,
@@ -431,12 +669,15 @@ def get_or_create_financial(
     asset: Asset,
     defaults: AssetFinancialCreate | None = None,
     *,
+    book_id: UUID | None = None,
     flush: bool = True,
 ) -> AssetFinancial:
-    """Retrieves existing financial profile or creates a default one derived from asset / procurement data."""
+    """Retrieves existing book-scoped financial profile or creates a default one."""
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
     financial = db.scalar(
         select(AssetFinancial).where(
             AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
             AssetFinancial.asset_id == asset.id,
         )
     )
@@ -446,26 +687,47 @@ def get_or_create_financial(
     if defaults is not None:
         cost = defaults.capitalised_cost
         currency = defaults.currency
+        tx_currency = defaults.transaction_currency
+        tx_cost = defaults.transaction_cost
+        hist_fx = defaults.historical_fx_rate
+        fx_date = defaults.fx_rate_date
+        fx_source = defaults.fx_rate_source
         method = defaults.depreciation_method
         useful_life = defaults.useful_life_months
         residual = defaults.residual_value
         start_date = defaults.depreciation_start_date
     else:
         cost = Decimal(str(asset.acquisition_cost)) if asset.acquisition_cost is not None else Decimal('0.00')
-        currency = 'INR'
+        currency = book.currency
+        tx_currency = None
+        tx_cost = None
+        hist_fx = None
+        fx_date = None
+        fx_source = None
         method = 'straight_line'
-        useful_life = 36  # Default 36 months (3 years)
+        useful_life = 36
         residual = Decimal('0.00')
         start_date = asset.acquisition_date or date.today()
+
+    if tx_currency is not None:
+        cur_row = db.scalar(select(CurrencyRegistry).where(CurrencyRegistry.code == tx_currency))
+        if cur_row is None or not cur_row.is_active:
+            raise HTTPException(status_code=422, detail=f'Invalid or inactive transaction_currency: {tx_currency}')
 
     financial_status = 'disposed' if asset.status == 'disposed' else ('fully_depreciated' if cost <= residual else 'active')
 
     financial = AssetFinancial(
         id=uuid4(),
         company_id=company_id,
+        book_id=book.id,
         asset_id=asset.id,
         capitalised_cost=cost,
         currency=currency,
+        transaction_currency=tx_currency,
+        transaction_cost=tx_cost,
+        historical_fx_rate=hist_fx,
+        fx_rate_date=fx_date,
+        fx_rate_source=fx_source,
         depreciation_method=method,
         useful_life_months=useful_life,
         residual_value=residual,
@@ -492,12 +754,16 @@ def calculate_depreciation_schedule(
     db: Session,
     company_id: UUID,
     asset_id: UUID,
+    *,
+    book_id: UUID | None = None,
 ) -> list[DepreciationScheduleItem]:
     """Generates the straight-line monthly depreciation schedule (posted and projected entries)."""
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
     get_scoped(db, Asset, company_id, asset_id, 'Asset')
     financial = db.scalar(
         select(AssetFinancial).where(
             AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
             AssetFinancial.asset_id == asset_id,
         )
     )
@@ -511,6 +777,7 @@ def calculate_depreciation_schedule(
             select(AssetDepreciationEntry)
             .where(
                 AssetDepreciationEntry.company_id == company_id,
+                AssetDepreciationEntry.book_id == book.id,
                 AssetDepreciationEntry.asset_id == asset_id,
             )
             .order_by(AssetDepreciationEntry.period.asc())
@@ -616,9 +883,10 @@ def post_single_depreciation(
     period: str,
     user_id: UUID,
     notes: str | None = None,
+    *,
+    book_id: UUID | None = None,
 ) -> AssetDepreciationEntry:
-    """Authoritative service for posting depreciation on a single asset."""
-    # Parse and validate period format
+    """Authoritative service for posting depreciation on a single asset in a specific book."""
     try:
         parts = period.split('-')
         year = int(parts[0])
@@ -632,8 +900,11 @@ def post_single_depreciation(
     period_start = date(year, month, 1)
     period_end = date(year, month, days_in_month)
 
-    # Tier 1: AccountingPeriod (FOR NO KEY UPDATE)
-    assert_period_open(db, company_id, period)
+    # Tier 0: AssetBook (FOR KEY SHARE)
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+
+    # Tier 1: AccountingPeriod (FOR SHARE)
+    assert_period_open(db, company_id, period, book_id=book.id)
 
     # Tier 2: Asset (FOR NO KEY UPDATE — compatible with FK FOR KEY SHARE)
     asset = db.scalar(
@@ -649,11 +920,15 @@ def post_single_depreciation(
     # Tier 3: AssetFinancial (FOR UPDATE)
     financial = db.scalar(
         select(AssetFinancial)
-        .where(AssetFinancial.company_id == company_id, AssetFinancial.asset_id == asset_id)
+        .where(
+            AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
+            AssetFinancial.asset_id == asset_id,
+        )
         .with_for_update()
     )
     if financial is None:
-        financial = get_or_create_financial(db, company_id, asset)
+        financial = get_or_create_financial(db, company_id, asset, book_id=book.id)
         db.flush()
 
     # Boundary check 1: Period cannot be earlier than start date
@@ -664,10 +939,11 @@ def post_single_depreciation(
             detail=f'Cannot post depreciation for period {period} prior to depreciation start date {financial.depreciation_start_date}',
         )
 
-    # Boundary check 2: Disposal cutoff (FIN-04: disposed assets cannot receive depreciation in disposal or subsequent periods)
+    # Boundary check 2: Disposal cutoff (FIN-04)
     disposal = db.scalar(
         select(AssetDisposal).where(
             AssetDisposal.company_id == company_id,
+            AssetDisposal.book_id == book.id,
             AssetDisposal.asset_id == asset_id,
         )
     )
@@ -688,10 +964,11 @@ def post_single_depreciation(
             detail='Cannot post depreciation for a disposed asset',
         )
 
-    # Boundary check 3: Duplicate posting prevention
+    # Boundary check 3: Duplicate posting prevention (per book)
     existing = db.scalar(
         select(AssetDepreciationEntry.id).where(
             AssetDepreciationEntry.company_id == company_id,
+            AssetDepreciationEntry.book_id == book.id,
             AssetDepreciationEntry.asset_id == asset_id,
             AssetDepreciationEntry.period == period,
         )
@@ -718,6 +995,7 @@ def post_single_depreciation(
     posted_count = db.scalar(
         select(func.count(AssetDepreciationEntry.id)).where(
             AssetDepreciationEntry.company_id == company_id,
+            AssetDepreciationEntry.book_id == book.id,
             AssetDepreciationEntry.asset_id == asset_id,
         )
     ) or 0
@@ -731,6 +1009,7 @@ def post_single_depreciation(
 
     entry = AssetDepreciationEntry(
         company_id=company_id,
+        book_id=book.id,
         asset_id=asset_id,
         period=period,
         period_start_date=period_start,
@@ -757,6 +1036,7 @@ def post_single_depreciation(
         actor_id=user_id,
         company_id=company_id,
         changes={
+            'book_id': str(book.id),
             'asset_id': str(asset_id),
             'asset_number': asset.asset_number,
             'period': period,
@@ -785,10 +1065,16 @@ def post_batch_depreciation(
     user_id: UUID,
     notes: str | None = None,
     allowed_site_ids: set[UUID] | None = None,
+    *,
+    book_id: UUID | None = None,
 ) -> BatchDepreciationResult:
     """Authoritative service for posting batch monthly depreciation with transaction atomicity.
 
-    Lock order: AccountingPeriod (FOR NO KEY UPDATE) -> Asset (id ASC, FOR NO KEY UPDATE) -> AssetFinancial (asset_id ASC, FOR UPDATE).
+    Lock order:
+      Tier 0: AssetBook (FOR KEY SHARE)
+      Tier 1: AccountingPeriod (FOR SHARE)
+      Tier 2: Asset (id ASC, FOR NO KEY UPDATE)
+      Tier 3: AssetFinancial (book_id ASC, asset_id ASC, FOR UPDATE)
     """
     try:
         parts = period.split('-')
@@ -803,8 +1089,11 @@ def post_batch_depreciation(
     period_start = date(year, month, 1)
     period_end = date(year, month, days_in_month)
 
-    # Tier 1: AccountingPeriod (FOR NO KEY UPDATE)
-    assert_period_open(db, company_id, period)
+    # Tier 0: AssetBook (FOR KEY SHARE)
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+
+    # Tier 1: AccountingPeriod (FOR SHARE)
+    assert_period_open(db, company_id, period, book_id=book.id)
 
     # Identify candidate asset IDs in deterministic ascending Asset.id order (respecting site scope)
     asset_id_stmt = (
@@ -815,6 +1104,7 @@ def post_batch_depreciation(
         )
         .where(
             AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
             AssetFinancial.financial_status == 'active',
         )
         .order_by(AssetFinancial.asset_id.asc())
@@ -842,16 +1132,17 @@ def post_batch_depreciation(
                 .with_for_update(key_share=True)
             ).all()
         }
-        # Tier 3: Lock AssetFinancial rows SECOND in ascending asset_id order (FOR UPDATE)
+        # Tier 3: Lock AssetFinancial rows SECOND in ascending (book_id, asset_id) order (FOR UPDATE)
         candidates = list(
             db.scalars(
                 select(AssetFinancial)
                 .where(
                     AssetFinancial.company_id == company_id,
+                    AssetFinancial.book_id == book.id,
                     AssetFinancial.asset_id.in_(list(locked_assets.keys())),
                     AssetFinancial.financial_status == 'active',
                 )
-                .order_by(AssetFinancial.asset_id.asc())
+                .order_by(AssetFinancial.book_id.asc(), AssetFinancial.asset_id.asc())
                 .with_for_update()
             ).all()
         )
@@ -903,6 +1194,7 @@ def post_batch_depreciation(
         disposal = db.scalar(
             select(AssetDisposal).where(
                 AssetDisposal.company_id == company_id,
+                AssetDisposal.book_id == book.id,
                 AssetDisposal.asset_id == fin.asset_id,
             )
         )
@@ -920,6 +1212,7 @@ def post_batch_depreciation(
         already_posted = db.scalar(
             select(AssetDepreciationEntry.id).where(
                 AssetDepreciationEntry.company_id == company_id,
+                AssetDepreciationEntry.book_id == book.id,
                 AssetDepreciationEntry.asset_id == fin.asset_id,
                 AssetDepreciationEntry.period == period,
             )
@@ -946,6 +1239,7 @@ def post_batch_depreciation(
         posted_entries_count = db.scalar(
             select(func.count(AssetDepreciationEntry.id)).where(
                 AssetDepreciationEntry.company_id == company_id,
+                AssetDepreciationEntry.book_id == book.id,
                 AssetDepreciationEntry.asset_id == fin.asset_id,
             )
         ) or 0
@@ -962,6 +1256,7 @@ def post_batch_depreciation(
 
         entry = AssetDepreciationEntry(
             company_id=company_id,
+            book_id=book.id,
             asset_id=fin.asset_id,
             period=period,
             period_start_date=period_start,
@@ -993,6 +1288,7 @@ def post_batch_depreciation(
         actor_id=user_id,
         company_id=company_id,
         changes={
+            'book_id': str(book.id),
             'period': period,
             'posted_count': posted_count,
             'skipped_count': skipped_count,
@@ -1023,11 +1319,16 @@ def dispose_asset(
     asset_id: UUID,
     payload: AssetDisposalCreate,
     user_id: UUID,
+    *,
+    book_id: UUID | None = None,
 ) -> AssetDisposal:
     """Authoritative asset retirement/disposal workflow with cutoff enforcement and gain/loss calculation."""
-    # Tier 1: AccountingPeriod (FOR NO KEY UPDATE)
+    # Tier 0: AssetBook (FOR KEY SHARE)
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+
+    # Tier 1: AccountingPeriod (FOR SHARE)
     disposal_cutoff_period = payload.disposal_date.strftime('%Y-%m')
-    assert_period_open(db, company_id, disposal_cutoff_period)
+    assert_period_open(db, company_id, disposal_cutoff_period, book_id=book.id)
 
     # Tier 2: Asset (FOR NO KEY UPDATE — compatible with FK FOR KEY SHARE checks)
     asset = db.scalar(
@@ -1056,20 +1357,33 @@ def dispose_asset(
             detail='The asset has an active assignment. Return the asset before disposing.',
         )
 
+    if payload.transaction_currency is not None:
+        cur_row = db.scalar(select(CurrencyRegistry).where(CurrencyRegistry.code == payload.transaction_currency))
+        if cur_row is None or not cur_row.is_active:
+            raise HTTPException(
+                status_code=422,
+                detail=f'Invalid or inactive transaction_currency: {payload.transaction_currency}',
+            )
+
     # Tier 3: AssetFinancial (FOR UPDATE)
     financial = db.scalar(
         select(AssetFinancial)
-        .where(AssetFinancial.company_id == company_id, AssetFinancial.asset_id == asset_id)
+        .where(
+            AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
+            AssetFinancial.asset_id == asset_id,
+        )
         .with_for_update()
     )
     if financial is None:
-        financial = get_or_create_financial(db, company_id, asset)
+        financial = get_or_create_financial(db, company_id, asset, book_id=book.id)
         db.flush()
 
-    # Disposal cutoff validation:
+    # Disposal cutoff validation (per book):
     future_posted = db.scalar(
         select(AssetDepreciationEntry.period).where(
             AssetDepreciationEntry.company_id == company_id,
+            AssetDepreciationEntry.book_id == book.id,
             AssetDepreciationEntry.asset_id == asset_id,
             AssetDepreciationEntry.period > disposal_cutoff_period,
         )
@@ -1085,11 +1399,15 @@ def dispose_asset(
 
     disposal = AssetDisposal(
         company_id=company_id,
+        book_id=book.id,
         asset_id=asset_id,
         disposal_date=payload.disposal_date,
         disposal_reason=payload.disposal_reason,
         disposal_method=payload.disposal_method,
         sale_proceeds=payload.sale_proceeds,
+        transaction_currency=payload.transaction_currency,
+        transaction_proceeds=payload.transaction_proceeds,
+        disposal_fx_rate=payload.disposal_fx_rate,
         net_book_value_at_disposal=nbv_at_disposal,
         gain_loss=gain_loss,
         notes=payload.notes,
@@ -1111,6 +1429,7 @@ def dispose_asset(
         actor_id=user_id,
         company_id=company_id,
         changes={
+            'book_id': str(book.id),
             'asset_id': str(asset_id),
             'asset_number': asset.asset_number,
             'disposal_date': payload.disposal_date.isoformat(),
@@ -1133,8 +1452,13 @@ def update_financial_profile(
     asset_id: UUID,
     payload: AssetFinancialUpdate,
     user_id: UUID,
+    *,
+    book_id: UUID | None = None,
 ) -> AssetFinancial:
-    """Updates financial profile, enforcing historical integrity if depreciation was already posted."""
+    """Updates book-scoped financial profile, enforcing historical integrity if depreciation was already posted."""
+    # Tier 0: AssetBook (FOR KEY SHARE)
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+
     # Tier 2: Asset (FOR NO KEY UPDATE) before Tier 3: AssetFinancial (FOR UPDATE)
     asset = db.scalar(
         select(Asset)
@@ -1150,11 +1474,15 @@ def update_financial_profile(
         )
     financial = db.scalar(
         select(AssetFinancial)
-        .where(AssetFinancial.company_id == company_id, AssetFinancial.asset_id == asset_id)
+        .where(
+            AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
+            AssetFinancial.asset_id == asset_id,
+        )
         .with_for_update()
     )
     if financial is None:
-        financial = get_or_create_financial(db, company_id, asset)
+        financial = get_or_create_financial(db, company_id, asset, book_id=book.id)
         db.flush()
     if financial.financial_status == 'disposed':
         raise HTTPException(
@@ -1165,19 +1493,27 @@ def update_financial_profile(
     posted_count = db.scalar(
         select(func.count(AssetDepreciationEntry.id)).where(
             AssetDepreciationEntry.company_id == company_id,
+            AssetDepreciationEntry.book_id == book.id,
             AssetDepreciationEntry.asset_id == asset_id,
         )
     ) or 0
 
     updates = payload.model_dump(exclude_unset=True)
+    if 'transaction_currency' in updates and updates['transaction_currency'] is not None:
+        cur_row = db.scalar(select(CurrencyRegistry).where(CurrencyRegistry.code == updates['transaction_currency']))
+        if cur_row is None or not cur_row.is_active:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid or inactive transaction_currency: {updates['transaction_currency']}",
+            )
     if 'depreciation_method' in updates and updates['depreciation_method'] is not None:
         _assert_supported_depreciation_method(updates['depreciation_method'])
 
     if posted_count > 0:
-        # Cannot modify core calculation parameters directly once depreciation has been posted
         disallowed_fields = {
             'capitalised_cost', 'useful_life_months', 'residual_value',
             'depreciation_start_date', 'currency', 'depreciation_method',
+            'transaction_currency', 'transaction_cost', 'historical_fx_rate',
         }
         attempted = [k for k in updates if k in disallowed_fields and updates[k] != getattr(financial, k)]
         if attempted:
@@ -1213,10 +1549,15 @@ def adjust_financial_profile(
     asset_id: UUID,
     payload: AssetFinancialAdjust,
     user_id: UUID,
+    *,
+    book_id: UUID | None = None,
 ) -> AssetFinancial:
     """Prospective adjustment of useful life or residual value without rewriting historical posted entries."""
+    # Tier 0: AssetBook (FOR KEY SHARE)
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+
     # Tier 1: AccountingPeriod (block prospective estimate adjustments when current UTC period is closed)
-    assert_period_open(db, company_id, datetime.now(timezone.utc).date().strftime('%Y-%m'))
+    assert_period_open(db, company_id, datetime.now(timezone.utc).date().strftime('%Y-%m'), book_id=book.id)
 
     # Tier 2: Asset (FOR NO KEY UPDATE) before Tier 3: AssetFinancial (FOR UPDATE)
     asset = db.scalar(
@@ -1233,7 +1574,11 @@ def adjust_financial_profile(
         )
     financial = db.scalar(
         select(AssetFinancial)
-        .where(AssetFinancial.company_id == company_id, AssetFinancial.asset_id == asset_id)
+        .where(
+            AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
+            AssetFinancial.asset_id == asset_id,
+        )
         .with_for_update()
     )
     if financial is None:
@@ -1244,6 +1589,7 @@ def adjust_financial_profile(
     posted_count = db.scalar(
         select(func.count(AssetDepreciationEntry.id)).where(
             AssetDepreciationEntry.company_id == company_id,
+            AssetDepreciationEntry.book_id == book.id,
             AssetDepreciationEntry.asset_id == asset_id,
         )
     ) or 0
@@ -1308,6 +1654,7 @@ def adjust_financial_profile(
         actor_id=user_id,
         company_id=company_id,
         changes={
+            'book_id': str(book.id),
             'asset_id': str(asset_id),
             'notes': payload.notes,
             **changes,

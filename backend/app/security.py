@@ -15,10 +15,12 @@ from app.audit import record_security_event
 from app.database import get_db
 from app.models import (
     Asset,
+    AssetBook,
     AssetTransfer,
     AuthSession,
     Company,
     CompanyMembership,
+    CompanyMembershipBookScope,
     CompanyMembershipScope,
     Location,
     Permission,
@@ -323,6 +325,76 @@ def assert_sites_in_scope(
                 entity_id=entity_id,
             )
     return allowed_sites
+
+
+def get_actor_book_scope(db: Session, user_id: UUID, company_id: UUID) -> frozenset[UUID] | None:
+    """Return the server-side authorised AssetBook IDs for user_id in company_id.
+
+    Returns None when the actor has unrestricted access to all books in the company
+    (system administrator or active company membership with no active book restrictions).
+    """
+    if _has_system_permission(db, user_id, 'system.companies.manage'):
+        return None
+    membership_id = db.scalar(
+        select(CompanyMembership.id).where(
+            CompanyMembership.user_id == user_id,
+            CompanyMembership.company_id == company_id,
+            CompanyMembership.status == 'active',
+        )
+    )
+    if membership_id is None:
+        return frozenset()
+    scope_rows = list(
+        db.execute(
+            select(
+                CompanyMembershipBookScope.book_id,
+                CompanyMembershipBookScope.is_active,
+            ).where(
+                CompanyMembershipBookScope.company_id == company_id,
+                CompanyMembershipBookScope.membership_id == membership_id,
+            )
+        ).all()
+    )
+    # Fail-closed: None (unrestricted) ONLY when zero book scope rows exist;
+    # if scope rows exist but all are inactive, return empty frozenset (deny all).
+    if not scope_rows:
+        return None
+    return frozenset(row.book_id for row in scope_rows if row.is_active)
+
+
+def assert_book_in_scope(
+    db: Session,
+    user_id: UUID,
+    company_id: UUID,
+    book_id: UUID,
+    *,
+    entity_type: str = 'AssetBook',
+    entity_id: str | None = None,
+) -> frozenset[UUID] | None:
+    """Enforce book-level access restrictions server-side."""
+    allowed_books = get_actor_book_scope(db, user_id, company_id)
+    if allowed_books is None:
+        return None
+    if book_id not in allowed_books:
+        record_security_event(
+            db,
+            action='authz.book_scope.denied',
+            entity_type=entity_type,
+            entity_id=entity_id or str(book_id),
+            actor_id=user_id,
+            company_id=company_id,
+            outcome='denied',
+            changes={
+                'requested_book_id': str(book_id),
+                'allowed_book_ids': sorted(str(bid) for bid in allowed_books),
+            },
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Access restricted to authorised accounting book scope',
+        )
+    return allowed_books
 
 
 def apply_site_id_scope(stmt, column, allowed_site_ids: frozenset[UUID] | None):

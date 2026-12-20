@@ -264,6 +264,7 @@ def sync_company_alerts(
         posted_count = db.scalar(
             select(func.count(AssetDepreciationEntry.id)).where(
                 AssetDepreciationEntry.company_id == company_id,
+                AssetDepreciationEntry.book_id == fin.book_id,
                 AssetDepreciationEntry.asset_id == fin.asset_id,
             )
         ) or 0

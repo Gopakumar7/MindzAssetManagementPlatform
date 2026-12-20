@@ -7,6 +7,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.database import get_db
+from app.finance_service import resolve_company_book
 from app.models import (
     Asset,
     AssetAssignment,
@@ -58,6 +59,7 @@ from app.security import (
     CurrentActor,
     apply_asset_site_scope,
     apply_campaign_site_scope,
+    assert_book_in_scope,
     apply_site_id_scope,
     assert_site_in_scope,
     current_actor,
@@ -1086,11 +1088,14 @@ def get_asset_depreciation_report(
     site_id: UUID | None = Query(None),
     location_id: UUID | None = Query(None),
     financial_status: str | None = Query(None),
+    book_id: UUID | None = Query(None),
     format: str | None = Query(None),
     actor: CurrentActor = Depends(require_permission('finance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
     allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
     if site_id is not None:
         assert_site_in_scope(db, actor.user.id, company_id, site_id, entity_type='Site')
@@ -1102,7 +1107,12 @@ def get_asset_depreciation_report(
             Site.name.label('site_name'),
             Location.name.label('location_name'),
         )
-        .join(AssetFinancial, (AssetFinancial.company_id == Asset.company_id) & (AssetFinancial.asset_id == Asset.id))
+        .join(
+            AssetFinancial,
+            (AssetFinancial.company_id == Asset.company_id)
+            & (AssetFinancial.asset_id == Asset.id)
+            & (AssetFinancial.book_id == book.id),
+        )
         .join(AssetCategory, (AssetCategory.company_id == Asset.company_id) & (AssetCategory.id == Asset.category_id))
         .outerjoin(Site, (Site.company_id == Asset.company_id) & (Site.id == Asset.site_id))
         .outerjoin(Location, (Location.company_id == Asset.company_id) & (Location.id == Asset.location_id))
@@ -1181,11 +1191,14 @@ def get_asset_disposals_report(
     end_date: date | None = Query(None),
     disposal_reason: str | None = Query(None),
     disposal_method: str | None = Query(None),
+    book_id: UUID | None = Query(None),
     format: str | None = Query(None),
     actor: CurrentActor = Depends(require_permission('finance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetDisposal')
     allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
     query = apply_asset_site_scope(
         select(
@@ -1200,7 +1213,10 @@ def get_asset_disposals_report(
         .join(Asset, (Asset.company_id == AssetDisposal.company_id) & (Asset.id == AssetDisposal.asset_id))
         .join(AssetCategory, (AssetCategory.company_id == Asset.company_id) & (AssetCategory.id == Asset.category_id))
         .outerjoin(User, User.id == AssetDisposal.disposed_by_id)
-        .where(AssetDisposal.company_id == company_id),
+        .where(
+            AssetDisposal.company_id == company_id,
+            AssetDisposal.book_id == book.id,
+        ),
         allowed_sites,
     )
     if start_date:

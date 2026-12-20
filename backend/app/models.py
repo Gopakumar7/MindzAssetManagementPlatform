@@ -1536,6 +1536,33 @@ class CompanyMembershipScope(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
+class CompanyMembershipBookScope(Base):
+    __tablename__ = 'company_membership_book_scopes'
+    __table_args__ = (
+        UniqueConstraint('membership_id', 'book_id', name='uq_membership_book_scopes_membership_book'),
+        ForeignKeyConstraint(
+            ['company_id', 'membership_id'],
+            ['company_memberships.company_id', 'company_memberships.id'],
+            ondelete='CASCADE',
+            name='fk_membership_book_scopes_company_membership',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id'],
+            ['asset_books.company_id', 'asset_books.id'],
+            ondelete='RESTRICT',
+            name='fk_membership_book_scopes_company_book',
+        ),
+        Index('ix_company_membership_book_scopes_company_membership', 'company_id', 'membership_id'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False, index=True)
+    membership_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default='true')
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
 class SystemRoleAssignment(Base):
     __tablename__ = 'system_role_assignments'
     __table_args__ = (UniqueConstraint('user_id', 'role_id', name='uq_system_role_assignments_user_role'),)
@@ -1780,11 +1807,64 @@ class VerificationUnregisteredAsset(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
 
+class AssetBook(Base):
+    __tablename__ = 'asset_books'
+    __table_args__ = (
+        UniqueConstraint('company_id', 'id', name='uq_asset_books_company_id_id'),
+        UniqueConstraint('company_id', 'book_code', name='uq_asset_books_company_book_code'),
+        Index(
+            'uq_asset_books_company_primary',
+            'company_id',
+            unique=True,
+            postgresql_where=text('is_primary IS TRUE'),
+            sqlite_where=text('is_primary = 1'),
+        ),
+        CheckConstraint(
+            "book_type IN ('statutory', 'group_reporting', 'tax', 'management')",
+            name='ck_asset_books_type',
+        ),
+        CheckConstraint(
+            "accounting_framework IN ('IND_AS', 'INDIAN_AS', 'IFRS', 'IFRS_SME', 'SOCPA_IFRS', 'US_GAAP', 'CUSTOM')",
+            name='ck_asset_books_framework',
+        ),
+        CheckConstraint('fiscal_year_start_month >= 1 AND fiscal_year_start_month <= 12', name='ck_asset_books_fy_start_month'),
+        CheckConstraint(
+            "proration_mode IN ('full_month', 'pro_rata_daily')",
+            name='ck_asset_books_proration_mode',
+        ),
+        CheckConstraint("status IN ('active', 'inactive')", name='ck_asset_books_status'),
+        CheckConstraint('effective_to IS NULL OR effective_to >= effective_from', name='ck_asset_books_effective_dates'),
+        CheckConstraint("NOT is_primary OR status = 'active'", name='ck_asset_books_primary_active'),
+        Index('ix_asset_books_company_status', 'company_id', 'status'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False, index=True)
+    book_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    book_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    accounting_framework: Mapped[str] = mapped_column(String(32), nullable=False)
+    currency: Mapped[str] = mapped_column(
+        String(3), ForeignKey('currency_registry.code', ondelete='RESTRICT', name='fk_asset_books_currency'), nullable=False
+    )
+    fiscal_year_start_month: Mapped[int] = mapped_column(Integer, nullable=False)
+    proration_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    localization_pack_code: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey('localization_packs.code', ondelete='RESTRICT', name='fk_asset_books_localization_pack')
+    )
+    is_primary: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default='active', server_default='active')
+    effective_from: Mapped[date] = mapped_column(Date, nullable=False)
+    effective_to: Mapped[date | None] = mapped_column(Date)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
 class AssetFinancial(Base):
     __tablename__ = 'asset_financials'
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_asset_financials_company_id_id'),
-        UniqueConstraint('company_id', 'asset_id', name='uq_asset_financials_company_asset'),
+        UniqueConstraint('company_id', 'book_id', 'asset_id', name='uq_asset_financials_company_book_asset'),
         CheckConstraint('capitalised_cost >= 0', name='ck_asset_financials_capitalised_cost'),
         CheckConstraint('residual_value >= 0', name='ck_asset_financials_residual_value'),
         CheckConstraint('residual_value <= capitalised_cost', name='ck_asset_financials_residual_le_cost'),
@@ -1792,6 +1872,14 @@ class AssetFinancial(Base):
         CheckConstraint('accumulated_depreciation >= 0', name='ck_asset_financials_accum_deprec_gte_zero'),
         CheckConstraint('accumulated_depreciation <= capitalised_cost - residual_value', name='ck_asset_financials_accum_deprec_le_basis'),
         CheckConstraint('current_book_value >= residual_value', name='ck_asset_financials_book_value_gte_residual'),
+        CheckConstraint(
+            'transaction_cost IS NULL OR transaction_cost >= 0',
+            name='ck_asset_financials_tx_cost_non_neg',
+        ),
+        CheckConstraint(
+            'historical_fx_rate IS NULL OR historical_fx_rate > 0',
+            name='ck_asset_financials_fx_rate_pos',
+        ),
         CheckConstraint(
             "financial_status IN ('draft', 'active', 'fully_depreciated', 'disposed')",
             name='ck_asset_financials_status',
@@ -1801,19 +1889,33 @@ class AssetFinancial(Base):
             name='ck_asset_financials_method',
         ),
         ForeignKeyConstraint(
+            ['company_id', 'book_id'],
+            ['asset_books.company_id', 'asset_books.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_financials_company_book',
+        ),
+        ForeignKeyConstraint(
             ['company_id', 'asset_id'],
             ['assets.company_id', 'assets.id'],
             ondelete='RESTRICT',
         ),
         Index('ix_asset_financials_company_status', 'company_id', 'financial_status'),
-        Index('ix_asset_financials_company_asset', 'company_id', 'asset_id'),
+        Index('ix_asset_financials_company_book_asset', 'company_id', 'book_id', 'asset_id'),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     capitalised_cost: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default='INR', server_default='INR')
+    transaction_currency: Mapped[str | None] = mapped_column(
+        String(3), ForeignKey('currency_registry.code', ondelete='RESTRICT', name='fk_asset_financials_transaction_currency')
+    )
+    transaction_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    historical_fx_rate: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
+    fx_rate_date: Mapped[date | None] = mapped_column(Date)
+    fx_rate_source: Mapped[str | None] = mapped_column(String(64))
     depreciation_method: Mapped[str] = mapped_column(String(32), nullable=False, default='straight_line')
     useful_life_months: Mapped[int] = mapped_column(Integer, nullable=False)
     residual_value: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal('0.00'))
@@ -1829,21 +1931,34 @@ class AssetDepreciationEntry(Base):
     __tablename__ = 'asset_depreciation_entries'
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_asset_deprec_entries_company_id_id'),
-        UniqueConstraint('company_id', 'asset_id', 'period', name='uq_asset_deprec_entries_company_asset_period'),
+        UniqueConstraint('company_id', 'book_id', 'asset_id', 'period', name='uq_asset_deprec_entries_company_book_asset_period'),
         CheckConstraint('depreciation_amount >= 0', name='ck_asset_deprec_entries_amount'),
         CheckConstraint('accumulated_depreciation_after >= 0', name='ck_asset_deprec_entries_accum'),
         CheckConstraint('book_value_after >= 0', name='ck_asset_deprec_entries_book_value'),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id'],
+            ['asset_books.company_id', 'asset_books.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_deprec_entries_company_book',
+        ),
         ForeignKeyConstraint(
             ['company_id', 'asset_id'],
             ['assets.company_id', 'assets.id'],
             ondelete='RESTRICT',
         ),
-        Index('ix_asset_deprec_entries_company_period', 'company_id', 'period'),
-        Index('ix_asset_deprec_entries_asset_period', 'company_id', 'asset_id', 'period'),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'asset_id'],
+            ['asset_financials.company_id', 'asset_financials.book_id', 'asset_financials.asset_id'],
+            ondelete='RESTRICT',
+            name='fk_asset_deprec_entries_company_book_asset',
+        ),
+        Index('ix_asset_deprec_entries_company_book_period', 'company_id', 'book_id', 'period'),
+        Index('ix_asset_deprec_entries_book_asset_period', 'company_id', 'book_id', 'asset_id', 'period'),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     period: Mapped[str] = mapped_column(String(7), nullable=False)  # 'YYYY-MM'
     period_start_date: Mapped[date] = mapped_column(Date, nullable=False)
@@ -1861,7 +1976,7 @@ class AssetDisposal(Base):
     __tablename__ = 'asset_disposals'
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_asset_disposals_company_id_id'),
-        UniqueConstraint('company_id', 'asset_id', name='uq_asset_disposals_company_asset'),
+        UniqueConstraint('company_id', 'book_id', 'asset_id', name='uq_asset_disposals_company_book_asset'),
         CheckConstraint(
             "disposal_reason IN ('sale', 'scrap', 'lost', 'damaged', 'obsolete', 'donated', 'trade_in', 'other')",
             name='ck_asset_disposals_reason',
@@ -1871,21 +1986,47 @@ class AssetDisposal(Base):
             name='ck_asset_disposals_method',
         ),
         CheckConstraint('sale_proceeds >= 0', name='ck_asset_disposals_proceeds'),
+        CheckConstraint(
+            'transaction_proceeds IS NULL OR transaction_proceeds >= 0',
+            name='ck_asset_disposals_tx_proceeds_non_neg',
+        ),
+        CheckConstraint(
+            'disposal_fx_rate IS NULL OR disposal_fx_rate > 0',
+            name='ck_asset_disposals_fx_rate_pos',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id'],
+            ['asset_books.company_id', 'asset_books.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_disposals_company_book',
+        ),
         ForeignKeyConstraint(
             ['company_id', 'asset_id'],
             ['assets.company_id', 'assets.id'],
             ondelete='RESTRICT',
         ),
-        Index('ix_asset_disposals_company_date', 'company_id', 'disposal_date'),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'asset_id'],
+            ['asset_financials.company_id', 'asset_financials.book_id', 'asset_financials.asset_id'],
+            ondelete='RESTRICT',
+            name='fk_asset_disposals_company_book_asset',
+        ),
+        Index('ix_asset_disposals_company_book_date', 'company_id', 'book_id', 'disposal_date'),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     disposal_date: Mapped[date] = mapped_column(Date, nullable=False)
     disposal_reason: Mapped[str] = mapped_column(String(32), nullable=False)
     disposal_method: Mapped[str] = mapped_column(String(32), nullable=False)
     sale_proceeds: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal('0.00'))
+    transaction_currency: Mapped[str | None] = mapped_column(
+        String(3), ForeignKey('currency_registry.code', ondelete='RESTRICT', name='fk_asset_disposals_transaction_currency')
+    )
+    transaction_proceeds: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    disposal_fx_rate: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
     net_book_value_at_disposal: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     gain_loss: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     notes: Mapped[str | None] = mapped_column(Text)
@@ -1897,15 +2038,22 @@ class AccountingPeriod(Base):
     __tablename__ = 'accounting_periods'
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_accounting_periods_company_id_id'),
-        UniqueConstraint('company_id', 'period', name='uq_accounting_periods_company_period'),
+        UniqueConstraint('company_id', 'book_id', 'period', name='uq_accounting_periods_company_book_period'),
         CheckConstraint('start_date <= end_date', name='ck_accounting_periods_date_range'),
         CheckConstraint("status IN ('open', 'closed')", name='ck_accounting_periods_status'),
-        Index('ix_accounting_periods_company_fy', 'company_id', 'fiscal_year_label'),
-        Index('ix_accounting_periods_company_status', 'company_id', 'status'),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id'],
+            ['asset_books.company_id', 'asset_books.id'],
+            ondelete='RESTRICT',
+            name='fk_accounting_periods_company_book',
+        ),
+        Index('ix_accounting_periods_company_book_fy', 'company_id', 'book_id', 'fiscal_year_label'),
+        Index('ix_accounting_periods_company_book_status', 'company_id', 'book_id', 'status'),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     fiscal_year_label: Mapped[str] = mapped_column(String(16), nullable=False)
     period: Mapped[str] = mapped_column(String(7), nullable=False)  # 'YYYY-MM'
     start_date: Mapped[date] = mapped_column(Date, nullable=False)
@@ -1924,7 +2072,7 @@ class AssetCategoryFinancialPolicy(Base):
     __tablename__ = 'asset_category_financial_policies'
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_cat_fin_policies_company_id_id'),
-        UniqueConstraint('company_id', 'category_id', name='uq_cat_fin_policies_company_category'),
+        UniqueConstraint('company_id', 'book_id', 'category_id', name='uq_cat_fin_policies_company_book_category'),
         CheckConstraint("depreciation_method IN ('straight_line', 'wdv')", name='ck_cat_fin_policies_method'),
         CheckConstraint('useful_life_months > 0', name='ck_cat_fin_policies_useful_life'),
         CheckConstraint('residual_value_percent >= 0 AND residual_value_percent <= 100', name='ck_cat_fin_policies_residual_pct'),
@@ -1938,15 +2086,22 @@ class AssetCategoryFinancialPolicy(Base):
             name='ck_cat_fin_policies_slm_no_wdv_rate',
         ),
         ForeignKeyConstraint(
+            ['company_id', 'book_id'],
+            ['asset_books.company_id', 'asset_books.id'],
+            ondelete='RESTRICT',
+            name='fk_cat_fin_policies_company_book',
+        ),
+        ForeignKeyConstraint(
             ['company_id', 'category_id'],
             ['asset_categories.company_id', 'asset_categories.id'],
             ondelete='RESTRICT',
         ),
-        Index('ix_cat_fin_policies_company', 'company_id'),
+        Index('ix_cat_fin_policies_company_book', 'company_id', 'book_id'),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     category_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     is_fixed_asset_class: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default='true')
     depreciation_method: Mapped[str] = mapped_column(

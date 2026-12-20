@@ -33,6 +33,7 @@ from app.models import (
     Asset,
     AssetAlert,
     AssetAssignment,
+    AssetBook,
     AssetCategory,
     AssetDepartmentUsage,
     AssetDepreciationEntry,
@@ -1570,9 +1571,35 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             summary.record('Maintenance Request', created=False)
 
     # 14. Financial Lifecycle (Straight-Line Depreciation & Disposal)
+    primary_book = db.scalar(
+        select(AssetBook).where(AssetBook.company_id == company.id, AssetBook.is_primary.is_(True))
+    )
+    if primary_book is None:
+        primary_book = AssetBook(
+            company_id=company.id,
+            book_code='statutory',
+            name='Primary Statutory Book',
+            book_type='statutory',
+            accounting_framework=company.primary_accounting_framework or 'INDIAN_AS',
+            currency=company.functional_currency or 'INR',
+            fiscal_year_start_month=company.fiscal_year_start_month or 4,
+            proration_mode=company.depreciation_proration_mode or 'full_month',
+            is_primary=True,
+            status='active',
+            effective_from=date(2026, 1, 1),
+        )
+        db.add(primary_book)
+        db.flush()
+
     for spec in asset_catalog:
         f_asset = asset_map[spec['serial']]
-        financial = db.scalar(select(AssetFinancial).where(AssetFinancial.company_id == company.id, AssetFinancial.asset_id == f_asset.id))
+        financial = db.scalar(
+            select(AssetFinancial).where(
+                AssetFinancial.company_id == company.id,
+                AssetFinancial.book_id == primary_book.id,
+                AssetFinancial.asset_id == f_asset.id,
+            )
+        )
         is_fully_deprec = spec['serial'] == 'DEMO-SN-T480-LEG'
         is_disposed = spec['serial'] == 'DEMO-SN-OPT7-DISP'
         useful_life = spec['useful_life']
@@ -1595,6 +1622,7 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
 
             financial = AssetFinancial(
                 company_id=company.id,
+                book_id=primary_book.id,
                 asset_id=f_asset.id,
                 capitalised_cost=cost,
                 currency='INR',
@@ -1622,7 +1650,13 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
     ]
     for sn in deprec_sample_assets:
         d_asset = asset_map[sn]
-        d_fin = db.scalar(select(AssetFinancial).where(AssetFinancial.company_id == company.id, AssetFinancial.asset_id == d_asset.id))
+        d_fin = db.scalar(
+            select(AssetFinancial).where(
+                AssetFinancial.company_id == company.id,
+                AssetFinancial.book_id == primary_book.id,
+                AssetFinancial.asset_id == d_asset.id,
+            )
+        )
         monthly_amt = calculate_monthly_depreciation(d_fin.capitalised_cost, d_fin.residual_value, d_fin.useful_life_months)
         running_accum = Decimal('0.00')
 
@@ -1630,6 +1664,7 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             entry = db.scalar(
                 select(AssetDepreciationEntry).where(
                     AssetDepreciationEntry.company_id == company.id,
+                    AssetDepreciationEntry.book_id == primary_book.id,
                     AssetDepreciationEntry.asset_id == d_asset.id,
                     AssetDepreciationEntry.period == period_str,
                 )
@@ -1639,6 +1674,7 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             if not entry:
                 entry = AssetDepreciationEntry(
                     company_id=company.id,
+                    book_id=primary_book.id,
                     asset_id=d_asset.id,
                     period=period_str,
                     period_start_date=p_start,
@@ -1660,7 +1696,13 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
 
     # Post depreciation entries for HPE ProLiant DL380 Gen11 (approaching EOL: useful life 36m, 34m posted -> 2m remaining)
     hp_asset = asset_map['DEMO-SN-HPDL-001']
-    hp_fin = db.scalar(select(AssetFinancial).where(AssetFinancial.company_id == company.id, AssetFinancial.asset_id == hp_asset.id))
+    hp_fin = db.scalar(
+        select(AssetFinancial).where(
+            AssetFinancial.company_id == company.id,
+            AssetFinancial.book_id == primary_book.id,
+            AssetFinancial.asset_id == hp_asset.id,
+        )
+    )
     if hp_fin:
         hp_monthly = calculate_monthly_depreciation(hp_fin.capitalised_cost, hp_fin.residual_value, hp_fin.useful_life_months)
         hp_accum = Decimal('0.00')
@@ -1679,6 +1721,7 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             h_entry = db.scalar(
                 select(AssetDepreciationEntry).where(
                     AssetDepreciationEntry.company_id == company.id,
+                    AssetDepreciationEntry.book_id == primary_book.id,
                     AssetDepreciationEntry.asset_id == hp_asset.id,
                     AssetDepreciationEntry.period == p_str,
                 )
@@ -1686,6 +1729,7 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
             if not h_entry:
                 h_entry = AssetDepreciationEntry(
                     company_id=company.id,
+                    book_id=primary_book.id,
                     asset_id=hp_asset.id,
                     period=p_str,
                     period_start_date=p_start,
@@ -1707,10 +1751,17 @@ def seed_demo_data(db: Session, options: SeederOptions) -> SeedingSummary:
 
     # Disposed Asset Record
     disp_asset = asset_map['DEMO-SN-OPT7-DISP']
-    disposal = db.scalar(select(AssetDisposal).where(AssetDisposal.company_id == company.id, AssetDisposal.asset_id == disp_asset.id))
+    disposal = db.scalar(
+        select(AssetDisposal).where(
+            AssetDisposal.company_id == company.id,
+            AssetDisposal.book_id == primary_book.id,
+            AssetDisposal.asset_id == disp_asset.id,
+        )
+    )
     if not disposal:
         disposal = AssetDisposal(
             company_id=company.id,
+            book_id=primary_book.id,
             asset_id=disp_asset.id,
             disposal_date=today - timedelta(days=30),
             disposal_reason='obsolete',

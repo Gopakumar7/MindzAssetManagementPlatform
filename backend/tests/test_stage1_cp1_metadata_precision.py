@@ -21,6 +21,7 @@ from app.currency_service import (
 )
 from app.models import (
     Asset,
+    AssetBook,
     AssetCategory,
     AssetCategoryFinancialPolicy,
     AssetDepreciationEntry,
@@ -376,6 +377,9 @@ def test_cp1_precision_widening_12_columns_and_exclusions(client, db_session):
         json={'code': 'BHDCO', 'name': 'Bahrain Heavy Industries', 'country_code': 'BH', 'functional_currency': 'BHD'},
     ).json()
     co_uuid = UUID(co['id'])
+    primary_book = db_session.scalar(
+        select(AssetBook).where(AssetBook.company_id == co_uuid, AssetBook.is_primary.is_(True))
+    )
     cat = db_session.scalar(select(AssetCategory).where(AssetCategory.company_id == co_uuid))
     asset = Asset(
         company_id=co_uuid,
@@ -390,6 +394,7 @@ def test_cp1_precision_widening_12_columns_and_exclusions(client, db_session):
 
     fin = AssetFinancial(
         company_id=co_uuid,
+        book_id=primary_book.id,
         asset_id=asset.id,
         capitalised_cost=Decimal('123456789012.3456'),
         currency='BHD',
@@ -492,7 +497,7 @@ def test_cp1_alembic_upgrade_downgrade_reupgrade_sqlite(tmp_path):
     finally:
         engine.dispose()
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261221_s1_meta_precision')
     engine = create_engine(db_url)
     try:
         insp = sa_inspect(engine)
@@ -528,8 +533,8 @@ def test_cp1_alembic_upgrade_downgrade_reupgrade_sqlite(tmp_path):
     finally:
         engine.dispose()
 
-    # Re-upgrade back to CP1 head
-    _run_alembic(db_url, 'upgrade', 'head')
+    # Re-upgrade back to CP1 revision
+    _run_alembic(db_url, 'upgrade', '20261221_s1_meta_precision')
     engine = create_engine(db_url)
     try:
         with engine.connect() as conn:
@@ -544,7 +549,7 @@ def test_pg16_cp1_migration_upgrade_downgrade_reupgrade_and_catalog():
     if not db_url.startswith('postgresql'):
         pytest.skip('Requires disposable PostgreSQL 16 TEST_DATABASE_URL')
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261221_s1_meta_precision')
 
     engine = create_engine(db_url)
     try:
@@ -633,7 +638,7 @@ def test_pg16_cp1_migration_upgrade_downgrade_reupgrade_and_catalog():
     finally:
         engine.dispose()
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261221_s1_meta_precision')
     engine = create_engine(db_url)
     try:
         with engine.connect() as conn:
