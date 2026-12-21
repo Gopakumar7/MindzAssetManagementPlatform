@@ -1,12 +1,14 @@
 import { CommonModule } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
-import { ChangeDetectorRef, Component, ElementRef, OnInit, OnDestroy, ViewChild, ChangeDetectionStrategy } from '@angular/core';
+import { ChangeDetectorRef, Component, ElementRef, OnInit, OnDestroy, ViewChild, ChangeDetectionStrategy, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { Subscription, forkJoin } from 'rxjs';
 
+import { BookContextService, BookContextStatus } from '../../services/book-context.service';
 import {
   Asset,
+  AssetBook,
   AssetAllocationReportItem,
   AssetAssignment,
   AssetHistory,
@@ -294,13 +296,22 @@ export class RegistryComponent implements OnInit, OnDestroy {
     resolution_notes: ''
   };
 
-  // Asset Financial Lifecycle state
+  // Asset Financial Lifecycle state (explicitly scoped by BookContextService)
+  readonly bookContext = inject(BookContextService);
+  private financialDashboardReqSeq = 0;
+  private assetFinancialReqSeq = 0;
+  private assetScheduleReqSeq = 0;
+  private assetEntriesReqSeq = 0;
+  private assetDisposalReqSeq = 0;
+  private financialReportReqSeq = 0;
   activeAssetFinancial?: AssetFinancial;
   activeAssetSchedule: DepreciationScheduleItem[] = [];
   activeAssetDeprecEntries: AssetDepreciationEntry[] = [];
   activeAssetDisposal?: AssetDisposal;
   financialLoading = false;
+  financialError = '';
   financialDashboard?: FinancialDashboardMetric;
+  financialDashboardError = '';
   assetDepreciationReport: AssetDepreciationReportItem[] = [];
   assetDisposalReport: AssetDisposalReportItem[] = [];
   reportFinancialStatusFilter = '';
@@ -817,9 +828,24 @@ export class RegistryComponent implements OnInit, OnDestroy {
       this.activeAssetSchedule = [];
       this.activeAssetDeprecEntries = [];
       this.activeAssetDisposal = undefined;
+      this.financialLoading = false;
+      this.financialError = '';
       this.financialDashboard = undefined;
+      this.financialDashboardError = '';
       this.assetDepreciationReport = [];
       this.assetDisposalReport = [];
+      this.configureFinancialModalOpen = false;
+      this.adjustFinancialModalOpen = false;
+      this.postDepreciationModalOpen = false;
+      this.batchDepreciationModalOpen = false;
+      this.disposeAssetModalOpen = false;
+      this.financialDashboardReqSeq++;
+      this.assetFinancialReqSeq++;
+      this.assetScheduleReqSeq++;
+      this.assetEntriesReqSeq++;
+      this.assetDisposalReqSeq++;
+      this.financialReportReqSeq++;
+      this.bookContext.reset();
       this.alerts = [];
       this.alertSummary = null;
       this.alertsLoading = false;
@@ -851,6 +877,9 @@ export class RegistryComponent implements OnInit, OnDestroy {
       rules: this.registry.listNumberRules(id)
     }).subscribe({
       next: (result) => {
+        if (this.companyId !== id) {
+          return;
+        }
         this.departments = result.departments;
         this.sites = result.sites;
         this.categories = result.categories;
@@ -859,6 +888,11 @@ export class RegistryComponent implements OnInit, OnDestroy {
         this.loadAssetNumbering();
         this.loading = false;
         this.loadCompanyMembers();
+        if (this.can('finance.read')) {
+          this.bookContext.loadBooksForCompany(id).subscribe(() => {
+            this.changeDetector.markForCheck();
+          });
+        }
         if (this.pendingLookupCode) {
           this.activeView = 'assets';
         } else if (this.activeView === 'dashboard' && !this.can('dashboard.read')) {
@@ -2940,34 +2974,68 @@ export class RegistryComponent implements OnInit, OnDestroy {
         }
       });
     } else if (this.activeReport === 'asset-depreciation') {
-      this.registry.reportAssetDepreciation(this.companyId, {
+      const reqCompanyId = this.companyId;
+      const bookId = this.bookContext.resolveExplicitBookId(reqCompanyId);
+      if (!bookId) {
+        this.assetDepreciationReport = [];
+        this.reportsLoading = false;
+        this.reportsError = this.missingBookContextMessage();
+        this.changeDetector.markForCheck();
+        return;
+      }
+      const reqSeq = ++this.financialReportReqSeq;
+      this.registry.reportAssetDepreciation(reqCompanyId, bookId, {
         financial_status: this.reportFinancialStatusFilter || undefined,
         category_id: this.reportCategoryFilter || undefined,
         site_id: this.reportSiteFilter || undefined,
       }).subscribe({
         next: (items) => {
+          if (reqSeq !== this.financialReportReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+            return;
+          }
           this.assetDepreciationReport = items;
           this.reportsLoading = false;
           this.changeDetector.markForCheck();
         },
         error: (err) => {
+          if (reqSeq !== this.financialReportReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+            return;
+          }
           this.reportsLoading = false;
-          this.reportsError = err?.error?.detail || 'Failed to load asset depreciation report.';
+          this.assetDepreciationReport = [];
+          this.reportsError = this.handleFinancialApiError(err, 'Failed to load asset depreciation report.');
           this.changeDetector.markForCheck();
         }
       });
     } else if (this.activeReport === 'asset-disposals') {
-      this.registry.reportAssetDisposals(this.companyId, {
+      const reqCompanyId = this.companyId;
+      const bookId = this.bookContext.resolveExplicitBookId(reqCompanyId);
+      if (!bookId) {
+        this.assetDisposalReport = [];
+        this.reportsLoading = false;
+        this.reportsError = this.missingBookContextMessage();
+        this.changeDetector.markForCheck();
+        return;
+      }
+      const reqSeq = ++this.financialReportReqSeq;
+      this.registry.reportAssetDisposals(reqCompanyId, bookId, {
         disposal_method: this.reportDisposalMethodFilter || undefined,
       }).subscribe({
         next: (items) => {
+          if (reqSeq !== this.financialReportReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+            return;
+          }
           this.assetDisposalReport = items;
           this.reportsLoading = false;
           this.changeDetector.markForCheck();
         },
         error: (err) => {
+          if (reqSeq !== this.financialReportReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+            return;
+          }
           this.reportsLoading = false;
-          this.reportsError = err?.error?.detail || 'Failed to load asset disposals report.';
+          this.assetDisposalReport = [];
+          this.reportsError = this.handleFinancialApiError(err, 'Failed to load asset disposals report.');
           this.changeDetector.markForCheck();
         }
       });
@@ -3743,30 +3811,161 @@ export class RegistryComponent implements OnInit, OnDestroy {
     return this.activeAssetDeprecEntries.some(e => e.period === period);
   }
 
+  get assetBooks(): AssetBook[] {
+    return this.bookContext.books();
+  }
+
+  get selectedBookId(): string {
+    return this.bookContext.selectedBookId() ?? '';
+  }
+
+  get selectedBook(): AssetBook | null {
+    return this.bookContext.selectedBook();
+  }
+
+  get bookContextStatus(): BookContextStatus {
+    return this.bookContext.status();
+  }
+
+  get bookContextError(): string {
+    return this.bookContext.errorMessage();
+  }
+
+  selectBook(bookId: string): void {
+    this.financialDashboardReqSeq++;
+    this.assetFinancialReqSeq++;
+    this.assetScheduleReqSeq++;
+    this.assetEntriesReqSeq++;
+    this.assetDisposalReqSeq++;
+    this.financialReportReqSeq++;
+    this.activeAssetFinancial = undefined;
+    this.activeAssetSchedule = [];
+    this.activeAssetDeprecEntries = [];
+    this.activeAssetDisposal = undefined;
+    this.financialLoading = false;
+    this.financialError = '';
+    this.financialDashboard = undefined;
+    this.financialDashboardError = '';
+    this.assetDepreciationReport = [];
+    this.assetDisposalReport = [];
+    this.configureFinancialModalOpen = false;
+    this.adjustFinancialModalOpen = false;
+    this.postDepreciationModalOpen = false;
+    this.batchDepreciationModalOpen = false;
+    this.disposeAssetModalOpen = false;
+    if (this.activeReport === 'asset-depreciation' || this.activeReport === 'asset-disposals') {
+      this.reportsError = '';
+    }
+
+    const selected = this.bookContext.selectBook(bookId || null);
+    if (!selected) {
+      this.changeDetector.markForCheck();
+      return;
+    }
+
+    if (this.activeView === 'dashboard' && this.can('finance.read')) {
+      this.loadFinancialDashboard();
+    }
+    if (
+      this.activeView === 'reports' &&
+      (this.activeReport === 'asset-depreciation' || this.activeReport === 'asset-disposals')
+    ) {
+      this.loadActiveReport();
+    }
+    if (this.selectedAsset && this.can('finance.read')) {
+      this.loadAssetFinancial(this.selectedAsset.id);
+    }
+    this.changeDetector.markForCheck();
+  }
+
+  missingBookContextMessage(): string {
+    if (this.bookContextStatus === 'loading') {
+      return 'Loading authorized accounting books…';
+    }
+    if (this.bookContextStatus === 'empty') {
+      return 'No authorized accounting books are available for this company.';
+    }
+    if (this.bookContextStatus === 'revoked' || this.bookContextStatus === 'error') {
+      return this.bookContextError || 'Accounting book context is unavailable. Select an authorized accounting book.';
+    }
+    return 'Select an accounting book to view or manage financial data.';
+  }
+
+  private resolveExplicitBookIdOrWarn(): string | null {
+    const bookId = this.bookContext.resolveExplicitBookId(this.companyId);
+    if (!bookId) {
+      this.errorMessage = this.missingBookContextMessage();
+      this.changeDetector.markForCheck();
+      return null;
+    }
+    return bookId;
+  }
+
+  private handleFinancialApiError(
+    err: { status?: number; error?: { detail?: string } },
+    fallbackMessage: string
+  ): string {
+    const detail = err?.error?.detail;
+    if (err?.status === 403) {
+      const msg = detail || 'Access denied: insufficient permission or accounting book scope restriction.';
+      if (detail && detail.toLowerCase().includes('book')) {
+        this.bookContext.handleBookAccessError(403, msg);
+      }
+      return msg;
+    }
+    if (err?.status === 404) {
+      if (detail && detail.toLowerCase().includes('book')) {
+        this.bookContext.handleBookAccessError(404, detail);
+      }
+      return detail || fallbackMessage;
+    }
+    return detail || fallbackMessage;
+  }
+
   loadAssetFinancial(assetId: string): void {
     if (!this.companyId || !this.can('finance.read')) return;
+    const reqCompanyId = this.companyId;
+    const bookId = this.bookContext.resolveExplicitBookId(reqCompanyId);
+    if (!bookId) {
+      this.activeAssetFinancial = undefined;
+      this.activeAssetSchedule = [];
+      this.activeAssetDeprecEntries = [];
+      this.activeAssetDisposal = undefined;
+      this.financialLoading = false;
+      this.financialError = '';
+      this.changeDetector.markForCheck();
+      return;
+    }
+    const reqSeq = ++this.assetFinancialReqSeq;
     this.financialLoading = true;
-    this.registry.getAssetFinancial(this.companyId, assetId).subscribe({
+    this.financialError = '';
+    this.registry.getAssetFinancial(reqCompanyId, bookId, assetId).subscribe({
       next: (fin) => {
+        if (reqSeq !== this.assetFinancialReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+          return;
+        }
         this.activeAssetFinancial = fin;
         this.financialLoading = false;
         this.loadDepreciationSchedule(assetId);
         this.loadDepreciationEntries(assetId);
-        if (fin.financial_status === 'disposed') {
-          this.loadAssetDisposal(assetId);
-        } else {
-          this.activeAssetDisposal = undefined;
-        }
+        this.loadAssetDisposal(assetId);
         this.changeDetector.markForCheck();
       },
       error: (err) => {
+        if (reqSeq !== this.assetFinancialReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+          return;
+        }
         this.financialLoading = false;
         this.activeAssetFinancial = undefined;
         this.activeAssetSchedule = [];
         this.activeAssetDeprecEntries = [];
         this.activeAssetDisposal = undefined;
-        if (err?.status !== 404) {
-          this.fail(err);
+        if (err?.status === 404 && !(err?.error?.detail || '').toLowerCase().includes('book')) {
+          this.financialError = '';
+        } else {
+          const msg = this.handleFinancialApiError(err, 'Failed to load asset financial profile.');
+          this.financialError = msg;
+          this.errorMessage = msg;
         }
         this.changeDetector.markForCheck();
       }
@@ -3775,13 +3974,29 @@ export class RegistryComponent implements OnInit, OnDestroy {
 
   loadDepreciationSchedule(assetId: string): void {
     if (!this.companyId || !this.can('finance.read')) return;
-    this.registry.getDepreciationSchedule(this.companyId, assetId).subscribe({
+    const reqCompanyId = this.companyId;
+    const bookId = this.bookContext.resolveExplicitBookId(reqCompanyId);
+    if (!bookId) {
+      this.activeAssetSchedule = [];
+      return;
+    }
+    const reqSeq = ++this.assetScheduleReqSeq;
+    this.registry.getDepreciationSchedule(reqCompanyId, bookId, assetId).subscribe({
       next: (schedule) => {
+        if (reqSeq !== this.assetScheduleReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+          return;
+        }
         this.activeAssetSchedule = schedule;
         this.changeDetector.markForCheck();
       },
-      error: () => {
+      error: (err) => {
+        if (reqSeq !== this.assetScheduleReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+          return;
+        }
         this.activeAssetSchedule = [];
+        if (!(err?.status === 404 && !(err?.error?.detail || '').toLowerCase().includes('book'))) {
+          this.financialError = this.handleFinancialApiError(err, 'Failed to load depreciation schedule.');
+        }
         this.changeDetector.markForCheck();
       }
     });
@@ -3789,13 +4004,29 @@ export class RegistryComponent implements OnInit, OnDestroy {
 
   loadDepreciationEntries(assetId: string): void {
     if (!this.companyId || !this.can('finance.read')) return;
-    this.registry.listDepreciationEntries(this.companyId, assetId).subscribe({
+    const reqCompanyId = this.companyId;
+    const bookId = this.bookContext.resolveExplicitBookId(reqCompanyId);
+    if (!bookId) {
+      this.activeAssetDeprecEntries = [];
+      return;
+    }
+    const reqSeq = ++this.assetEntriesReqSeq;
+    this.registry.listDepreciationEntries(reqCompanyId, bookId, assetId).subscribe({
       next: (entries) => {
+        if (reqSeq !== this.assetEntriesReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+          return;
+        }
         this.activeAssetDeprecEntries = entries;
         this.changeDetector.markForCheck();
       },
-      error: () => {
+      error: (err) => {
+        if (reqSeq !== this.assetEntriesReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+          return;
+        }
         this.activeAssetDeprecEntries = [];
+        if (!(err?.status === 404 && !(err?.error?.detail || '').toLowerCase().includes('book'))) {
+          this.financialError = this.handleFinancialApiError(err, 'Failed to load depreciation entries.');
+        }
         this.changeDetector.markForCheck();
       }
     });
@@ -3803,13 +4034,29 @@ export class RegistryComponent implements OnInit, OnDestroy {
 
   loadAssetDisposal(assetId: string): void {
     if (!this.companyId || !this.can('finance.read')) return;
-    this.registry.getAssetDisposal(this.companyId, assetId).subscribe({
+    const reqCompanyId = this.companyId;
+    const bookId = this.bookContext.resolveExplicitBookId(reqCompanyId);
+    if (!bookId) {
+      this.activeAssetDisposal = undefined;
+      return;
+    }
+    const reqSeq = ++this.assetDisposalReqSeq;
+    this.registry.getAssetDisposal(reqCompanyId, bookId, assetId).subscribe({
       next: (disposal) => {
+        if (reqSeq !== this.assetDisposalReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+          return;
+        }
         this.activeAssetDisposal = disposal;
         this.changeDetector.markForCheck();
       },
-      error: () => {
+      error: (err) => {
+        if (reqSeq !== this.assetDisposalReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+          return;
+        }
         this.activeAssetDisposal = undefined;
+        if (!(err?.status === 404 && !(err?.error?.detail || '').toLowerCase().includes('book'))) {
+          this.financialError = this.handleFinancialApiError(err, 'Failed to load asset disposal record.');
+        }
         this.changeDetector.markForCheck();
       }
     });
@@ -3817,22 +4064,44 @@ export class RegistryComponent implements OnInit, OnDestroy {
 
   loadFinancialDashboard(): void {
     if (!this.companyId || !this.can('finance.read')) return;
-    this.registry.getFinancialDashboard(this.companyId).subscribe({
+    const reqCompanyId = this.companyId;
+    const bookId = this.bookContext.resolveExplicitBookId(reqCompanyId);
+    if (!bookId) {
+      this.financialDashboard = undefined;
+      this.financialDashboardError = '';
+      this.changeDetector.markForCheck();
+      return;
+    }
+    const reqSeq = ++this.financialDashboardReqSeq;
+    this.financialDashboardError = '';
+    this.registry.getFinancialDashboard(reqCompanyId, bookId).subscribe({
       next: (data) => {
+        if (reqSeq !== this.financialDashboardReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+          return;
+        }
         this.financialDashboard = data;
         this.changeDetector.markForCheck();
       },
-      error: () => { }
+      error: (err) => {
+        if (reqSeq !== this.financialDashboardReqSeq || this.companyId !== reqCompanyId || this.selectedBookId !== bookId) {
+          return;
+        }
+        this.financialDashboard = undefined;
+        this.financialDashboardError = this.handleFinancialApiError(err, 'Failed to load financial dashboard metrics.');
+        this.changeDetector.markForCheck();
+      }
     });
   }
 
   openConfigureFinancialModal(): void {
     if (!this.selectedAsset) return;
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
     const acqCost = Number(this.selectedAsset.acquisition_cost) || 0;
     const acqDate = this.selectedAsset.acquisition_date || this.today();
     this.configureFinancialForm = {
       capitalised_cost: acqCost,
-      currency: 'INR',
+      currency: this.selectedBook?.currency || 'INR',
       depreciation_method: 'straight_line',
       useful_life_months: 36,
       residual_value: 0,
@@ -3847,8 +4116,10 @@ export class RegistryComponent implements OnInit, OnDestroy {
 
   submitConfigureFinancial(): void {
     if (!this.selectedAsset || !this.companyId) return;
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
     this.saving = true;
-    this.registry.configureAssetFinancial(this.companyId, this.selectedAsset.id, this.configureFinancialForm).subscribe({
+    this.registry.configureAssetFinancial(this.companyId, bookId, this.selectedAsset.id, this.configureFinancialForm).subscribe({
       next: (fin) => {
         this.saving = false;
         this.activeAssetFinancial = fin;
@@ -3860,13 +4131,16 @@ export class RegistryComponent implements OnInit, OnDestroy {
       },
       error: (err) => {
         this.saving = false;
-        this.fail(err);
+        this.errorMessage = this.handleFinancialApiError(err, 'Failed to configure financial profile.');
+        this.changeDetector.markForCheck();
       }
     });
   }
 
   openAdjustFinancialModal(): void {
     if (!this.activeAssetFinancial) return;
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
     this.adjustFinancialForm = {
       useful_life_months: this.activeAssetFinancial.useful_life_months,
       residual_value: Number(this.activeAssetFinancial.residual_value),
@@ -3881,8 +4155,10 @@ export class RegistryComponent implements OnInit, OnDestroy {
 
   submitAdjustFinancial(): void {
     if (!this.selectedAsset || !this.companyId) return;
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
     this.saving = true;
-    this.registry.adjustAssetFinancial(this.companyId, this.selectedAsset.id, this.adjustFinancialForm).subscribe({
+    this.registry.adjustAssetFinancial(this.companyId, bookId, this.selectedAsset.id, this.adjustFinancialForm).subscribe({
       next: (fin) => {
         this.saving = false;
         this.activeAssetFinancial = fin;
@@ -3893,12 +4169,15 @@ export class RegistryComponent implements OnInit, OnDestroy {
       },
       error: (err) => {
         this.saving = false;
-        this.fail(err);
+        this.errorMessage = this.handleFinancialApiError(err, 'Failed to adjust financial profile.');
+        this.changeDetector.markForCheck();
       }
     });
   }
 
   openPostDepreciationModal(period?: string): void {
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
     this.postDepreciationForm = {
       period: period || this.currentPeriod(),
       notes: ''
@@ -3912,8 +4191,10 @@ export class RegistryComponent implements OnInit, OnDestroy {
 
   submitPostDepreciation(): void {
     if (!this.selectedAsset || !this.companyId) return;
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
     this.saving = true;
-    this.registry.postDepreciation(this.companyId, this.selectedAsset.id, this.postDepreciationForm).subscribe({
+    this.registry.postDepreciation(this.companyId, bookId, this.selectedAsset.id, this.postDepreciationForm).subscribe({
       next: (entry) => {
         this.saving = false;
         this.postDepreciationModalOpen = false;
@@ -3925,12 +4206,15 @@ export class RegistryComponent implements OnInit, OnDestroy {
       },
       error: (err) => {
         this.saving = false;
-        this.fail(err);
+        this.errorMessage = this.handleFinancialApiError(err, 'Failed to post depreciation.');
+        this.changeDetector.markForCheck();
       }
     });
   }
 
   openBatchDepreciationModal(): void {
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
     this.batchDepreciationForm = {
       period: this.currentPeriod(),
       notes: ''
@@ -3945,8 +4229,10 @@ export class RegistryComponent implements OnInit, OnDestroy {
 
   submitBatchDepreciation(): void {
     if (!this.companyId) return;
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
     this.batchDepreciationLoading = true;
-    this.registry.postBatchDepreciation(this.companyId, this.batchDepreciationForm).subscribe({
+    this.registry.postBatchDepreciation(this.companyId, bookId, this.batchDepreciationForm).subscribe({
       next: (res) => {
         this.batchDepreciationLoading = false;
         this.batchDepreciationResult = res;
@@ -3962,12 +4248,15 @@ export class RegistryComponent implements OnInit, OnDestroy {
       },
       error: (err) => {
         this.batchDepreciationLoading = false;
-        this.fail(err);
+        this.errorMessage = this.handleFinancialApiError(err, 'Failed to run batch depreciation.');
+        this.changeDetector.markForCheck();
       }
     });
   }
 
   openDisposeAssetModal(): void {
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
     this.disposeAssetForm = {
       disposal_date: this.today(),
       disposal_reason: 'end_of_life',
@@ -3984,13 +4273,19 @@ export class RegistryComponent implements OnInit, OnDestroy {
 
   submitDisposeAsset(): void {
     if (!this.selectedAsset || !this.companyId) return;
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
     this.saving = true;
-    this.registry.disposeAsset(this.companyId, this.selectedAsset.id, this.disposeAssetForm).subscribe({
+    this.registry.disposeAsset(this.companyId, bookId, this.selectedAsset.id, this.disposeAssetForm).subscribe({
       next: (disposal) => {
         this.saving = false;
         this.disposeAssetModalOpen = false;
         this.activeAssetDisposal = disposal;
-        this.successMessage = `Asset ${this.selectedAsset?.asset_number} disposed. Net Book Value: ${disposal.net_book_value_at_disposal}, Gain/Loss: ${disposal.gain_loss}.`;
+        if (disposal.approval_status === 'pending_approval') {
+          this.successMessage = `Disposal request submitted for approval for ${this.selectedAsset?.asset_number}. The asset remains active until approved by an authorized approver.`;
+        } else {
+          this.successMessage = `Asset ${this.selectedAsset?.asset_number} disposed. Net Book Value: ${disposal.net_book_value_at_disposal}, Gain/Loss: ${disposal.gain_loss}.`;
+        }
         this.refreshAssetDetails();
         this.loadAssetFinancial(this.selectedAsset!.id);
         this.loadAssets();
@@ -3998,7 +4293,32 @@ export class RegistryComponent implements OnInit, OnDestroy {
       },
       error: (err) => {
         this.saving = false;
-        this.fail(err);
+        this.errorMessage = this.handleFinancialApiError(err, 'Failed to submit asset disposal.');
+        this.changeDetector.markForCheck();
+      }
+    });
+  }
+
+  approvePendingDisposal(): void {
+    if (!this.selectedAsset || !this.companyId || !this.activeAssetDisposal) return;
+    if (this.activeAssetDisposal.approval_status !== 'pending_approval') return;
+    const bookId = this.resolveExplicitBookIdOrWarn();
+    if (!bookId) return;
+    this.saving = true;
+    this.registry.approveAssetDisposal(this.companyId, bookId, this.selectedAsset.id).subscribe({
+      next: (disposal) => {
+        this.saving = false;
+        this.activeAssetDisposal = disposal;
+        this.successMessage = `Disposal approved for ${this.selectedAsset?.asset_number}. Net Book Value: ${disposal.net_book_value_at_disposal}, Gain/Loss: ${disposal.gain_loss}.`;
+        this.refreshAssetDetails();
+        this.loadAssetFinancial(this.selectedAsset!.id);
+        this.loadAssets();
+        this.changeDetector.markForCheck();
+      },
+      error: (err) => {
+        this.saving = false;
+        this.errorMessage = this.handleFinancialApiError(err, 'Failed to approve asset disposal.');
+        this.changeDetector.markForCheck();
       }
     });
   }

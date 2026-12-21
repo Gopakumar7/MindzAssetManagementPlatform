@@ -1,7 +1,8 @@
-import { ChangeDetectionStrategy, Component } from '@angular/core';
+import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
 import { Router, RouterLink, RouterOutlet } from '@angular/router';
 
 import { AuthService } from './services/auth.service';
+import { BookContextService } from './services/book-context.service';
 
 @Component({
   selector: 'app-root',
@@ -31,9 +32,12 @@ import { AuthService } from './services/auth.service';
   changeDetection: ChangeDetectionStrategy.Eager
 })
 export class AppComponent {
+  private readonly bookContext = inject(BookContextService);
+
   constructor(readonly auth: AuthService, private readonly router: Router) {}
 
   logout(): void {
+    this.bookContext.reset();
     this.auth.logout().subscribe({
       next: () => void this.router.navigate(['/login']),
       error: () => void this.router.navigate(['/login'])

@@ -178,6 +178,8 @@ describe('RegistryComponent user access navigation', () => {
       'getVerificationDashboard',
       'reportVerificationCampaigns',
       'reportVerificationDiscrepancies',
+      'listAssetBooks',
+      'getAssetBook',
       'getAssetFinancial',
       'configureAssetFinancial',
       'editAssetFinancial',
@@ -187,6 +189,7 @@ describe('RegistryComponent user access navigation', () => {
       'listDepreciationEntries',
       'postBatchDepreciation',
       'disposeAsset',
+      'approveAssetDisposal',
       'getAssetDisposal',
       'reportAssetDepreciation',
       'reportAssetDisposals',
@@ -286,6 +289,8 @@ describe('RegistryComponent user access navigation', () => {
     registry.getVerificationDashboard.and.returnValue(of(testDashboardSummary));
     registry.reportVerificationCampaigns.and.returnValue(of([]));
     registry.reportVerificationDiscrepancies.and.returnValue(of([]));
+    registry.listAssetBooks.and.returnValue(of([]));
+    registry.getAssetBook.and.returnValue(of({} as any));
     registry.getAssetFinancial.and.returnValue(of(undefined as any));
     registry.configureAssetFinancial.and.returnValue(of({} as any));
     registry.editAssetFinancial.and.returnValue(of({} as any));
@@ -295,6 +300,7 @@ describe('RegistryComponent user access navigation', () => {
     registry.listDepreciationEntries.and.returnValue(of([]));
     registry.postBatchDepreciation.and.returnValue(of({ period: '2026-10', processed_count: 0, posted_count: 0, skipped_count: 0, total_depreciation_posted: 0, posted_asset_ids: [], skipped: [] }));
     registry.disposeAsset.and.returnValue(of({} as any));
+    registry.approveAssetDisposal.and.returnValue(of({} as any));
     registry.getAssetDisposal.and.returnValue(of({} as any));
     registry.reportAssetDepreciation.and.returnValue(of([]));
     registry.reportAssetDisposals.and.returnValue(of([]));
@@ -1901,6 +1907,8 @@ describe('RegistryComponent Physical Asset Verification', () => {
       'getVerificationDashboard',
       'reportVerificationCampaigns',
       'reportVerificationDiscrepancies',
+      'listAssetBooks',
+      'getAssetBook',
       'getAssetFinancial',
       'configureAssetFinancial',
       'editAssetFinancial',
@@ -1910,6 +1918,7 @@ describe('RegistryComponent Physical Asset Verification', () => {
       'listDepreciationEntries',
       'postBatchDepreciation',
       'disposeAsset',
+      'approveAssetDisposal',
       'getAssetDisposal',
       'reportAssetDepreciation',
       'reportAssetDisposals',
@@ -2026,6 +2035,8 @@ describe('RegistryComponent Physical Asset Verification', () => {
       resolved_at: null,
       created_at: '2026-10-19T00:00:00Z'
     }]));
+    registry.listAssetBooks.and.returnValue(of([]));
+    registry.getAssetBook.and.returnValue(of({} as any));
     registry.getAssetFinancial.and.returnValue(of(undefined as any));
     registry.configureAssetFinancial.and.returnValue(of({} as any));
     registry.editAssetFinancial.and.returnValue(of({} as any));
@@ -2035,6 +2046,7 @@ describe('RegistryComponent Physical Asset Verification', () => {
     registry.listDepreciationEntries.and.returnValue(of([]));
     registry.postBatchDepreciation.and.returnValue(of({ period: '2026-10', processed_count: 0, posted_count: 0, skipped_count: 0, total_depreciation_posted: 0, posted_asset_ids: [], skipped: [] }));
     registry.disposeAsset.and.returnValue(of({} as any));
+    registry.approveAssetDisposal.and.returnValue(of({} as any));
     registry.getAssetDisposal.and.returnValue(of({} as any));
     registry.reportAssetDepreciation.and.returnValue(of([]));
     registry.reportAssetDisposals.and.returnValue(of([]));
@@ -2709,9 +2721,38 @@ const testDashboardSummary: VerificationDashboardSummary = {
   resolved_resolutions: 0
 };
 
+const testBook = {
+  id: 'book-1',
+  company_id: 'company-1',
+  book_code: 'statutory',
+  name: 'Statutory Book',
+  book_type: 'statutory',
+  accounting_framework: 'INDIAN_AS',
+  currency: 'INR',
+  fiscal_year_start_month: 4,
+  proration_mode: 'full_month',
+  is_primary: true,
+  status: 'active',
+  effective_from: '2026-01-01',
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z'
+};
+
+const testBookIfrs = {
+  ...testBook,
+  id: 'book-2',
+  book_code: 'group_ifrs',
+  name: 'Group IFRS Book',
+  book_type: 'group_reporting',
+  accounting_framework: 'IFRS',
+  currency: 'USD',
+  is_primary: false
+};
+
 const testFinancial: AssetFinancial = {
   id: 'fin-1',
   company_id: 'company-1',
+  book_id: 'book-1',
   asset_id: 'asset-1',
   capitalised_cost: 1200.0,
   currency: 'INR',
@@ -2739,6 +2780,7 @@ const testScheduleItem: DepreciationScheduleItem = {
 const testDeprecEntry: AssetDepreciationEntry = {
   id: 'entry-1',
   company_id: 'company-1',
+  book_id: 'book-1',
   asset_id: 'asset-1',
   period: '2026-01',
   period_start_date: '2026-01-01',
@@ -2755,6 +2797,7 @@ const testDeprecEntry: AssetDepreciationEntry = {
 const testDisposal: AssetDisposal = {
   id: 'disp-1',
   company_id: 'company-1',
+  book_id: 'book-1',
   asset_id: 'asset-1',
   disposal_date: '2026-06-30',
   disposal_reason: 'end_of_life',
@@ -2764,6 +2807,10 @@ const testDisposal: AssetDisposal = {
   gain_loss: -1050.0,
   notes: 'Scrapped after damage',
   disposed_by_id: 'admin-1',
+  approval_status: 'approved',
+  requested_by_id: 'admin-1',
+  approved_by_id: 'checker-1',
+  approved_at: '2026-06-30T11:00:00Z',
   created_at: '2026-06-30T10:00:00Z'
 };
 
@@ -2824,7 +2871,16 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
   };
 
   beforeEach(() => {
-    permissions = new Set(['company.read', 'asset.read', 'finance.read', 'finance.manage', 'dashboard.read']);
+    permissions = new Set([
+      'company.read',
+      'asset.read',
+      'finance.read',
+      'finance.profile.manage',
+      'finance.depreciation.post',
+      'finance.disposal.request',
+      'finance.disposal.approve',
+      'dashboard.read'
+    ]);
     registry = jasmine.createSpyObj<RegistryService>('RegistryService', [
       'companies',
       'listMaster',
@@ -2896,6 +2952,8 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
       'getVerificationDashboard',
       'reportVerificationCampaigns',
       'reportVerificationDiscrepancies',
+      'listAssetBooks',
+      'getAssetBook',
       'getAssetFinancial',
       'configureAssetFinancial',
       'editAssetFinancial',
@@ -2905,6 +2963,7 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
       'listDepreciationEntries',
       'postBatchDepreciation',
       'disposeAsset',
+      'approveAssetDisposal',
       'getAssetDisposal',
       'reportAssetDepreciation',
       'reportAssetDisposals',
@@ -3003,6 +3062,8 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
     registry.reportVerificationCampaigns.and.returnValue(of([]));
     registry.reportVerificationDiscrepancies.and.returnValue(of([]));
 
+    registry.listAssetBooks.and.returnValue(of([testBook, testBookIfrs]));
+    registry.getAssetBook.and.returnValue(of(testBook));
     registry.getAssetFinancial.and.returnValue(of(testFinancial));
     registry.configureAssetFinancial.and.returnValue(of(testFinancial));
     registry.editAssetFinancial.and.returnValue(of(testFinancial));
@@ -3020,6 +3081,7 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
       skipped: []
     }));
     registry.disposeAsset.and.returnValue(of(testDisposal));
+    registry.approveAssetDisposal.and.returnValue(of(testDisposal));
     registry.getAssetDisposal.and.returnValue(of(testDisposal));
     registry.reportAssetDepreciation.and.returnValue(of([testDeprecReportItem]));
     registry.reportAssetDisposals.and.returnValue(of([testDisposalReportItem]));
@@ -3054,19 +3116,39 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
     fixture.detectChanges();
   });
 
-  it('should load asset financial profile, depreciation schedule, and entries when opening an asset', () => {
+  it('blocks financial calls and never implicitly selects primary book before user selects a book', () => {
+    expect(component.selectedBookId).toBe('');
+    expect(component.selectedBook).toBeNull();
+    expect(registry.getFinancialDashboard).not.toHaveBeenCalled();
+
+    component.openAsset(testAsset);
+    expect(registry.getAssetFinancial).not.toHaveBeenCalled();
+
+    component.selectReport('asset-depreciation');
+    expect(registry.reportAssetDepreciation).not.toHaveBeenCalled();
+    expect(component.reportsError).toContain('Select an accounting book');
+
+    component.openBatchDepreciationModal();
+    expect(component.batchDepreciationModalOpen).toBeFalse();
+    expect(component.errorMessage).toContain('Select an accounting book');
+  });
+
+  it('should load asset financial profile, depreciation schedule, and entries when opening an asset with explicit bookId', () => {
+    component.selectBook('book-1');
     component.openAsset(testAsset);
 
-    expect(registry.getAssetFinancial).toHaveBeenCalledWith('company-1', testAsset.id);
-    expect(registry.getDepreciationSchedule).toHaveBeenCalledWith('company-1', testAsset.id);
-    expect(registry.listDepreciationEntries).toHaveBeenCalledWith('company-1', testAsset.id);
+    expect(registry.getAssetFinancial).toHaveBeenCalledWith('company-1', 'book-1', testAsset.id);
+    expect(registry.getDepreciationSchedule).toHaveBeenCalledWith('company-1', 'book-1', testAsset.id);
+    expect(registry.listDepreciationEntries).toHaveBeenCalledWith('company-1', 'book-1', testAsset.id);
+    expect(registry.getAssetDisposal).toHaveBeenCalledWith('company-1', 'book-1', testAsset.id);
     expect(component.activeAssetFinancial).toEqual(testFinancial);
     expect(component.activeAssetSchedule.length).toBe(1);
     expect(component.activeAssetDeprecEntries.length).toBe(1);
     expect(component.depreciationPercentage(component.activeAssetFinancial)).toBeGreaterThan(0);
   });
 
-  it('should open configure financial modal and submit new financial profile', () => {
+  it('should open configure financial modal and submit new financial profile with explicit bookId', () => {
+    component.selectBook('book-1');
     component.selectedAsset = testAsset;
     component.openConfigureFinancialModal();
 
@@ -3076,14 +3158,15 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
     component.configureFinancialForm.useful_life_months = 36;
     component.submitConfigureFinancial();
 
-    expect(registry.configureAssetFinancial).toHaveBeenCalledWith('company-1', testAsset.id, jasmine.objectContaining({
+    expect(registry.configureAssetFinancial).toHaveBeenCalledWith('company-1', 'book-1', testAsset.id, jasmine.objectContaining({
       useful_life_months: 36
     }));
     expect(component.configureFinancialModalOpen).toBeFalse();
     expect(component.successMessage).toContain('Financial profile configured');
   });
 
-  it('should open adjust financial modal and submit prospective adjustment', () => {
+  it('should open adjust financial modal and submit prospective adjustment with explicit bookId', () => {
+    component.selectBook('book-1');
     component.selectedAsset = testAsset;
     component.activeAssetFinancial = testFinancial;
     component.openAdjustFinancialModal();
@@ -3094,7 +3177,7 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
     component.adjustFinancialForm.notes = 'Extended operational warranty';
     component.submitAdjustFinancial();
 
-    expect(registry.adjustAssetFinancial).toHaveBeenCalledWith('company-1', testAsset.id, jasmine.objectContaining({
+    expect(registry.adjustAssetFinancial).toHaveBeenCalledWith('company-1', 'book-1', testAsset.id, jasmine.objectContaining({
       useful_life_months: 48,
       notes: 'Extended operational warranty'
     }));
@@ -3102,7 +3185,8 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
     expect(component.successMessage).toContain('adjusted prospectively');
   });
 
-  it('should post monthly depreciation entry', () => {
+  it('should post monthly depreciation entry with explicit bookId', () => {
+    component.selectBook('book-1');
     registry.postDepreciation.and.returnValue(of({ ...testDeprecEntry, period: '2026-02' }));
     component.selectedAsset = testAsset;
     component.activeAssetFinancial = testFinancial;
@@ -3113,14 +3197,15 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
 
     component.submitPostDepreciation();
 
-    expect(registry.postDepreciation).toHaveBeenCalledWith('company-1', testAsset.id, jasmine.objectContaining({
+    expect(registry.postDepreciation).toHaveBeenCalledWith('company-1', 'book-1', testAsset.id, jasmine.objectContaining({
       period: '2026-02'
     }));
     expect(component.postDepreciationModalOpen).toBeFalse();
     expect(component.successMessage).toContain('Depreciation posted for period 2026-02');
   });
 
-  it('should execute batch depreciation run across company assets', () => {
+  it('should execute batch depreciation run across company assets with explicit bookId', () => {
+    component.selectBook('book-1');
     component.openBatchDepreciationModal();
 
     expect(component.batchDepreciationModalOpen).toBeTrue();
@@ -3128,14 +3213,15 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
     component.batchDepreciationForm.period = '2026-02';
     component.submitBatchDepreciation();
 
-    expect(registry.postBatchDepreciation).toHaveBeenCalledWith('company-1', jasmine.objectContaining({
+    expect(registry.postBatchDepreciation).toHaveBeenCalledWith('company-1', 'book-1', jasmine.objectContaining({
       period: '2026-02'
     }));
     expect(component.batchDepreciationResult?.posted_count).toBe(1);
     expect(component.successMessage).toContain('Batch run for 2026-02');
   });
 
-  it('should open dispose asset modal and submit disposal', () => {
+  it('should open dispose asset modal and submit disposal with explicit bookId', () => {
+    component.selectBook('book-1');
     component.selectedAsset = testAsset;
     component.activeAssetFinancial = testFinancial;
     component.openDisposeAssetModal();
@@ -3145,24 +3231,67 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
     component.disposeAssetForm.sale_proceeds = 50.0;
     component.submitDisposeAsset();
 
-    expect(registry.disposeAsset).toHaveBeenCalledWith('company-1', testAsset.id, jasmine.objectContaining({
+    expect(registry.disposeAsset).toHaveBeenCalledWith('company-1', 'book-1', testAsset.id, jasmine.objectContaining({
       sale_proceeds: 50.0
     }));
     expect(component.disposeAssetModalOpen).toBeFalse();
     expect(component.successMessage).toContain('disposed');
   });
 
-  it('should load financial dashboard metrics on dashboard view', () => {
-    component.setView('dashboard');
+  it('distinguishes pending disposal approval from completed disposal and supports approvePendingDisposal', () => {
+    component.selectBook('book-1');
+    component.selectedAsset = testAsset;
+    component.activeAssetFinancial = testFinancial;
 
-    expect(registry.getFinancialDashboard).toHaveBeenCalledWith('company-1');
-    expect(component.financialDashboard).toEqual(testFinancialDashboard);
+    const pendingDisposal: AssetDisposal = {
+      ...testDisposal,
+      approval_status: 'pending_approval',
+      approved_by_id: null,
+      approved_at: null
+    };
+    registry.disposeAsset.and.returnValue(of(pendingDisposal));
+    registry.getAssetDisposal.and.returnValue(of(pendingDisposal));
+
+    component.openDisposeAssetModal();
+    component.submitDisposeAsset();
+
+    expect(component.activeAssetDisposal?.approval_status).toBe('pending_approval');
+    expect(component.successMessage).toContain('submitted for approval');
+    expect(component.successMessage).not.toContain('Asset AST-000001 disposed');
+
+    // Maker-checker 403 refusal surfaces clearly
+    registry.approveAssetDisposal.and.returnValue(
+      throwError(() => ({ status: 403, error: { detail: 'Maker-checker violation: disposal requester cannot approve their own disposal' } }))
+    );
+    component.approvePendingDisposal();
+    expect(registry.approveAssetDisposal).toHaveBeenCalledWith('company-1', 'book-1', testAsset.id);
+    expect(component.errorMessage).toContain('Maker-checker violation');
+
+    // Independent approver succeeds
+    registry.approveAssetDisposal.and.returnValue(of(testDisposal));
+    registry.getAssetDisposal.and.returnValue(of(testDisposal));
+    component.approvePendingDisposal();
+    expect(component.activeAssetDisposal?.approval_status).toBe('approved');
+    expect(component.successMessage).toContain('Disposal approved');
   });
 
-  it('should load asset-depreciation and asset-disposals reports and generate valid CSV', () => {
+  it('should load financial dashboard metrics scoped to selected book and reload on book switch', () => {
+    component.setView('dashboard');
+    expect(registry.getFinancialDashboard).not.toHaveBeenCalled();
+
+    component.selectBook('book-1');
+    expect(registry.getFinancialDashboard).toHaveBeenCalledWith('company-1', 'book-1');
+    expect(component.financialDashboard).toEqual(testFinancialDashboard);
+
+    component.selectBook('book-2');
+    expect(registry.getFinancialDashboard).toHaveBeenCalledWith('company-1', 'book-2');
+  });
+
+  it('should load asset-depreciation and asset-disposals reports with explicit bookId and generate valid CSV', () => {
+    component.selectBook('book-1');
     component.selectReport('asset-depreciation');
 
-    expect(registry.reportAssetDepreciation).toHaveBeenCalledWith('company-1', jasmine.any(Object));
+    expect(registry.reportAssetDepreciation).toHaveBeenCalledWith('company-1', 'book-1', jasmine.any(Object));
     expect(component.assetDepreciationReport.length).toBe(1);
 
     const depCsv = component.generateReportCsvContent();
@@ -3171,12 +3300,57 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
 
     component.selectReport('asset-disposals');
 
-    expect(registry.reportAssetDisposals).toHaveBeenCalledWith('company-1', jasmine.any(Object));
+    expect(registry.reportAssetDisposals).toHaveBeenCalledWith('company-1', 'book-1', jasmine.any(Object));
     expect(component.assetDisposalReport.length).toBe(1);
 
     const dispCsv = component.generateReportCsvContent();
     expect(dispCsv).toContain('AST-000001');
     expect(dispCsv).toContain('NBV at Disposal');
+  });
+
+  it('handles 403 book scope denial and 404 book mismatch cleanly', () => {
+    component.selectBook('book-1');
+    registry.getFinancialDashboard.and.returnValue(
+      throwError(() => ({ status: 403, error: { detail: 'Access restricted to authorised accounting book scope' } }))
+    );
+    component.loadFinancialDashboard();
+    expect(component.financialDashboardError).toContain('authorised accounting book scope');
+    expect(component.bookContextStatus).toBe('revoked');
+    expect(component.selectedBookId).toBe('');
+    expect(component.selectedBook).toBeNull();
+
+    registry.getFinancialDashboard.and.returnValue(
+      throwError(() => ({ status: 404, error: { detail: 'Accounting book not found in this company' } }))
+    );
+    component.selectBook('book-1');
+    expect(component.financialDashboardError).toContain('Accounting book not found');
+    expect(component.selectedBookId).toBe('');
+  });
+
+  it('ignores stale out-of-order financial responses when switching accounting books (H1)', () => {
+    const book1Dash$ = new Subject<FinancialDashboardMetric>();
+    const book2Dash$ = new Subject<FinancialDashboardMetric>();
+    registry.getFinancialDashboard.and.callFake((_cid: string, bid: string) =>
+      bid === 'book-1' ? book1Dash$.asObservable() : book2Dash$.asObservable()
+    );
+
+    component.setView('dashboard');
+    component.selectBook('book-1');
+    component.selectBook('book-2');
+
+    const book2Metrics: FinancialDashboardMetric = {
+      ...testFinancialDashboard,
+      total_capitalised_cost: 9999.0
+    };
+    book2Dash$.next(book2Metrics);
+    book2Dash$.complete();
+
+    // Late Book 1 response arrives AFTER Book 2 — MUST be ignored!
+    book1Dash$.next(testFinancialDashboard);
+    book1Dash$.complete();
+
+    expect(component.selectedBookId).toBe('book-2');
+    expect(component.financialDashboard?.total_capitalised_cost).toBe(9999.0);
   });
 });
 
@@ -3317,6 +3491,8 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
       'getVerificationDashboard',
       'reportVerificationCampaigns',
       'reportVerificationDiscrepancies',
+      'listAssetBooks',
+      'getAssetBook',
       'getAssetFinancial',
       'configureAssetFinancial',
       'editAssetFinancial',
@@ -3326,6 +3502,7 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
       'listDepreciationEntries',
       'postBatchDepreciation',
       'disposeAsset',
+      'approveAssetDisposal',
       'getAssetDisposal',
       'reportAssetDepreciation',
       'reportAssetDisposals',
@@ -3411,6 +3588,8 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
     registry.getVerificationDashboard.and.returnValue(of({} as any));
     registry.reportVerificationCampaigns.and.returnValue(of([]));
     registry.reportVerificationDiscrepancies.and.returnValue(of([]));
+    registry.listAssetBooks.and.returnValue(of([]));
+    registry.getAssetBook.and.returnValue(of({} as any));
     registry.getAssetFinancial.and.returnValue(of(undefined as any));
     registry.configureAssetFinancial.and.returnValue(of({} as any));
     registry.editAssetFinancial.and.returnValue(of({} as any));
@@ -3420,6 +3599,7 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
     registry.listDepreciationEntries.and.returnValue(of([]));
     registry.postBatchDepreciation.and.returnValue(of({ period: '2026-10', processed_count: 0, posted_count: 0, skipped_count: 0, total_depreciation_posted: 0, posted_asset_ids: [], skipped: [] }));
     registry.disposeAsset.and.returnValue(of({} as any));
+    registry.approveAssetDisposal.and.returnValue(of({} as any));
     registry.getAssetDisposal.and.returnValue(of({} as any));
     registry.reportAssetDepreciation.and.returnValue(of([]));
     registry.reportAssetDisposals.and.returnValue(of([]));
@@ -5126,6 +5306,9 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
     it('treats 404 from getAssetFinancial as unconfigured without surfacing an error and shows Configure Financials', () => {
       spyOn(component, 'can').and.returnValue(true);
       component.companyId = 'company-1';
+      registry.listAssetBooks.and.returnValue(of([testBook]));
+      component.bookContext.loadBooksForCompany('company-1').subscribe();
+      component.selectBook('book-1');
       component.activeView = 'assets';
       component.selectedAsset = {
         id: 'ast-unconfigured',
@@ -5169,6 +5352,9 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
     it('surfaces non-404 errors from getAssetFinancial', () => {
       spyOn(component, 'can').and.returnValue(true);
       component.companyId = 'company-1';
+      registry.listAssetBooks.and.returnValue(of([testBook]));
+      component.bookContext.loadBooksForCompany('company-1').subscribe();
+      component.selectBook('book-1');
       component.errorMessage = '';
       registry.getAssetFinancial.and.returnValue(
         throwError(() => ({ status: 500, error: { detail: 'Internal server error' } }))

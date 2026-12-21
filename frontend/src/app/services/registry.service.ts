@@ -1336,68 +1336,105 @@ export class RegistryService {
     return this.http.get<VerificationDiscrepancyReportItem[]>(`${this.base}/companies/${companyId}/reports/verification-discrepancies`, { params });
   }
 
-  // --- Asset Financial Lifecycle ---
+  // --- Asset Financial Lifecycle (Explicit AssetBook-Scoped — S1-CP4) ---
 
-  getAssetFinancial(companyId: string, assetId: string): Observable<AssetFinancial> {
-    return this.http.get<AssetFinancial>(`${this.base}/companies/${companyId}/assets/${assetId}/financial`);
+  private requireExplicitBookId(bookId: string): string {
+    const trimmed = (bookId ?? '').trim();
+    if (!trimmed) {
+      throw new Error('Explicit bookId is required for book-scoped financial operations.');
+    }
+    return trimmed;
   }
 
-  configureAssetFinancial(companyId: string, assetId: string, payload: AssetFinancialCreate): Observable<AssetFinancial> {
-    return this.http.put<AssetFinancial>(`${this.base}/companies/${companyId}/assets/${assetId}/financial`, payload);
+  listAssetBooks(companyId: string, status?: string): Observable<AssetBook[]> {
+    let params = new HttpParams();
+    if (status) params = params.set('status', status);
+    return this.http.get<AssetBook[]>(`${this.base}/companies/${companyId}/books`, { params });
   }
 
-  editAssetFinancial(companyId: string, assetId: string, payload: Partial<AssetFinancialCreate>): Observable<AssetFinancial> {
-    return this.http.patch<AssetFinancial>(`${this.base}/companies/${companyId}/assets/${assetId}/financial`, payload);
+  getAssetBook(companyId: string, bookId: string): Observable<AssetBook> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.get<AssetBook>(`${this.base}/companies/${companyId}/books/${bid}`);
   }
 
-  adjustAssetFinancial(companyId: string, assetId: string, payload: AssetFinancialAdjust): Observable<AssetFinancial> {
-    return this.http.post<AssetFinancial>(`${this.base}/companies/${companyId}/assets/${assetId}/financial/adjust`, payload);
+  getAssetFinancial(companyId: string, bookId: string, assetId: string): Observable<AssetFinancial> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.get<AssetFinancial>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/financial`);
   }
 
-  getDepreciationSchedule(companyId: string, assetId: string): Observable<DepreciationScheduleItem[]> {
-    return this.http.get<DepreciationScheduleItem[]>(`${this.base}/companies/${companyId}/assets/${assetId}/depreciation-schedule`);
+  configureAssetFinancial(companyId: string, bookId: string, assetId: string, payload: AssetFinancialCreate): Observable<AssetFinancial> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.put<AssetFinancial>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/financial`, payload);
   }
 
-  postDepreciation(companyId: string, assetId: string, payload: { period: string; notes?: string | null }): Observable<AssetDepreciationEntry> {
-    return this.http.post<AssetDepreciationEntry>(`${this.base}/companies/${companyId}/assets/${assetId}/depreciation-entries`, payload);
+  editAssetFinancial(companyId: string, bookId: string, assetId: string, payload: Partial<AssetFinancialCreate>): Observable<AssetFinancial> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.patch<AssetFinancial>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/financial`, payload);
   }
 
-  listDepreciationEntries(companyId: string, assetId: string): Observable<AssetDepreciationEntry[]> {
-    return this.http.get<AssetDepreciationEntry[]>(`${this.base}/companies/${companyId}/assets/${assetId}/depreciation-entries`);
+  adjustAssetFinancial(companyId: string, bookId: string, assetId: string, payload: AssetFinancialAdjust): Observable<AssetFinancial> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<AssetFinancial>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/financial/adjust`, payload);
   }
 
-  postBatchDepreciation(companyId: string, payload: { period: string; notes?: string | null }): Observable<BatchDepreciationResult> {
-    return this.http.post<BatchDepreciationResult>(`${this.base}/companies/${companyId}/depreciation-entries/batch`, payload);
+  getDepreciationSchedule(companyId: string, bookId: string, assetId: string): Observable<DepreciationScheduleItem[]> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.get<DepreciationScheduleItem[]>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/depreciation-schedule`);
   }
 
-  disposeAsset(companyId: string, assetId: string, payload: AssetDisposalCreate): Observable<AssetDisposal> {
-    return this.http.post<AssetDisposal>(`${this.base}/companies/${companyId}/assets/${assetId}/dispose`, payload);
+  postDepreciation(companyId: string, bookId: string, assetId: string, payload: { period: string; notes?: string | null }): Observable<AssetDepreciationEntry> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<AssetDepreciationEntry>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/depreciation-entries`, payload);
   }
 
-  getAssetDisposal(companyId: string, assetId: string): Observable<AssetDisposal> {
-    return this.http.get<AssetDisposal>(`${this.base}/companies/${companyId}/assets/${assetId}/disposal`);
+  listDepreciationEntries(companyId: string, bookId: string, assetId: string): Observable<AssetDepreciationEntry[]> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.get<AssetDepreciationEntry[]>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/depreciation-entries`);
   }
 
-  reportAssetDepreciation(companyId: string, filters: { category_id?: string; site_id?: string; location_id?: string; financial_status?: string } = {}): Observable<AssetDepreciationReportItem[]> {
+  postBatchDepreciation(companyId: string, bookId: string, payload: { period: string; notes?: string | null }): Observable<BatchDepreciationResult> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<BatchDepreciationResult>(`${this.base}/companies/${companyId}/books/${bid}/depreciation-entries/batch`, payload);
+  }
+
+  disposeAsset(companyId: string, bookId: string, assetId: string, payload: AssetDisposalCreate): Observable<AssetDisposal> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<AssetDisposal>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/dispose`, payload);
+  }
+
+  approveAssetDisposal(companyId: string, bookId: string, assetId: string): Observable<AssetDisposal> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<AssetDisposal>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/disposal/approve`, {});
+  }
+
+  getAssetDisposal(companyId: string, bookId: string, assetId: string): Observable<AssetDisposal> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.get<AssetDisposal>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/disposal`);
+  }
+
+  reportAssetDepreciation(companyId: string, bookId: string, filters: { category_id?: string; site_id?: string; location_id?: string; financial_status?: string } = {}): Observable<AssetDepreciationReportItem[]> {
+    const bid = this.requireExplicitBookId(bookId);
     let params = new HttpParams();
     if (filters.category_id) params = params.set('category_id', filters.category_id);
     if (filters.site_id) params = params.set('site_id', filters.site_id);
     if (filters.location_id) params = params.set('location_id', filters.location_id);
     if (filters.financial_status) params = params.set('financial_status', filters.financial_status);
-    return this.http.get<AssetDepreciationReportItem[]>(`${this.base}/companies/${companyId}/reports/asset-depreciation`, { params });
+    return this.http.get<AssetDepreciationReportItem[]>(`${this.base}/companies/${companyId}/books/${bid}/reports/asset-depreciation`, { params });
   }
 
-  reportAssetDisposals(companyId: string, filters: { start_date?: string; end_date?: string; disposal_reason?: string; disposal_method?: string } = {}): Observable<AssetDisposalReportItem[]> {
+  reportAssetDisposals(companyId: string, bookId: string, filters: { start_date?: string; end_date?: string; disposal_reason?: string; disposal_method?: string } = {}): Observable<AssetDisposalReportItem[]> {
+    const bid = this.requireExplicitBookId(bookId);
     let params = new HttpParams();
     if (filters.start_date) params = params.set('start_date', filters.start_date);
     if (filters.end_date) params = params.set('end_date', filters.end_date);
     if (filters.disposal_reason) params = params.set('disposal_reason', filters.disposal_reason);
     if (filters.disposal_method) params = params.set('disposal_method', filters.disposal_method);
-    return this.http.get<AssetDisposalReportItem[]>(`${this.base}/companies/${companyId}/reports/asset-disposals`, { params });
+    return this.http.get<AssetDisposalReportItem[]>(`${this.base}/companies/${companyId}/books/${bid}/reports/asset-disposals`, { params });
   }
 
-  getFinancialDashboard(companyId: string): Observable<FinancialDashboardMetric> {
-    return this.http.get<FinancialDashboardMetric>(`${this.base}/companies/${companyId}/dashboard/financial`);
+  getFinancialDashboard(companyId: string, bookId: string): Observable<FinancialDashboardMetric> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.get<FinancialDashboardMetric>(`${this.base}/companies/${companyId}/books/${bid}/dashboard/financial`);
   }
 
   listAlerts(
@@ -1716,12 +1753,37 @@ export interface VerificationDiscrepancyReportItem {
   created_at: string;
 }
 
+export interface AssetBook {
+  id: string;
+  company_id: string;
+  book_code: string;
+  name: string;
+  book_type: 'statutory' | 'group_reporting' | 'tax' | 'management' | string;
+  accounting_framework: string;
+  currency: string;
+  fiscal_year_start_month: number;
+  proration_mode: string;
+  localization_pack_code?: string | null;
+  is_primary: boolean;
+  status: 'active' | 'inactive' | string;
+  effective_from: string;
+  effective_to?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface AssetFinancial {
   id: string;
   company_id: string;
+  book_id: string;
   asset_id: string;
   capitalised_cost: number | string;
   currency: string;
+  transaction_currency?: string | null;
+  transaction_cost?: number | string | null;
+  historical_fx_rate?: number | string | null;
+  fx_rate_date?: string | null;
+  fx_rate_source?: string | null;
   depreciation_method: string;
   useful_life_months: number;
   residual_value: number | string;
@@ -1761,6 +1823,7 @@ export interface DepreciationScheduleItem {
 export interface AssetDepreciationEntry {
   id: string;
   company_id: string;
+  book_id: string;
   asset_id: string;
   period: string;
   period_start_date: string;
@@ -1784,18 +1847,28 @@ export interface BatchDepreciationResult {
   skipped: Array<{ asset_id: string; asset_number?: string; reason: string }>;
 }
 
+export type DisposalApprovalStatus = 'pending_approval' | 'approved';
+
 export interface AssetDisposal {
   id: string;
   company_id: string;
+  book_id: string;
   asset_id: string;
   disposal_date: string;
   disposal_reason: string;
   disposal_method: string;
   sale_proceeds: number | string;
+  transaction_currency?: string | null;
+  transaction_proceeds?: number | string | null;
+  disposal_fx_rate?: number | string | null;
   net_book_value_at_disposal: number | string;
   gain_loss: number | string;
   notes?: string | null;
   disposed_by_id: string;
+  approval_status: DisposalApprovalStatus;
+  requested_by_id?: string | null;
+  approved_by_id?: string | null;
+  approved_at?: string | null;
   created_at: string;
 }
 

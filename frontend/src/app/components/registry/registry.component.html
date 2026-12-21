@@ -17,6 +17,32 @@
       </div>
       }
 
+      @if (companyId && can('finance.read')) {
+      <div class="company-picker book-picker">
+        <label for="book-choice">Accounting book</label>
+        <select id="book-choice" [ngModel]="selectedBookId" (ngModelChange)="selectBook($event)" name="accountingBook"
+          [disabled]="bookContextStatus === 'loading' || assetBooks.length === 0">
+          <option value="">-- Select accounting book --</option>
+          @for (book of assetBooks; track book.id) {
+          <option [value]="book.id">{{ book.name }} ({{ book.book_code }} · {{ book.currency }})</option>
+          }
+        </select>
+        <span class="scope-note">
+          @if (selectedBook) {
+          Explicit book: {{ selectedBook.accounting_framework }} · {{ selectedBook.currency }}
+          } @else if (bookContextStatus === 'loading') {
+          Loading books…
+          } @else if (bookContextStatus === 'empty') {
+          No authorized books
+          } @else if (bookContextStatus === 'revoked') {
+          Book access denied/revoked
+          } @else {
+          Select a book for financial actions
+          }
+        </span>
+      </div>
+      }
+
       <div class="notification-bell-wrapper">
         <button type="button" class="bell-btn" (click)="toggleNotificationPanel()"
           [attr.aria-expanded]="showNotificationPanel" title="Notifications" aria-label="In-app notifications">
@@ -538,37 +564,55 @@
       </div>
     </div>
 
-    @if (can('finance.read') && financialDashboard) {
+    @if (can('finance.read')) {
     <div class="financial-dashboard-deck" style="margin-top: 1.5rem;">
       <div class="card-title-row"
         style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
-        <h3 style="margin: 0;">Financial Lifecycle Overview</h3>
-        @if (can('finance.manage')) {
+        <h3 style="margin: 0;">
+          Financial Lifecycle Overview
+          @if (selectedBook) {
+          <span class="muted" style="font-size: 0.85rem; font-weight: 400;">— {{ selectedBook.name }} ({{
+            selectedBook.currency }})</span>
+          }
+        </h3>
+        @if (can('finance.depreciation.post') && selectedBook) {
         <button type="button" class="secondary" (click)="openBatchDepreciationModal()">Batch Run Depreciation</button>
         }
       </div>
+      @if (!selectedBook) {
+      <div class="notice" [class.error]="bookContextStatus === 'revoked' || bookContextStatus === 'error'">
+        {{ missingBookContextMessage() }}
+      </div>
+      } @else if (financialDashboardError) {
+      <div class="notice error" role="alert">{{ financialDashboardError }}</div>
+      } @else if (financialDashboard) {
       <div class="kpi-grid">
         <div class="kpi-card card-blue">
-          <span class="kpi-value">₹{{ financialDashboard.total_capitalised_cost | number:'1.2-2' }}</span>
+          <span class="kpi-value">{{ selectedBook.currency }} {{ financialDashboard.total_capitalised_cost |
+            number:'1.2-2' }}</span>
           <span class="kpi-label">Capitalised Cost</span>
           <span class="kpi-meta">{{ financialDashboard.approaching_eol_count }} approaching EOL</span>
         </div>
         <div class="kpi-card card-purple">
-          <span class="kpi-value">₹{{ financialDashboard.total_accumulated_depreciation | number:'1.2-2' }}</span>
+          <span class="kpi-value">{{ selectedBook.currency }} {{ financialDashboard.total_accumulated_depreciation |
+            number:'1.2-2' }}</span>
           <span class="kpi-label">Accumulated Depreciation</span>
           <span class="kpi-meta">{{ financialDashboard.fully_depreciated_active_count }} fully depreciated</span>
         </div>
         <div class="kpi-card card-green">
-          <span class="kpi-value">₹{{ financialDashboard.total_net_book_value | number:'1.2-2' }}</span>
+          <span class="kpi-value">{{ selectedBook.currency }} {{ financialDashboard.total_net_book_value |
+            number:'1.2-2' }}</span>
           <span class="kpi-label">Current Net Book Value</span>
-          <span class="kpi-meta">Authoritative basis</span>
+          <span class="kpi-meta">Book-scoped authoritative basis</span>
         </div>
         <div class="kpi-card card-orange">
-          <span class="kpi-value">₹{{ financialDashboard.total_disposal_gain_loss | number:'1.2-2' }}</span>
+          <span class="kpi-value">{{ selectedBook.currency }} {{ financialDashboard.total_disposal_gain_loss |
+            number:'1.2-2' }}</span>
           <span class="kpi-label">Disposal Gain / Loss</span>
-          <span class="kpi-meta">{{ financialDashboard.disposed_count }} asset(s) retired/disposed</span>
+          <span class="kpi-meta">{{ financialDashboard.disposed_count }} approved disposal(s)</span>
         </div>
       </div>
+      }
     </div>
     }
     }
@@ -1176,8 +1220,10 @@
     }
 
     @if (activeReport === 'asset-depreciation') {
-    @if (assetDepreciationReport.length === 0) {
-    <p class="empty">No asset depreciation records match the selected criteria.</p>
+    @if (!selectedBook) {
+    <p class="notice">{{ missingBookContextMessage() }}</p>
+    } @else if (assetDepreciationReport.length === 0) {
+    <p class="empty">No asset depreciation records match the selected criteria in book {{ selectedBook.name }}.</p>
     } @else {
     <div class="table-wrap">
       <table>
@@ -1218,8 +1264,10 @@
     }
 
     @if (activeReport === 'asset-disposals') {
-    @if (assetDisposalReport.length === 0) {
-    <p class="empty">No asset disposal records match the selected criteria.</p>
+    @if (!selectedBook) {
+    <p class="notice">{{ missingBookContextMessage() }}</p>
+    } @else if (assetDisposalReport.length === 0) {
+    <p class="empty">No approved asset disposal records match the selected criteria in book {{ selectedBook.name }}.</p>
     } @else {
     <div class="table-wrap">
       <table>
@@ -3873,19 +3921,30 @@
       <section class="financial-section">
         <div class="section-heading">
           <div>
-            <h3>Financial Lifecycle &amp; Depreciation</h3>
+            <h3>
+              Financial Lifecycle &amp; Depreciation
+              @if (selectedBook) {
+              <span class="muted" style="font-size: 0.85rem; font-weight: 400;">— {{ selectedBook.name }} ({{
+                selectedBook.currency }})</span>
+              }
+            </h3>
             <p class="muted">Authoritative acquisition cost, straight-line depreciation schedule, net book value, and
-              retirement/disposal tracking.</p>
+              retirement/disposal tracking for the explicitly selected accounting book.</p>
           </div>
+          @if (selectedBook) {
           <div class="actions">
-            @if (can('finance.manage')) {
             @if (!activeAssetFinancial) {
+            @if (can('finance.profile.manage')) {
             <button type="button" class="primary" (click)="openConfigureFinancialModal()">Configure Financials</button>
+            }
             } @else if (activeAssetFinancial.financial_status !== 'disposed') {
+            @if (can('finance.profile.manage')) {
             <button type="button" class="secondary" (click)="openAdjustFinancialModal()">Adjust Profile</button>
-            @if (activeAssetFinancial.financial_status !== 'fully_depreciated') {
+            }
+            @if (can('finance.depreciation.post') && activeAssetFinancial.financial_status !== 'fully_depreciated') {
             <button type="button" class="primary" (click)="openPostDepreciationModal()">Post Depreciation</button>
             }
+            @if (can('finance.disposal.request') && !activeAssetDisposal) {
             @if (!currentAssignment) {
             <button type="button" class="danger-button" (click)="openDisposeAssetModal()">Dispose Asset</button>
             } @else {
@@ -3895,14 +3954,21 @@
             }
             }
           </div>
+          }
         </div>
 
-        @if (financialLoading) {
+        @if (!selectedBook) {
+        <div class="notice" [class.error]="bookContextStatus === 'revoked' || bookContextStatus === 'error'">
+          {{ missingBookContextMessage() }}
+        </div>
+        } @else if (financialLoading) {
         <div class="loading">Loading financial lifecycle details…</div>
+        } @else if (financialError) {
+        <div class="notice error" role="alert">{{ financialError }}</div>
         } @else if (!activeAssetFinancial) {
         <div class="notice">
-          <p>No financial profile configured for this asset.</p>
-          @if (can('finance.manage')) {
+          <p>No financial profile configured for this asset in book {{ selectedBook.name }}.</p>
+          @if (can('finance.profile.manage')) {
           <button type="button" class="primary" style="margin-top: 0.5rem;"
             (click)="openConfigureFinancialModal()">Configure Financial Profile</button>
           }
@@ -3944,8 +4010,36 @@
           </div>
         </div>
 
-        <!-- Disposal Banner if Disposed -->
-        @if (activeAssetFinancial.financial_status === 'disposed' && activeAssetDisposal) {
+        <!-- Pending Disposal Approval Banner (must NOT misrepresent as completed disposal) -->
+        @if (activeAssetDisposal && activeAssetDisposal.approval_status === 'pending_approval') {
+        <div class="disposal-banner pending-approval-banner" role="status"
+          style="margin-top: 1rem; padding: 1rem; background: #fffbeb; border: 1px solid #f59e0b; border-radius: 8px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 0.5rem;">
+            <h4 style="margin: 0;">Disposal Request Pending Approval (Target Date: {{ activeAssetDisposal.disposal_date }})</h4>
+            @if (can('finance.disposal.approve')) {
+            <button type="button" class="primary" [disabled]="saving" (click)="approvePendingDisposal()">Approve Disposal</button>
+            }
+          </div>
+          <p class="muted" style="margin-top: 0; margin-bottom: 0.5rem;">
+            This asset is <strong>not yet disposed</strong> and is excluded from completed disposal reports until an independent approver approves the request.
+          </p>
+          <div class="disposal-grid"
+            style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem;">
+            <div><strong>Method:</strong> {{ formatStatus(activeAssetDisposal.disposal_method) }}</div>
+            <div><strong>Reason:</strong> {{ formatStatus(activeAssetDisposal.disposal_reason) }}</div>
+            <div><strong>Proposed Sale Proceeds:</strong> {{ activeAssetFinancial.currency }} {{
+              activeAssetDisposal.sale_proceeds | number:'1.2-2' }}</div>
+            <div><strong>Estimated NBV:</strong> {{ activeAssetFinancial.currency }} {{
+              activeAssetDisposal.net_book_value_at_disposal | number:'1.2-2' }}</div>
+            @if (activeAssetDisposal.notes) {
+            <div style="grid-column: 1 / -1;"><strong>Notes:</strong> {{ activeAssetDisposal.notes }}</div>
+            }
+          </div>
+        </div>
+        }
+
+        <!-- Approved Disposal Banner -->
+        @if (activeAssetDisposal && activeAssetDisposal.approval_status === 'approved') {
         <div class="disposal-banner"
           style="margin-top: 1rem; padding: 1rem; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px;">
           <h4 style="margin-top: 0; margin-bottom: 0.5rem;">Asset Disposed on {{ activeAssetDisposal.disposal_date }}
@@ -4039,7 +4133,7 @@
                     </span>
                   </td>
                   <td>
-                    @if (sch.status !== 'posted' && can('finance.manage') && activeAssetFinancial.financial_status !==
+                    @if (sch.status !== 'posted' && can('finance.depreciation.post') && activeAssetFinancial.financial_status !==
                     'disposed') {
                     <button type="button" class="link-button"
                       (click)="openPostDepreciationModal(sch.period)">Post</button>
@@ -4486,8 +4580,8 @@
         <button type="button" class="close-btn" (click)="closeDisposeAssetModal()">&times;</button>
       </div>
       <p class="muted" style="margin-bottom: 1rem;">
-        Disposing an asset marks it as disposed, calculates final gain/loss against authoritative net book value, and
-        prevents any further depreciation postings.
+        Submitting records a disposal in the selected accounting book and calculates gain/loss against authoritative net book value.
+        If disposal approval is enabled for this company, the request remains pending until independently approved before the asset is marked disposed.
       </p>
       <form class="form-grid" (ngSubmit)="submitDisposeAsset()">
         <label>Disposal Date (required)
