@@ -540,7 +540,7 @@ def test_cp4_alembic_upgrade_downgrade_reupgrade_sqlite(tmp_path):
     finally:
         engine.dispose()
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261224_s1_sod_rbac')
     engine = create_engine(db_url)
     try:
         insp = sa_inspect(engine)
@@ -569,7 +569,7 @@ def test_cp4_alembic_upgrade_downgrade_reupgrade_sqlite(tmp_path):
     finally:
         engine.dispose()
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261224_s1_sod_rbac')
     engine = create_engine(db_url)
     try:
         with engine.connect() as conn:
@@ -583,9 +583,9 @@ def test_pg16_cp4_migration_and_concurrent_sod_workflows():
     if not db_url.startswith('postgresql'):
         pytest.skip('Requires disposable PostgreSQL 16 TEST_DATABASE_URL')
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261224_s1_sod_rbac')
     _run_alembic(db_url, 'downgrade', '20261223_s1_policy_versions')
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261224_s1_sod_rbac')
 
     engine = create_engine(db_url, pool_size=10, max_overflow=5, pool_pre_ping=True)
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
