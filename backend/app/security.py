@@ -244,6 +244,44 @@ def get_actor_site_scope(db: Session, user_id: UUID, company_id: UUID) -> frozen
     return frozenset(scoped_site_ids)
 
 
+def emit_scope_denied(
+    db: Session,
+    *,
+    actor_id: UUID,
+    company_id: UUID,
+    scope_type: str,
+    resource_type: str,
+    resource_id: str,
+    attempted_action: str,
+    denial_reason: str,
+    requested_scope: str | None = None,
+    allowed_scope: list[str] | None = None,
+) -> None:
+    """Emit structured, privacy-safe `authz.scope.denied` telemetry (N-3)."""
+    changes: dict[str, object] = {
+        'scope_type': scope_type,
+        'attempted_action': attempted_action,
+        'denial_reason': denial_reason,
+    }
+    if requested_scope is not None:
+        changes['requested_scope'] = requested_scope
+    if allowed_scope is not None:
+        changes['allowed_scope_count'] = len(allowed_scope)
+        # Bound list cardinality to avoid unbounded log payloads
+        changes['allowed_scope_ids'] = allowed_scope[:25]
+    record_security_event(
+        db,
+        action='authz.scope.denied',
+        entity_type=resource_type,
+        entity_id=resource_id,
+        actor_id=actor_id,
+        company_id=company_id,
+        outcome='denied',
+        changes=changes,
+    )
+    db.commit()
+
+
 def _deny_site_scope(
     db: Session,
     user_id: UUID,
@@ -254,24 +292,52 @@ def _deny_site_scope(
     entity_type: str = 'Asset',
     entity_id: str | None = None,
 ) -> None:
-    record_security_event(
+    emit_scope_denied(
         db,
-        action='authz.scope.denied',
-        entity_type=entity_type,
-        entity_id=entity_id or (str(site_id) if site_id else 'unassigned'),
         actor_id=user_id,
         company_id=company_id,
-        outcome='denied',
-        changes={
-            'requested_site_id': str(site_id) if site_id else None,
-            'allowed_site_ids': sorted(str(sid) for sid in allowed_sites),
-        },
+        scope_type='site',
+        resource_type=entity_type,
+        resource_id=entity_id or (str(site_id) if site_id else 'unassigned'),
+        attempted_action='site_scoped_access',
+        denial_reason='site_not_in_actor_scope',
+        requested_scope=str(site_id) if site_id else None,
+        allowed_scope=sorted(str(sid) for sid in allowed_sites),
     )
-    db.commit()
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail='Access restricted to authorised branch/site scope',
     )
+
+
+def assert_company_wide_scope(
+    db: Session,
+    user_id: UUID,
+    company_id: UUID,
+    *,
+    resource_type: str = 'Company',
+    resource_id: str | None = None,
+    attempted_action: str = 'company_wide_operation',
+    detail: str = 'This company-wide operation requires unrestricted company-level access',
+) -> None:
+    """Enforce unrestricted company-level scope and emit structured `authz.scope.denied` on refusal (N-2/N-3)."""
+    allowed_sites = get_actor_site_scope(db, user_id, company_id)
+    if allowed_sites is not None:
+        emit_scope_denied(
+            db,
+            actor_id=user_id,
+            company_id=company_id,
+            scope_type='company_wide',
+            resource_type=resource_type,
+            resource_id=resource_id or str(company_id),
+            attempted_action=attempted_action,
+            denial_reason='site_restricted_actor_denied_company_wide_operation',
+            allowed_scope=sorted(str(sid) for sid in allowed_sites),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+        )
 
 
 def assert_site_in_scope(
@@ -371,25 +437,23 @@ def assert_book_in_scope(
     entity_type: str = 'AssetBook',
     entity_id: str | None = None,
 ) -> frozenset[UUID] | None:
-    """Enforce book-level access restrictions server-side."""
+    """Enforce book-level access restrictions server-side with structured `authz.scope.denied` telemetry."""
     allowed_books = get_actor_book_scope(db, user_id, company_id)
     if allowed_books is None:
         return None
     if book_id not in allowed_books:
-        record_security_event(
+        emit_scope_denied(
             db,
-            action='authz.book_scope.denied',
-            entity_type=entity_type,
-            entity_id=entity_id or str(book_id),
             actor_id=user_id,
             company_id=company_id,
-            outcome='denied',
-            changes={
-                'requested_book_id': str(book_id),
-                'allowed_book_ids': sorted(str(bid) for bid in allowed_books),
-            },
+            scope_type='book',
+            resource_type=entity_type,
+            resource_id=entity_id or str(book_id),
+            attempted_action='book_scoped_access',
+            denial_reason='book_not_in_actor_scope',
+            requested_scope=str(book_id),
+            allowed_scope=sorted(str(bid) for bid in allowed_books),
         )
-        db.commit()
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail='Access restricted to authorised accounting book scope',

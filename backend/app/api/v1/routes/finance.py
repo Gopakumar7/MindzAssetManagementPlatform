@@ -1,3 +1,4 @@
+from datetime import date
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -7,10 +8,13 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.finance_service import (
+    activate_category_policy_version,
     adjust_financial_profile,
     calculate_depreciation_schedule,
     close_accounting_period,
     create_asset_book,
+    create_category_policy_version,
+    create_custom_accounting_period,
     dispose_asset,
     generate_fiscal_year_periods,
     get_category_financial_policy,
@@ -18,24 +22,30 @@ from app.finance_service import (
     list_accounting_periods,
     list_asset_books,
     list_category_financial_policies,
+    list_category_policy_versions,
     post_batch_depreciation,
     post_single_depreciation,
     reopen_accounting_period,
     resolve_company_book,
+    resolve_effective_category_policy,
     update_asset_book,
+    update_draft_policy_version,
     update_financial_profile,
     upsert_category_financial_policy,
 )
 from app.models import Asset, AssetDepreciationEntry, AssetDisposal, AssetFinancial
 from app.schemas import (
+    AccountingPeriodCustomCreate,
     AccountingPeriodGenerateFY,
     AccountingPeriodRead,
     AccountingPeriodReopen,
     AssetBookCreate,
     AssetBookRead,
     AssetBookUpdate,
+    AssetCategoryFinancialPolicyDraftUpdate,
     AssetCategoryFinancialPolicyRead,
     AssetCategoryFinancialPolicyUpsert,
+    AssetCategoryFinancialPolicyVersionCreate,
     AssetDepreciationEntryRead,
     AssetDisposalCreate,
     AssetDisposalRead,
@@ -51,8 +61,10 @@ from app.schemas import (
 from app.security import (
     CurrentActor,
     assert_book_in_scope,
+    assert_company_wide_scope,
     assert_site_in_scope,
     current_actor,
+    emit_scope_denied,
     get_actor_book_scope,
     get_actor_site_scope,
     require_permission,
@@ -66,13 +78,23 @@ router = APIRouter(
 )
 
 
-def _require_company_wide_scope(db: Session, actor: CurrentActor, company_id: UUID) -> None:
-    """Reject site-restricted users from mutating company-wide financial policies or periods."""
-    if get_actor_site_scope(db, actor.user.id, company_id) is not None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail='This company-wide financial operation requires unrestricted company-level access',
-        )
+def _require_company_wide_scope(
+    db: Session,
+    actor: CurrentActor,
+    company_id: UUID,
+    *,
+    resource_type: str = 'Company',
+    attempted_action: str = 'company_wide_financial_operation',
+) -> None:
+    """Reject site-restricted users from mutating company-wide financial policies, books, or periods (N-3)."""
+    assert_company_wide_scope(
+        db,
+        actor.user.id,
+        company_id,
+        resource_type=resource_type,
+        attempted_action=attempted_action,
+        detail='This company-wide financial operation requires unrestricted company-level access',
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +123,16 @@ def add_book(
     get_company(db, company_id, active=True)
     _require_company_wide_scope(db, actor, company_id)
     if get_actor_book_scope(db, actor.user.id, company_id) is not None:
+        emit_scope_denied(
+            db,
+            actor_id=actor.user.id,
+            company_id=company_id,
+            scope_type='book',
+            resource_type='AssetBook',
+            resource_id=str(company_id),
+            attempted_action='asset_book.create',
+            denial_reason='book_restricted_actor_denied_book_creation',
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail='Creating accounting books requires unrestricted book-level access',
@@ -462,13 +494,38 @@ def generate_fy_periods(
     actor: CurrentActor = Depends(require_permission('finance.period.manage')),
 ):
     get_company(db, company_id, active=True)
-    _require_company_wide_scope(db, actor, company_id)
+    _require_company_wide_scope(db, actor, company_id, resource_type='AccountingPeriod', attempted_action='accounting_periods.generate_fy')
     book = resolve_company_book(db, company_id, book_id, require_active=False)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
     return generate_fiscal_year_periods(
         db,
         company_id=company_id,
         fiscal_year_start_year=payload.fiscal_year_start_year,
+        user_id=actor.user.id,
+        book_id=book.id,
+    )
+
+
+@router.post(
+    '/accounting-periods/custom',
+    response_model=AccountingPeriodRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_custom_period(
+    company_id: UUID,
+    payload: AccountingPeriodCustomCreate,
+    book_id: UUID | None = Query(default=None),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.period.manage')),
+):
+    get_company(db, company_id, active=True)
+    _require_company_wide_scope(db, actor, company_id, resource_type='AccountingPeriod', attempted_action='accounting_periods.create_custom')
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
+    return create_custom_accounting_period(
+        db,
+        company_id=company_id,
+        payload=payload,
         user_id=actor.user.id,
         book_id=book.id,
     )
@@ -568,7 +625,7 @@ def upsert_policy(
     actor: CurrentActor = Depends(require_permission('finance.manage')),
 ):
     get_company(db, company_id, active=True)
-    _require_company_wide_scope(db, actor, company_id)
+    _require_company_wide_scope(db, actor, company_id, resource_type='AssetCategoryFinancialPolicy', attempted_action='policy.upsert')
     book = resolve_company_book(db, company_id, book_id, require_active=False)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetCategoryFinancialPolicy')
     return upsert_category_financial_policy(
@@ -577,6 +634,128 @@ def upsert_policy(
         category_id=category_id,
         payload=payload,
         user_id=actor.user.id,
+        book_id=book.id,
+    )
+
+
+@router.get(
+    '/fixed-assets/policies/{category_id}/versions',
+    response_model=list[AssetCategoryFinancialPolicyRead],
+)
+def list_policy_versions(
+    company_id: UUID,
+    category_id: UUID,
+    book_id: UUID | None = Query(default=None),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
+):
+    get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetCategoryFinancialPolicy')
+    return list_category_policy_versions(db, company_id=company_id, category_id=category_id, book_id=book.id)
+
+
+@router.post(
+    '/fixed-assets/policies/{category_id}/versions',
+    response_model=AssetCategoryFinancialPolicyRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_policy_version(
+    company_id: UUID,
+    category_id: UUID,
+    payload: AssetCategoryFinancialPolicyVersionCreate,
+    book_id: UUID | None = Query(default=None),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.manage')),
+):
+    get_company(db, company_id, active=True)
+    _require_company_wide_scope(db, actor, company_id, resource_type='AssetCategoryFinancialPolicy', attempted_action='policy_version.create')
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetCategoryFinancialPolicy')
+    return create_category_policy_version(
+        db,
+        company_id=company_id,
+        category_id=category_id,
+        payload=payload,
+        user_id=actor.user.id,
+        book_id=book.id,
+    )
+
+
+@router.patch(
+    '/fixed-assets/policies/{category_id}/versions/{version_id}',
+    response_model=AssetCategoryFinancialPolicyRead,
+)
+def edit_draft_policy_version(
+    company_id: UUID,
+    category_id: UUID,
+    version_id: UUID,
+    payload: AssetCategoryFinancialPolicyDraftUpdate,
+    book_id: UUID | None = Query(default=None),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.manage')),
+):
+    get_company(db, company_id, active=True)
+    _require_company_wide_scope(db, actor, company_id, resource_type='AssetCategoryFinancialPolicy', attempted_action='policy_version.update_draft')
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetCategoryFinancialPolicy')
+    return update_draft_policy_version(
+        db,
+        company_id=company_id,
+        category_id=category_id,
+        version_id=version_id,
+        payload=payload,
+        user_id=actor.user.id,
+        book_id=book.id,
+    )
+
+
+@router.post(
+    '/fixed-assets/policies/{category_id}/versions/{version_id}/activate',
+    response_model=AssetCategoryFinancialPolicyRead,
+)
+def activate_policy_version(
+    company_id: UUID,
+    category_id: UUID,
+    version_id: UUID,
+    book_id: UUID | None = Query(default=None),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.manage')),
+):
+    get_company(db, company_id, active=True)
+    _require_company_wide_scope(db, actor, company_id, resource_type='AssetCategoryFinancialPolicy', attempted_action='policy_version.activate')
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetCategoryFinancialPolicy')
+    return activate_category_policy_version(
+        db,
+        company_id=company_id,
+        category_id=category_id,
+        version_id=version_id,
+        user_id=actor.user.id,
+        book_id=book.id,
+    )
+
+
+@router.get(
+    '/fixed-assets/policies/{category_id}/resolve',
+    response_model=AssetCategoryFinancialPolicyRead,
+)
+def resolve_policy_as_of(
+    company_id: UUID,
+    category_id: UUID,
+    as_of_date: date = Query(...),
+    book_id: UUID | None = Query(default=None),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
+):
+    get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetCategoryFinancialPolicy')
+    return resolve_effective_category_policy(
+        db,
+        company_id=company_id,
+        category_id=category_id,
+        as_of_date=as_of_date,
         book_id=book.id,
     )
 

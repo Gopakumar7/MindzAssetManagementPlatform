@@ -1898,6 +1898,28 @@ class AccountingPeriodGenerateFY(BaseModel):
     fiscal_year_start_year: int = Field(ge=2000, le=2100)
 
 
+class AccountingPeriodCustomCreate(BaseModel):
+    fiscal_year_label: str = Field(min_length=1, max_length=16)
+    period: str = Field(min_length=1, max_length=16, pattern=r'^[A-Za-z0-9_-]+$')
+    period_type: str = Field(default='stub', pattern=r'^(monthly|stub|custom)$')
+    start_date: date
+    end_date: date
+
+    @field_validator('fiscal_year_label')
+    @classmethod
+    def validate_non_blank_fy_label(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError('fiscal_year_label must not be blank')
+        return cleaned
+
+    @model_validator(mode='after')
+    def validate_dates(self):
+        if self.end_date < self.start_date:
+            raise ValueError('end_date cannot precede start_date')
+        return self
+
+
 class AccountingPeriodReopen(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
 
@@ -1916,6 +1938,7 @@ class AccountingPeriodRead(Record):
     book_id: UUID
     fiscal_year_label: str
     period: str
+    period_type: str = 'monthly'
     start_date: date
     end_date: date
     status: str
@@ -1938,6 +1961,9 @@ class AssetCategoryFinancialPolicyUpsert(BaseModel):
     asset_gl_code: str | None = Field(default=None, max_length=32)
     accum_depr_gl_code: str | None = Field(default=None, max_length=32)
     depr_expense_gl_code: str | None = Field(default=None, max_length=32)
+    effective_from: date | None = None
+    effective_to: date | None = None
+    change_reason: str | None = Field(default=None, max_length=500)
 
     @field_validator('asset_gl_code', 'accum_depr_gl_code', 'depr_expense_gl_code')
     @classmethod
@@ -1951,7 +1977,28 @@ class AssetCategoryFinancialPolicyUpsert(BaseModel):
     def validate_method_rate_consistency(self):
         if self.depreciation_method == 'straight_line' and self.wdv_annual_rate is not None:
             raise ValueError('wdv_annual_rate must be null when depreciation_method is straight_line')
+        if self.effective_from is not None and self.effective_to is not None and self.effective_to < self.effective_from:
+            raise ValueError('effective_to cannot precede effective_from')
         return self
+
+
+class AssetCategoryFinancialPolicyVersionCreate(AssetCategoryFinancialPolicyUpsert):
+    effective_from: date
+
+
+class AssetCategoryFinancialPolicyDraftUpdate(BaseModel):
+    is_fixed_asset_class: bool | None = None
+    depreciation_method: str | None = Field(default=None, pattern=r'^(straight_line|wdv)$')
+    useful_life_months: int | None = Field(default=None, ge=1, le=1200)
+    residual_value_percent: Decimal | None = Field(default=None, ge=0, le=100, max_digits=5, decimal_places=2)
+    capitalization_threshold: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    wdv_annual_rate: Decimal | None = Field(default=None, gt=0, le=100, max_digits=7, decimal_places=4)
+    asset_gl_code: str | None = Field(default=None, max_length=32)
+    accum_depr_gl_code: str | None = Field(default=None, max_length=32)
+    depr_expense_gl_code: str | None = Field(default=None, max_length=32)
+    effective_from: date | None = None
+    effective_to: date | None = None
+    change_reason: str | None = Field(default=None, max_length=500)
 
 
 class AssetCategoryFinancialPolicyRead(Record):
@@ -1959,6 +2006,10 @@ class AssetCategoryFinancialPolicyRead(Record):
     company_id: UUID
     book_id: UUID
     category_id: UUID
+    version_number: int = 1
+    effective_from: date
+    effective_to: date | None = None
+    status: str = 'active'
     is_fixed_asset_class: bool
     depreciation_method: str
     useful_life_months: int
@@ -1968,6 +2019,10 @@ class AssetCategoryFinancialPolicyRead(Record):
     asset_gl_code: str | None = None
     accum_depr_gl_code: str | None = None
     depr_expense_gl_code: str | None = None
+    created_by_id: UUID | None = None
+    approved_by_id: UUID | None = None
+    approved_at: datetime | None = None
+    change_reason: str | None = None
     created_at: datetime
     updated_at: datetime
 

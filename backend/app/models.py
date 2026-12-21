@@ -2041,6 +2041,7 @@ class AccountingPeriod(Base):
         UniqueConstraint('company_id', 'book_id', 'period', name='uq_accounting_periods_company_book_period'),
         CheckConstraint('start_date <= end_date', name='ck_accounting_periods_date_range'),
         CheckConstraint("status IN ('open', 'closed')", name='ck_accounting_periods_status'),
+        CheckConstraint("period_type IN ('monthly', 'stub', 'custom')", name='ck_accounting_periods_type'),
         ForeignKeyConstraint(
             ['company_id', 'book_id'],
             ['asset_books.company_id', 'asset_books.id'],
@@ -2049,13 +2050,15 @@ class AccountingPeriod(Base):
         ),
         Index('ix_accounting_periods_company_book_fy', 'company_id', 'book_id', 'fiscal_year_label'),
         Index('ix_accounting_periods_company_book_status', 'company_id', 'book_id', 'status'),
+        Index('ix_accounting_periods_company_book_dates', 'company_id', 'book_id', 'start_date', 'end_date'),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
     book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     fiscal_year_label: Mapped[str] = mapped_column(String(16), nullable=False)
-    period: Mapped[str] = mapped_column(String(7), nullable=False)  # 'YYYY-MM'
+    period: Mapped[str] = mapped_column(String(16), nullable=False)  # 'YYYY-MM' or deterministic stub/custom code
+    period_type: Mapped[str] = mapped_column(String(16), nullable=False, default='monthly', server_default='monthly')
     start_date: Mapped[date] = mapped_column(Date, nullable=False)
     end_date: Mapped[date] = mapped_column(Date, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default='open', server_default='open')
@@ -2072,7 +2075,29 @@ class AssetCategoryFinancialPolicy(Base):
     __tablename__ = 'asset_category_financial_policies'
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_cat_fin_policies_company_id_id'),
-        UniqueConstraint('company_id', 'book_id', 'category_id', name='uq_cat_fin_policies_company_book_category'),
+        UniqueConstraint(
+            'company_id', 'book_id', 'category_id', 'version_number',
+            name='uq_cat_fin_policies_company_book_cat_ver',
+        ),
+        Index(
+            'uq_cat_fin_policies_active_scope',
+            'company_id',
+            'book_id',
+            'category_id',
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+            sqlite_where=text("status = 'active'"),
+        ),
+        CheckConstraint('version_number >= 1', name='ck_cat_fin_policies_version_pos'),
+        CheckConstraint("status IN ('draft', 'active', 'superseded')", name='ck_cat_fin_policies_status'),
+        CheckConstraint(
+            'effective_to IS NULL OR effective_to >= effective_from',
+            name='ck_cat_fin_policies_effective_dates',
+        ),
+        CheckConstraint(
+            "status != 'superseded' OR effective_to IS NOT NULL",
+            name='ck_cat_fin_policies_superseded_has_end',
+        ),
         CheckConstraint("depreciation_method IN ('straight_line', 'wdv')", name='ck_cat_fin_policies_method'),
         CheckConstraint('useful_life_months > 0', name='ck_cat_fin_policies_useful_life'),
         CheckConstraint('residual_value_percent >= 0 AND residual_value_percent <= 100', name='ck_cat_fin_policies_residual_pct'),
@@ -2097,12 +2122,17 @@ class AssetCategoryFinancialPolicy(Base):
             ondelete='RESTRICT',
         ),
         Index('ix_cat_fin_policies_company_book', 'company_id', 'book_id'),
+        Index('ix_cat_fin_policies_effective_lookup', 'company_id', 'book_id', 'category_id', 'effective_from'),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
     book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     category_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default='1')
+    effective_from: Mapped[date] = mapped_column(Date, nullable=False, default=date(2000, 1, 1))
+    effective_to: Mapped[date | None] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default='draft', server_default='draft')
     is_fixed_asset_class: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default='true')
     depreciation_method: Mapped[str] = mapped_column(
         String(32), nullable=False, default='straight_line', server_default='straight_line'
@@ -2118,6 +2148,10 @@ class AssetCategoryFinancialPolicy(Base):
     asset_gl_code: Mapped[str | None] = mapped_column(String(32))
     accum_depr_gl_code: Mapped[str | None] = mapped_column(String(32))
     depr_expense_gl_code: Mapped[str | None] = mapped_column(String(32))
+    created_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    approved_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    change_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 

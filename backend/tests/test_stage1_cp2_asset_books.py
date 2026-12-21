@@ -425,11 +425,12 @@ def test_cp2_membership_book_scope_and_db_constraints(client, db_session):
     denied_event = db_session.scalar(
         select(AuditEvent).where(
             AuditEvent.company_id == UUID(cid1),
-            AuditEvent.action == 'authz.book_scope.denied',
+            AuditEvent.action == 'authz.scope.denied',
             AuditEvent.actor_id == user.id,
         )
     )
     assert denied_event is not None
+    assert denied_event.changes.get('scope_type') == 'book'
 
     # High-2: Report endpoints enforce book scope (403 on unauthorized book, 200 on authorized book)
     assert client.get(f'/api/v1/companies/{cid1}/reports/asset-depreciation?book_id={grp_id}').status_code == 403
@@ -514,7 +515,7 @@ def test_cp2_alembic_upgrade_downgrade_reupgrade_sqlite(tmp_path):
     finally:
         engine.dispose()
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261222_s1_asset_books')
     engine = create_engine(db_url)
     try:
         insp = sa_inspect(engine)
@@ -543,7 +544,7 @@ def test_cp2_alembic_upgrade_downgrade_reupgrade_sqlite(tmp_path):
     finally:
         engine.dispose()
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261222_s1_asset_books')
     engine = create_engine(db_url)
     try:
         with engine.connect() as conn:
@@ -557,7 +558,7 @@ def test_pg16_cp2_migration_catalog_and_constraints():
     if not db_url.startswith('postgresql'):
         pytest.skip('Requires disposable PostgreSQL 16 TEST_DATABASE_URL')
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261222_s1_asset_books')
     engine = create_engine(db_url)
     try:
         with engine.connect() as conn:
@@ -632,7 +633,7 @@ def test_pg16_cp2_migration_catalog_and_constraints():
 
     # Downgrade -> re-upgrade round-trip
     _run_alembic(db_url, 'downgrade', '20261221_s1_meta_precision')
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261222_s1_asset_books')
 
 
 def test_pg16_cp2_barrier_concurrency_multi_book_and_period_close():

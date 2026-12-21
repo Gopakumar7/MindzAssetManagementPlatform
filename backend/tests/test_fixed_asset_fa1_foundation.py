@@ -470,12 +470,14 @@ def test_fa1_remediation_h2_audit_changes_gl_codes_and_initial_financial_creatio
     assert res1.status_code == 200
     pol_id = res1.json()['id']
 
-    # 2. GL-code-only update
+    # 2. GL-code-only update (CP3 immutable versioning: supersedes v1 and creates v2)
     res2 = client.put(
         f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}',
         json={'useful_life_months': 36, 'asset_gl_code': '150200', 'accum_depr_gl_code': '150299', 'depr_expense_gl_code': '620200'},
     )
     assert res2.status_code == 200
+    pol2_id = res2.json()['id']
+    assert pol2_id != pol_id
 
     # 3. Initial AssetFinancial creation via PUT
     aid = client.post(
@@ -505,12 +507,11 @@ def test_fa1_remediation_h2_audit_changes_gl_codes_and_initial_financial_creatio
     assert pol_upd_events[0].changes['before']['depr_expense_gl_code'] == '620100'
     assert pol_upd_events[0].changes['after']['depr_expense_gl_code'] == '620200'
 
-    # Verify ORM audit_unit_of_work also captured created/updated for AssetCategoryFinancialPolicy & created for AssetFinancial
-    orm_pol_created = [e for e in events if e.entity_type == 'AssetCategoryFinancialPolicy' and e.entity_id == pol_id and e.action == 'created']
-    orm_pol_updated = [e for e in events if e.entity_type == 'AssetCategoryFinancialPolicy' and e.entity_id == pol_id and e.action == 'updated']
-    assert len(orm_pol_created) == 1 and orm_pol_created[0].changes['after']['asset_gl_code'] == '150100'
-    assert len(orm_pol_updated) == 1 and orm_pol_updated[0].changes['before']['asset_gl_code'] == '150100'
-    assert orm_pol_updated[0].changes['after']['asset_gl_code'] == '150200'
+    # Verify ORM audit_unit_of_work captured v1 created, v2 created (immutable versioning), & AssetFinancial created
+    orm_pol1_created = [e for e in events if e.entity_type == 'AssetCategoryFinancialPolicy' and e.entity_id == pol_id and e.action == 'created']
+    orm_pol2_created = [e for e in events if e.entity_type == 'AssetCategoryFinancialPolicy' and e.entity_id == pol2_id and e.action == 'created']
+    assert len(orm_pol1_created) == 1 and orm_pol1_created[0].changes['after']['asset_gl_code'] == '150100'
+    assert len(orm_pol2_created) == 1 and orm_pol2_created[0].changes['after']['asset_gl_code'] == '150200'
 
     orm_fin_created = [e for e in events if e.entity_type == 'AssetFinancial' and e.entity_id == fin_id and e.action == 'created']
     assert len(orm_fin_created) == 1
@@ -949,13 +950,17 @@ def test_pg16_fa1_concurrent_fy_generation_and_policy_upsert():
             assert {r1.result(timeout=15), r2.result(timeout=15)}.issubset({36, 48})
 
         with sessions() as verify:
-            count = verify.scalars(
+            versions = verify.scalars(
                 select(models.AssetCategoryFinancialPolicy).where(
                     models.AssetCategoryFinancialPolicy.company_id == co_id,
                     models.AssetCategoryFinancialPolicy.category_id == cat_id,
                 )
             ).all()
-            assert len(count) == 1
+            active_rows = [p for p in versions if p.status == 'active']
+            superseded_rows = [p for p in versions if p.status == 'superseded']
+            assert len(active_rows) == 1
+            assert len(superseded_rows) == 1
+            assert len(versions) == 2
     finally:
         engine.dispose()
 

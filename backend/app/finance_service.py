@@ -8,7 +8,7 @@ Canonical 4-Tier PostgreSQL Lock Order (aligned with Workstream C & Stage 1 CP2)
 """
 
 import calendar
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID, uuid4
 
@@ -35,9 +35,12 @@ from app.models import (
     User,
 )
 from app.schemas import (
+    AccountingPeriodCustomCreate,
     AssetBookCreate,
     AssetBookUpdate,
+    AssetCategoryFinancialPolicyDraftUpdate,
     AssetCategoryFinancialPolicyUpsert,
+    AssetCategoryFinancialPolicyVersionCreate,
     AssetDisposalCreate,
     AssetFinancialAdjust,
     AssetFinancialCreate,
@@ -178,9 +181,15 @@ def update_asset_book(
     payload: AssetBookUpdate,
     user_id: UUID,
 ) -> AssetBook:
+    updates = payload.model_dump(exclude_unset=True)
+    # High-2: Enforce canonical parent-before-child lock order (Company -> AssetBook)
+    # when synchronizing fiscal calendar fields, preventing AB-BA deadlocks with update_company_settings.
+    company_row: Company | None = None
+    if 'fiscal_year_start_month' in updates or 'proration_mode' in updates:
+        company_row = db.scalar(select(Company).where(Company.id == company_id).with_for_update())
+
     # Tier 0 lock: FOR UPDATE on book config mutation
     book = resolve_company_book(db, company_id, book_id, require_active=False, lock_mode='update')
-    updates = payload.model_dump(exclude_unset=True)
     if updates.get('status') == 'inactive' and book.is_primary:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -194,6 +203,12 @@ def update_asset_book(
     for key, val in updates.items():
         if val is not None or key == 'effective_to':
             setattr(book, key, val)
+    # M-10: Keep Company legacy fiscal calendar fields synchronized with primary AssetBook
+    if book.is_primary and company_row is not None:
+        if updates.get('fiscal_year_start_month') is not None:
+            company_row.fiscal_year_start_month = book.fiscal_year_start_month
+        if updates.get('proration_mode') is not None:
+            company_row.depreciation_proration_mode = book.proration_mode
     after = {k: str(getattr(book, k)) for k in updates}
     record_security_event(
         db,
@@ -265,18 +280,12 @@ def generate_fiscal_year_periods(
     book_id: UUID | None = None,
 ) -> list[AccountingPeriod]:
     """Generate 12 contiguous monthly AccountingPeriod rows for a book's fiscal year."""
-    # Tier 0: AssetBook (FOR UPDATE to serialize concurrent FY generation on the same book)
+    # Tier 0: AssetBook (FOR UPDATE serializes concurrent FY generation on the same book;
+    # no post-AssetBook lock on Company to preserve canonical Company -> AssetBook lock order).
     book = resolve_company_book(db, company_id, book_id, lock_mode='update')
-    company = db.scalar(
-        select(Company)
-        .where(Company.id == company_id)
-        .with_for_update(key_share=True)
-    )
-    if company is None:
-        raise HTTPException(status_code=404, detail='Company not found')
 
-    # For primary book, honor company.fiscal_year_start_month if updated via legacy settings endpoint
-    start_month = company.fiscal_year_start_month if book.is_primary else book.fiscal_year_start_month
+    # M-10: AssetBook.fiscal_year_start_month is the single authoritative fiscal calendar source
+    start_month = book.fiscal_year_start_month
     if start_month == 1:
         fy_label = f'FY{fiscal_year_start_year}'
     else:
@@ -304,6 +313,23 @@ def generate_fiscal_year_periods(
             detail=f'Accounting periods already exist for {fy_label}: {", ".join(sorted(existing))}',
         )
 
+    # L-3: Prevent date-range overlaps with any existing custom/stub periods in the same book
+    fy_start = planned[0][1]
+    fy_end = planned[-1][2]
+    overlapping = db.scalar(
+        select(AccountingPeriod.period).where(
+            AccountingPeriod.company_id == company_id,
+            AccountingPeriod.book_id == book.id,
+            AccountingPeriod.start_date <= fy_end,
+            AccountingPeriod.end_date >= fy_start,
+        ).limit(1)
+    )
+    if overlapping is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Generated FY {fy_label} overlaps existing accounting period {overlapping}',
+        )
+
     created: list[AccountingPeriod] = []
     for period_key, start_dt, end_dt in planned:
         row = AccountingPeriod(
@@ -311,6 +337,7 @@ def generate_fiscal_year_periods(
             book_id=book.id,
             fiscal_year_label=fy_label,
             period=period_key,
+            period_type='monthly',
             start_date=start_dt,
             end_date=end_dt,
             status='open',
@@ -347,6 +374,85 @@ def generate_fiscal_year_periods(
     return created
 
 
+def create_custom_accounting_period(
+    db: Session,
+    company_id: UUID,
+    payload: AccountingPeriodCustomCreate,
+    user_id: UUID,
+    *,
+    book_id: UUID | None = None,
+) -> AccountingPeriod:
+    """Create a book-scoped custom or stub fiscal period with strict non-overlap enforcement (L-3)."""
+    # Tier 0: AssetBook (FOR UPDATE serializes concurrent period creation on the same book)
+    book = resolve_company_book(db, company_id, book_id, lock_mode='update')
+
+    existing_key = db.scalar(
+        select(AccountingPeriod.id).where(
+            AccountingPeriod.company_id == company_id,
+            AccountingPeriod.book_id == book.id,
+            AccountingPeriod.period == payload.period,
+        )
+    )
+    if existing_key is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Accounting period {payload.period} already exists in this book',
+        )
+
+    overlapping = db.scalar(
+        select(AccountingPeriod.period).where(
+            AccountingPeriod.company_id == company_id,
+            AccountingPeriod.book_id == book.id,
+            AccountingPeriod.start_date <= payload.end_date,
+            AccountingPeriod.end_date >= payload.start_date,
+        ).limit(1)
+    )
+    if overlapping is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Period date range [{payload.start_date}, {payload.end_date}] overlaps existing period {overlapping}',
+        )
+
+    row = AccountingPeriod(
+        id=uuid4(),
+        company_id=company_id,
+        book_id=book.id,
+        fiscal_year_label=payload.fiscal_year_label.strip(),
+        period=payload.period.strip(),
+        period_type=payload.period_type,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        status='open',
+    )
+    db.add(row)
+    record_security_event(
+        db,
+        action='accounting_period_custom_created',
+        entity_type='AccountingPeriod',
+        entity_id=str(row.id),
+        actor_id=user_id,
+        company_id=company_id,
+        changes={
+            'book_id': str(book.id),
+            'fiscal_year_label': row.fiscal_year_label,
+            'period': row.period,
+            'period_type': row.period_type,
+            'start_date': row.start_date.isoformat(),
+            'end_date': row.end_date.isoformat(),
+        },
+    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Accounting period {payload.period} conflicts with an existing period',
+        ) from exc
+    db.refresh(row)
+    return row
+
+
 def list_accounting_periods(
     db: Session,
     company_id: UUID,
@@ -364,7 +470,7 @@ def list_accounting_periods(
         stmt = stmt.where(AccountingPeriod.fiscal_year_label == fiscal_year_label)
     if status_filter:
         stmt = stmt.where(AccountingPeriod.status == status_filter)
-    return list(db.scalars(stmt.order_by(AccountingPeriod.period.asc())).all())
+    return list(db.scalars(stmt.order_by(AccountingPeriod.start_date.asc(), AccountingPeriod.period.asc())).all())
 
 
 def close_accounting_period(
@@ -501,6 +607,25 @@ def reopen_accounting_period(
     return period_row
 
 
+def _policy_snapshot(policy: AssetCategoryFinancialPolicy) -> dict:
+    return {
+        'version_number': policy.version_number,
+        'effective_from': policy.effective_from.isoformat(),
+        'effective_to': policy.effective_to.isoformat() if policy.effective_to else None,
+        'status': policy.status,
+        'is_fixed_asset_class': policy.is_fixed_asset_class,
+        'depreciation_method': policy.depreciation_method,
+        'useful_life_months': policy.useful_life_months,
+        'residual_value_percent': str(policy.residual_value_percent),
+        'capitalization_threshold': str(policy.capitalization_threshold),
+        'wdv_annual_rate': str(policy.wdv_annual_rate) if policy.wdv_annual_rate is not None else None,
+        'asset_gl_code': policy.asset_gl_code,
+        'accum_depr_gl_code': policy.accum_depr_gl_code,
+        'depr_expense_gl_code': policy.depr_expense_gl_code,
+        'change_reason': policy.change_reason,
+    }
+
+
 def list_category_financial_policies(
     db: Session,
     company_id: UUID,
@@ -514,6 +639,7 @@ def list_category_financial_policies(
             .where(
                 AssetCategoryFinancialPolicy.company_id == company_id,
                 AssetCategoryFinancialPolicy.book_id == book.id,
+                AssetCategoryFinancialPolicy.status == 'active',
             )
             .order_by(AssetCategoryFinancialPolicy.category_id.asc())
         ).all()
@@ -534,11 +660,325 @@ def get_category_financial_policy(
             AssetCategoryFinancialPolicy.company_id == company_id,
             AssetCategoryFinancialPolicy.book_id == book.id,
             AssetCategoryFinancialPolicy.category_id == category_id,
+            AssetCategoryFinancialPolicy.status == 'active',
         )
     )
     if policy is None:
         raise HTTPException(status_code=404, detail='Asset category financial policy is not configured')
     return policy
+
+
+def list_category_policy_versions(
+    db: Session,
+    company_id: UUID,
+    category_id: UUID,
+    *,
+    book_id: UUID | None = None,
+) -> list[AssetCategoryFinancialPolicy]:
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    get_scoped(db, AssetCategory, company_id, category_id, 'AssetCategory')
+    return list(
+        db.scalars(
+            select(AssetCategoryFinancialPolicy)
+            .where(
+                AssetCategoryFinancialPolicy.company_id == company_id,
+                AssetCategoryFinancialPolicy.book_id == book.id,
+                AssetCategoryFinancialPolicy.category_id == category_id,
+            )
+            .order_by(AssetCategoryFinancialPolicy.version_number.desc())
+        ).all()
+    )
+
+
+def resolve_effective_category_policy(
+    db: Session,
+    company_id: UUID,
+    category_id: UUID,
+    as_of_date: date,
+    *,
+    book_id: UUID | None = None,
+) -> AssetCategoryFinancialPolicy:
+    """Deterministically resolve the single active or historical superseded policy covering as_of_date."""
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    get_scoped(db, AssetCategory, company_id, category_id, 'AssetCategory')
+    matches = list(
+        db.scalars(
+            select(AssetCategoryFinancialPolicy)
+            .where(
+                AssetCategoryFinancialPolicy.company_id == company_id,
+                AssetCategoryFinancialPolicy.book_id == book.id,
+                AssetCategoryFinancialPolicy.category_id == category_id,
+                AssetCategoryFinancialPolicy.status.in_(('active', 'superseded')),
+                AssetCategoryFinancialPolicy.effective_from <= as_of_date,
+                (
+                    AssetCategoryFinancialPolicy.effective_to.is_(None)
+                    | (AssetCategoryFinancialPolicy.effective_to >= as_of_date)
+                ),
+            )
+            .order_by(AssetCategoryFinancialPolicy.version_number.desc())
+        ).all()
+    )
+    if not matches:
+        raise HTTPException(
+            status_code=404,
+            detail=f'No effective financial policy found for category on {as_of_date.isoformat()}',
+        )
+    if len(matches) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Ambiguous overlapping policy versions detected on {as_of_date.isoformat()}',
+        )
+    return matches[0]
+
+
+def create_category_policy_version(
+    db: Session,
+    company_id: UUID,
+    category_id: UUID,
+    payload: AssetCategoryFinancialPolicyVersionCreate,
+    user_id: UUID,
+    *,
+    book_id: UUID | None = None,
+) -> AssetCategoryFinancialPolicy:
+    """Create a new draft financial policy version scoped by (company_id, book_id, category_id, version_number)."""
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+    category = db.scalar(
+        select(AssetCategory)
+        .where(AssetCategory.company_id == company_id, AssetCategory.id == category_id)
+        .with_for_update(key_share=True)
+    )
+    if category is None:
+        raise HTTPException(status_code=404, detail='AssetCategory not found')
+
+    max_ver = db.scalar(
+        select(func.max(AssetCategoryFinancialPolicy.version_number)).where(
+            AssetCategoryFinancialPolicy.company_id == company_id,
+            AssetCategoryFinancialPolicy.book_id == book.id,
+            AssetCategoryFinancialPolicy.category_id == category_id,
+        )
+    ) or 0
+
+    policy = AssetCategoryFinancialPolicy(
+        id=uuid4(),
+        company_id=company_id,
+        book_id=book.id,
+        category_id=category_id,
+        version_number=max_ver + 1,
+        effective_from=payload.effective_from,
+        effective_to=payload.effective_to,
+        status='draft',
+        is_fixed_asset_class=payload.is_fixed_asset_class,
+        depreciation_method=payload.depreciation_method,
+        useful_life_months=payload.useful_life_months,
+        residual_value_percent=payload.residual_value_percent,
+        capitalization_threshold=payload.capitalization_threshold,
+        wdv_annual_rate=payload.wdv_annual_rate,
+        asset_gl_code=payload.asset_gl_code,
+        accum_depr_gl_code=payload.accum_depr_gl_code,
+        depr_expense_gl_code=payload.depr_expense_gl_code,
+        created_by_id=user_id,
+        change_reason=payload.change_reason,
+    )
+    db.add(policy)
+    record_security_event(
+        db,
+        action='category_financial_policy_version_created',
+        entity_type='AssetCategoryFinancialPolicy',
+        entity_id=str(policy.id),
+        actor_id=user_id,
+        company_id=company_id,
+        changes={
+            'book_id': str(book.id),
+            'category_id': str(category_id),
+            'after': _policy_snapshot(policy),
+        },
+    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Policy version conflict; retry',
+        ) from exc
+    db.refresh(policy)
+    return policy
+
+
+def update_draft_policy_version(
+    db: Session,
+    company_id: UUID,
+    category_id: UUID,
+    version_id: UUID,
+    payload: AssetCategoryFinancialPolicyDraftUpdate,
+    user_id: UUID,
+    *,
+    book_id: UUID | None = None,
+) -> AssetCategoryFinancialPolicy:
+    """Update a draft policy version; strictly rejects active or superseded versions (409)."""
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+    policy = db.scalar(
+        select(AssetCategoryFinancialPolicy)
+        .where(
+            AssetCategoryFinancialPolicy.company_id == company_id,
+            AssetCategoryFinancialPolicy.book_id == book.id,
+            AssetCategoryFinancialPolicy.category_id == category_id,
+            AssetCategoryFinancialPolicy.id == version_id,
+        )
+        .with_for_update()
+    )
+    if policy is None:
+        raise HTTPException(status_code=404, detail='Policy version not found')
+    if policy.status != 'draft':
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot modify a '{policy.status}' financial policy version; create a new version instead",
+        )
+
+    updates = payload.model_dump(exclude_unset=True)
+    eff_method = updates.get('depreciation_method', policy.depreciation_method)
+    eff_wdv = updates['wdv_annual_rate'] if 'wdv_annual_rate' in updates else policy.wdv_annual_rate
+    if eff_method == 'straight_line' and eff_wdv is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='wdv_annual_rate must be null when depreciation_method is straight_line',
+        )
+    eff_from = updates.get('effective_from', policy.effective_from)
+    eff_to = updates['effective_to'] if 'effective_to' in updates else policy.effective_to
+    if eff_to is not None and eff_to < eff_from:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='effective_to cannot precede effective_from',
+        )
+
+    before = _policy_snapshot(policy)
+    for field, val in updates.items():
+        if val is not None or field in ('effective_to', 'wdv_annual_rate', 'asset_gl_code', 'accum_depr_gl_code', 'depr_expense_gl_code', 'change_reason'):
+            setattr(policy, field, val)
+
+    record_security_event(
+        db,
+        action='category_financial_policy_draft_updated',
+        entity_type='AssetCategoryFinancialPolicy',
+        entity_id=str(policy.id),
+        actor_id=user_id,
+        company_id=company_id,
+        changes={
+            'book_id': str(book.id),
+            'category_id': str(category_id),
+            'before': before,
+            'after': _policy_snapshot(policy),
+        },
+    )
+    db.commit()
+    db.refresh(policy)
+    return policy
+
+
+def activate_category_policy_version(
+    db: Session,
+    company_id: UUID,
+    category_id: UUID,
+    version_id: UUID,
+    user_id: UUID,
+    *,
+    book_id: UUID | None = None,
+) -> AssetCategoryFinancialPolicy:
+    """Atomically activate a draft policy version and supersede any prior active version."""
+    # Tier 0: AssetBook (FOR KEY SHARE) + AssetCategory (FOR NO KEY UPDATE) serializes concurrent activations
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+    category = db.scalar(
+        select(AssetCategory)
+        .where(AssetCategory.company_id == company_id, AssetCategory.id == category_id)
+        .with_for_update(key_share=True)
+    )
+    if category is None:
+        raise HTTPException(status_code=404, detail='AssetCategory not found')
+
+    # Lock all versions for this (company, book, category) in deterministic version order
+    versions = list(
+        db.scalars(
+            select(AssetCategoryFinancialPolicy)
+            .where(
+                AssetCategoryFinancialPolicy.company_id == company_id,
+                AssetCategoryFinancialPolicy.book_id == book.id,
+                AssetCategoryFinancialPolicy.category_id == category_id,
+            )
+            .order_by(AssetCategoryFinancialPolicy.version_number.asc())
+            .with_for_update()
+        ).all()
+    )
+    target = next((v for v in versions if v.id == version_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail='Policy version not found')
+    if target.status != 'draft':
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Only 'draft' policy versions can be activated (current status: '{target.status}')",
+        )
+
+    current_active = next((v for v in versions if v.status == 'active'), None)
+    if current_active is not None:
+        if target.effective_from <= current_active.effective_from:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f'New policy effective_from ({target.effective_from.isoformat()}) must be strictly after '
+                    f'current active effective_from ({current_active.effective_from.isoformat()})'
+                ),
+            )
+        # High-3: Never retroactively extend a bounded active policy's effective_to
+        if current_active.effective_to is None or current_active.effective_to >= target.effective_from:
+            current_active.effective_to = target.effective_from - timedelta(days=1)
+        current_active.status = 'superseded'
+
+    # Ensure zero effective-date overlap against any superseded versions
+    for hist in versions:
+        if hist.id == target.id or hist.status != 'superseded':
+            continue
+        hist_end = hist.effective_to
+        target_end = target.effective_to
+        overlaps = (hist_end is None or target.effective_from <= hist_end) and (
+            target_end is None or hist.effective_from <= target_end
+        )
+        if overlaps:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f'Policy effective range overlaps superseded version {hist.version_number}',
+            )
+
+    # Flush supersession before activating target so partial unique index on status='active' is satisfied
+    db.flush()
+
+    target.status = 'active'
+    target.approved_by_id = user_id
+    target.approved_at = datetime.now(timezone.utc)
+
+    record_security_event(
+        db,
+        action='category_financial_policy_version_activated',
+        entity_type='AssetCategoryFinancialPolicy',
+        entity_id=str(target.id),
+        actor_id=user_id,
+        company_id=company_id,
+        changes={
+            'book_id': str(book.id),
+            'category_id': str(category_id),
+            'superseded_version_id': str(current_active.id) if current_active else None,
+            'superseded_version_number': current_active.version_number if current_active else None,
+            'after': _policy_snapshot(target),
+        },
+    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Concurrent policy activation conflict; refresh and retry',
+        ) from exc
+    db.refresh(target)
+    return target
 
 
 def upsert_category_financial_policy(
@@ -550,10 +990,8 @@ def upsert_category_financial_policy(
     *,
     book_id: UUID | None = None,
 ) -> AssetCategoryFinancialPolicy:
-    # Tier 0: AssetBook (FOR KEY SHARE)
+    """Transitional FA-1 upsert wrapper using immutable policy versioning (never mutates active versions in-place)."""
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
-
-    # Lock category FOR NO KEY UPDATE to serialize concurrent policy upserts for the same (book, category)
     category = db.scalar(
         select(AssetCategory)
         .where(
@@ -565,60 +1003,85 @@ def upsert_category_financial_policy(
     if category is None:
         raise HTTPException(status_code=404, detail='AssetCategory not found')
 
-    policy = db.scalar(
-        select(AssetCategoryFinancialPolicy)
-        .where(
-            AssetCategoryFinancialPolicy.company_id == company_id,
-            AssetCategoryFinancialPolicy.book_id == book.id,
-            AssetCategoryFinancialPolicy.category_id == category_id,
-        )
-        .with_for_update()
+    versions = list(
+        db.scalars(
+            select(AssetCategoryFinancialPolicy)
+            .where(
+                AssetCategoryFinancialPolicy.company_id == company_id,
+                AssetCategoryFinancialPolicy.book_id == book.id,
+                AssetCategoryFinancialPolicy.category_id == category_id,
+            )
+            .order_by(AssetCategoryFinancialPolicy.version_number.asc())
+            .with_for_update()
+        ).all()
     )
+    current_active = next((v for v in versions if v.status == 'active'), None)
+    max_ver = versions[-1].version_number if versions else 0
+    created = current_active is None
+    before_snapshot = _policy_snapshot(current_active) if current_active is not None else None
 
-    created = policy is None
-    before_snapshot: dict | None = None
-    if policy is None:
-        policy = AssetCategoryFinancialPolicy(
-            id=uuid4(),
-            company_id=company_id,
-            book_id=book.id,
-            category_id=category_id,
-        )
-        db.add(policy)
+    if current_active is None:
+        new_eff_from = payload.effective_from or date(2000, 1, 1)
     else:
-        before_snapshot = {
-            'is_fixed_asset_class': policy.is_fixed_asset_class,
-            'depreciation_method': policy.depreciation_method,
-            'useful_life_months': policy.useful_life_months,
-            'residual_value_percent': str(policy.residual_value_percent),
-            'capitalization_threshold': str(policy.capitalization_threshold),
-            'wdv_annual_rate': str(policy.wdv_annual_rate) if policy.wdv_annual_rate is not None else None,
-            'asset_gl_code': policy.asset_gl_code,
-            'accum_depr_gl_code': policy.accum_depr_gl_code,
-            'depr_expense_gl_code': policy.depr_expense_gl_code,
-        }
+        requested_eff = payload.effective_from
+        if requested_eff is not None and requested_eff <= current_active.effective_from:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail='effective_from must be strictly after current active effective_from',
+            )
+        new_eff_from = requested_eff if requested_eff is not None else (current_active.effective_from + timedelta(days=1))
+        # High-3: Preserve bounded active effective_to if it already ended before new_eff_from
+        if current_active.effective_to is None or current_active.effective_to >= new_eff_from:
+            current_active.effective_to = new_eff_from - timedelta(days=1)
+        current_active.status = 'superseded'
 
-    policy.is_fixed_asset_class = payload.is_fixed_asset_class
-    policy.depreciation_method = payload.depreciation_method
-    policy.useful_life_months = payload.useful_life_months
-    policy.residual_value_percent = payload.residual_value_percent
-    policy.capitalization_threshold = payload.capitalization_threshold
-    policy.wdv_annual_rate = payload.wdv_annual_rate
-    policy.asset_gl_code = payload.asset_gl_code
-    policy.accum_depr_gl_code = payload.accum_depr_gl_code
-    policy.depr_expense_gl_code = payload.depr_expense_gl_code
+    # Medium-4: Validate effective_to >= new_eff_from and non-overlap against superseded versions
+    if payload.effective_to is not None and payload.effective_to < new_eff_from:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='effective_to cannot precede effective_from',
+        )
+    for hist in versions:
+        if hist.status != 'superseded':
+            continue
+        hist_end = hist.effective_to
+        target_end = payload.effective_to
+        overlaps = (hist_end is None or new_eff_from <= hist_end) and (
+            target_end is None or hist.effective_from <= target_end
+        )
+        if overlaps:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f'Policy effective range overlaps superseded version {hist.version_number}',
+            )
 
-    after_snapshot = {
-        'is_fixed_asset_class': policy.is_fixed_asset_class,
-        'depreciation_method': policy.depreciation_method,
-        'useful_life_months': policy.useful_life_months,
-        'residual_value_percent': str(policy.residual_value_percent),
-        'capitalization_threshold': str(policy.capitalization_threshold),
-        'wdv_annual_rate': str(policy.wdv_annual_rate) if policy.wdv_annual_rate is not None else None,
-        'asset_gl_code': policy.asset_gl_code,
-        'accum_depr_gl_code': policy.accum_depr_gl_code,
-        'depr_expense_gl_code': policy.depr_expense_gl_code,
-    }
+    if current_active is not None:
+        db.flush()
+
+    policy = AssetCategoryFinancialPolicy(
+        id=uuid4(),
+        company_id=company_id,
+        book_id=book.id,
+        category_id=category_id,
+        version_number=max_ver + 1,
+        effective_from=new_eff_from,
+        effective_to=payload.effective_to,
+        status='active',
+        is_fixed_asset_class=payload.is_fixed_asset_class,
+        depreciation_method=payload.depreciation_method,
+        useful_life_months=payload.useful_life_months,
+        residual_value_percent=payload.residual_value_percent,
+        capitalization_threshold=payload.capitalization_threshold,
+        wdv_annual_rate=payload.wdv_annual_rate,
+        asset_gl_code=payload.asset_gl_code,
+        accum_depr_gl_code=payload.accum_depr_gl_code,
+        depr_expense_gl_code=payload.depr_expense_gl_code,
+        created_by_id=user_id,
+        approved_by_id=user_id,
+        approved_at=datetime.now(timezone.utc),
+        change_reason=payload.change_reason,
+    )
+    db.add(policy)
 
     record_security_event(
         db,
@@ -631,7 +1094,7 @@ def upsert_category_financial_policy(
             'book_id': str(book.id),
             'category_id': str(category_id),
             'before': before_snapshot,
-            'after': after_snapshot,
+            'after': _policy_snapshot(policy),
         },
     )
 

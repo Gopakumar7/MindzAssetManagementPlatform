@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import (
+    AssetBook,
     AssetCategory,
     AssetDepreciationEntry,
     AssetDisposal,
@@ -60,6 +61,7 @@ from app.reference_service import (
 from app.security import (
     CurrentActor,
     actor_has_permission,
+    assert_company_wide_scope,
     assert_site_in_scope,
     current_actor,
     get_actor_site_scope,
@@ -141,7 +143,21 @@ def read_company(company_id: UUID, db: Session = Depends(get_db)):
 
 
 @router.patch('/companies/{company_id}', response_model=CompanyRead, dependencies=[Depends(require_permission('company.update'))])
-def edit_company(company_id: UUID, payload: CompanyUpdate, db: Session = Depends(get_db)):
+def edit_company(
+    company_id: UUID,
+    payload: CompanyUpdate,
+    actor: CurrentActor = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    # N-2 / Medium-5: Enforce unrestricted company-wide scope on company-level metadata edits
+    assert_company_wide_scope(
+        db,
+        actor.user.id,
+        company_id,
+        resource_type='Company',
+        attempted_action='company.update',
+        detail='Updating company details requires unrestricted company-level access',
+    )
     company = db.scalar(
         select(Company)
         .where(Company.id == company_id)
@@ -213,8 +229,21 @@ def edit_company(company_id: UUID, payload: CompanyUpdate, db: Session = Depends
 
 
 @router.get('/companies/{company_id}/settings', response_model=dict, dependencies=[Depends(require_permission('company.read'))])
-def get_company_settings(company_id: UUID, db: Session = Depends(get_db)):
+def get_company_settings(
+    company_id: UUID,
+    actor: CurrentActor = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
     company = get_company(db, company_id)
+    # N-2: Enforce unrestricted company-wide scope on organization settings
+    assert_company_wide_scope(
+        db,
+        actor.user.id,
+        company_id,
+        resource_type='CompanySettings',
+        attempted_action='company.settings.read',
+        detail='Viewing organization settings requires unrestricted company-level access',
+    )
     return {
         **(company.settings or {}),
         'fiscal_year_start_month': company.fiscal_year_start_month,
@@ -230,6 +259,15 @@ def update_company_settings(
     actor: CurrentActor = Depends(current_actor),
     db: Session = Depends(get_db),
 ):
+    # N-2: Enforce unrestricted company-wide scope before acquiring row lock (emits N-3 authz.scope.denied)
+    assert_company_wide_scope(
+        db,
+        actor.user.id,
+        company_id,
+        resource_type='CompanySettings',
+        attempted_action='company.settings.update',
+        detail='Updating organization settings requires unrestricted company-level access',
+    )
     # Tier 0 lock: serialize with concurrent return approvals
     company = db.scalar(
         select(Company)
@@ -285,6 +323,19 @@ def update_company_settings(
                     },
                 )
                 changed = True
+
+    # M-10: Keep primary AssetBook's authoritative fiscal calendar synchronized with Company settings
+    if changed and (payload.fiscal_year_start_month is not None or payload.depreciation_proration_mode is not None):
+        primary_book = db.scalar(
+            select(AssetBook)
+            .where(AssetBook.company_id == company.id, AssetBook.is_primary.is_(True))
+            .with_for_update()
+        )
+        if primary_book is not None:
+            if payload.fiscal_year_start_month is not None:
+                primary_book.fiscal_year_start_month = company.fiscal_year_start_month
+            if payload.depreciation_proration_mode is not None:
+                primary_book.proration_mode = company.depreciation_proration_mode
 
     if changed:
         db.add(company)

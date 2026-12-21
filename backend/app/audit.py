@@ -192,13 +192,16 @@ _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
         'net_book_value_at_disposal', 'gain_loss', 'notes', 'disposed_by_id',
     ),
     AccountingPeriod: (
-        'company_id', 'book_id', 'fiscal_year_label', 'period', 'start_date', 'end_date',
-        'status', 'closed_by_id', 'closed_at', 'reopened_by_id', 'reopened_at', 'reopen_reason',
+        'company_id', 'book_id', 'fiscal_year_label', 'period', 'period_type',
+        'start_date', 'end_date', 'status', 'closed_by_id', 'closed_at',
+        'reopened_by_id', 'reopened_at', 'reopen_reason',
     ),
     AssetCategoryFinancialPolicy: (
-        'company_id', 'book_id', 'category_id', 'is_fixed_asset_class', 'depreciation_method',
+        'company_id', 'book_id', 'category_id', 'version_number', 'effective_from',
+        'effective_to', 'status', 'is_fixed_asset_class', 'depreciation_method',
         'useful_life_months', 'residual_value_percent', 'capitalization_threshold',
         'wdv_annual_rate', 'asset_gl_code', 'accum_depr_gl_code', 'depr_expense_gl_code',
+        'created_by_id', 'approved_by_id', 'approved_at', 'change_reason',
     ),
     AssetAlert: (
         'company_id', 'alert_type', 'severity', 'status', 'title', 'entity_type', 'entity_id',
