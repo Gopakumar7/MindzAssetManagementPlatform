@@ -1079,16 +1079,16 @@ def get_verification_discrepancies_report(
 
 
 @router.get(
-    '/reports/asset-depreciation',
+    '/books/{book_id}/reports/asset-depreciation',
     response_model=list[AssetDepreciationReportItem],
 )
 def get_asset_depreciation_report(
     company_id: UUID,
+    book_id: UUID,
     category_id: UUID | None = Query(None),
     site_id: UUID | None = Query(None),
     location_id: UUID | None = Query(None),
     financial_status: str | None = Query(None),
-    book_id: UUID | None = Query(None),
     format: str | None = Query(None),
     actor: CurrentActor = Depends(require_permission('finance.read')),
     db: Session = Depends(get_db),
@@ -1182,16 +1182,16 @@ def get_asset_depreciation_report(
 
 
 @router.get(
-    '/reports/asset-disposals',
+    '/books/{book_id}/reports/asset-disposals',
     response_model=list[AssetDisposalReportItem],
 )
 def get_asset_disposals_report(
     company_id: UUID,
+    book_id: UUID,
     start_date: date | None = Query(None),
     end_date: date | None = Query(None),
     disposal_reason: str | None = Query(None),
     disposal_method: str | None = Query(None),
-    book_id: UUID | None = Query(None),
     format: str | None = Query(None),
     actor: CurrentActor = Depends(require_permission('finance.read')),
     db: Session = Depends(get_db),
@@ -1216,6 +1216,7 @@ def get_asset_disposals_report(
         .where(
             AssetDisposal.company_id == company_id,
             AssetDisposal.book_id == book.id,
+            AssetDisposal.approval_status == 'approved',
         ),
         allowed_sites,
     )
@@ -1278,24 +1279,28 @@ def get_asset_disposals_report(
 
 
 @router.get(
-    '/dashboard/financial',
+    '/books/{book_id}/dashboard/financial',
     response_model=FinancialDashboardMetric,
 )
 def get_financial_dashboard_metrics(
     company_id: UUID,
+    book_id: UUID,
     actor: CurrentActor = Depends(require_permission('finance.read')),
     db: Session = Depends(get_db),
 ):
     get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
     allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
 
-    # 1. Active / in-service financial summaries
+    # 1. Active / in-service financial summaries (strictly scoped to book.id)
     active_financials = db.scalars(
         apply_asset_site_scope(
             select(AssetFinancial)
             .join(Asset, (Asset.company_id == AssetFinancial.company_id) & (Asset.id == AssetFinancial.asset_id))
             .where(
                 AssetFinancial.company_id == company_id,
+                AssetFinancial.book_id == book.id,
                 AssetFinancial.financial_status.in_(['active', 'fully_depreciated']),
             ),
             allowed_sites,
@@ -1314,6 +1319,7 @@ def get_financial_dashboard_metrics(
             posted_count = db.scalar(
                 select(func.count(AssetDepreciationEntry.id)).where(
                     AssetDepreciationEntry.company_id == company_id,
+                    AssetDepreciationEntry.book_id == book.id,
                     AssetDepreciationEntry.asset_id == f.asset_id,
                 )
             ) or 0
@@ -1328,6 +1334,7 @@ def get_financial_dashboard_metrics(
             .join(Asset, (Asset.company_id == AssetFinancial.company_id) & (Asset.id == AssetFinancial.asset_id))
             .where(
                 AssetFinancial.company_id == company_id,
+                AssetFinancial.book_id == book.id,
                 AssetFinancial.financial_status == 'fully_depreciated',
                 Asset.status != 'disposed',
             ),
@@ -1335,12 +1342,16 @@ def get_financial_dashboard_metrics(
         )
     ) or 0
 
-    # Disposal aggregates
+    # Disposal aggregates (approved disposals only, strictly scoped to book.id)
     disposals = db.scalars(
         apply_asset_site_scope(
             select(AssetDisposal)
             .join(Asset, (Asset.company_id == AssetDisposal.company_id) & (Asset.id == AssetDisposal.asset_id))
-            .where(AssetDisposal.company_id == company_id),
+            .where(
+                AssetDisposal.company_id == company_id,
+                AssetDisposal.book_id == book.id,
+                AssetDisposal.approval_status == 'approved',
+            ),
             allowed_sites,
         )
     ).all()

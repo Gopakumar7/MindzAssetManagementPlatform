@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.audit import record_security_event
+from app.security import emit_sod_denied
 from app.models import (
     AccountingPeriod,
     Asset,
@@ -39,7 +40,6 @@ from app.schemas import (
     AssetBookCreate,
     AssetBookUpdate,
     AssetCategoryFinancialPolicyDraftUpdate,
-    AssetCategoryFinancialPolicyUpsert,
     AssetCategoryFinancialPolicyVersionCreate,
     AssetDisposalCreate,
     AssetFinancialAdjust,
@@ -54,27 +54,23 @@ from app.services import get_scoped, record_history
 def resolve_company_book(
     db: Session,
     company_id: UUID,
-    book_id: UUID | None = None,
+    book_id: UUID,
     *,
     require_active: bool = True,
     lock_mode: str | None = None,
 ) -> AssetBook:
     """Resolve and optionally lock an AssetBook belonging to company_id (Tier 0).
 
-    Transitional CP2 bridge (scheduled for removal in S1-CP4): when book_id is None,
-    resolves the company's single primary statutory book. When book_id is provided,
-    strictly enforces company ownership (404 on mismatch).
+    Explicit book_id is mandatory (S1-CP4): implicit primary-book fallback is removed.
+    Strictly enforces company ownership (404 on mismatch).
     """
-    if book_id is not None:
-        stmt = select(AssetBook).where(
-            AssetBook.company_id == company_id,
-            AssetBook.id == book_id,
-        )
-    else:
-        stmt = select(AssetBook).where(
-            AssetBook.company_id == company_id,
-            AssetBook.is_primary.is_(True),
-        )
+    if book_id is None:
+        raise ValueError('Explicit book_id is required')
+
+    stmt = select(AssetBook).where(
+        AssetBook.company_id == company_id,
+        AssetBook.id == book_id,
+    )
 
     if lock_mode == 'update':
         stmt = stmt.with_for_update()
@@ -85,9 +81,7 @@ def resolve_company_book(
 
     book = db.scalar(stmt)
     if book is None:
-        if book_id is not None:
-            raise HTTPException(status_code=404, detail='Accounting book not found in this company')
-        raise HTTPException(status_code=404, detail='Primary accounting book not found for this company')
+        raise HTTPException(status_code=404, detail='Accounting book not found in this company')
     if require_active and book.status != 'active':
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -229,15 +223,15 @@ def assert_period_open(
     company_id: UUID,
     period: str,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AccountingPeriod | None:
     """Enforce book-scoped accounting period existence & open-state guard (Tier 1).
 
-    Caller MUST hold Tier 0 AssetBook lock (or provide book_id after locking AssetBook).
+    Caller MUST hold Tier 0 AssetBook lock and supply explicit book_id.
     """
-    resolved_book_id = book_id if book_id is not None else resolve_company_book(
-        db, company_id, None, lock_mode='key_share'
-    ).id
+    if book_id is None:
+        raise ValueError('Explicit book_id is required')
+    resolved_book_id = book_id
     period_row = db.scalar(
         select(AccountingPeriod)
         .where(
@@ -277,7 +271,7 @@ def generate_fiscal_year_periods(
     fiscal_year_start_year: int,
     user_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> list[AccountingPeriod]:
     """Generate 12 contiguous monthly AccountingPeriod rows for a book's fiscal year."""
     # Tier 0: AssetBook (FOR UPDATE serializes concurrent FY generation on the same book;
@@ -380,7 +374,7 @@ def create_custom_accounting_period(
     payload: AccountingPeriodCustomCreate,
     user_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AccountingPeriod:
     """Create a book-scoped custom or stub fiscal period with strict non-overlap enforcement (L-3)."""
     # Tier 0: AssetBook (FOR UPDATE serializes concurrent period creation on the same book)
@@ -459,7 +453,7 @@ def list_accounting_periods(
     fiscal_year_label: str | None = None,
     status_filter: str | None = None,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> list[AccountingPeriod]:
     book = resolve_company_book(db, company_id, book_id, require_active=False)
     stmt = select(AccountingPeriod).where(
@@ -479,21 +473,10 @@ def close_accounting_period(
     period_id: UUID,
     user_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AccountingPeriod:
     # Tier 0: AssetBook (FOR KEY SHARE) before Tier 1: AccountingPeriod (FOR UPDATE)
-    if book_id is not None:
-        book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
-    else:
-        target_book_id = db.scalar(
-            select(AccountingPeriod.book_id).where(
-                AccountingPeriod.company_id == company_id,
-                AccountingPeriod.id == period_id,
-            )
-        )
-        if target_book_id is None:
-            raise HTTPException(status_code=404, detail='Accounting period not found')
-        book = resolve_company_book(db, company_id, target_book_id, lock_mode='key_share')
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
 
     period_row = db.scalar(
         select(AccountingPeriod)
@@ -542,7 +525,7 @@ def reopen_accounting_period(
     reason: str,
     user_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AccountingPeriod:
     cleaned_reason = (reason or '').strip()
     if not cleaned_reason:
@@ -552,18 +535,7 @@ def reopen_accounting_period(
         )
 
     # Tier 0: AssetBook (FOR KEY SHARE) before Tier 1: AccountingPeriod (FOR UPDATE)
-    if book_id is not None:
-        book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
-    else:
-        target_book_id = db.scalar(
-            select(AccountingPeriod.book_id).where(
-                AccountingPeriod.company_id == company_id,
-                AccountingPeriod.id == period_id,
-            )
-        )
-        if target_book_id is None:
-            raise HTTPException(status_code=404, detail='Accounting period not found')
-        book = resolve_company_book(db, company_id, target_book_id, lock_mode='key_share')
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
 
     period_row = db.scalar(
         select(AccountingPeriod)
@@ -630,7 +602,7 @@ def list_category_financial_policies(
     db: Session,
     company_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> list[AssetCategoryFinancialPolicy]:
     book = resolve_company_book(db, company_id, book_id, require_active=False)
     return list(
@@ -651,7 +623,7 @@ def get_category_financial_policy(
     company_id: UUID,
     category_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AssetCategoryFinancialPolicy:
     book = resolve_company_book(db, company_id, book_id, require_active=False)
     get_scoped(db, AssetCategory, company_id, category_id, 'AssetCategory')
@@ -673,7 +645,7 @@ def list_category_policy_versions(
     company_id: UUID,
     category_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> list[AssetCategoryFinancialPolicy]:
     book = resolve_company_book(db, company_id, book_id, require_active=False)
     get_scoped(db, AssetCategory, company_id, category_id, 'AssetCategory')
@@ -696,7 +668,7 @@ def resolve_effective_category_policy(
     category_id: UUID,
     as_of_date: date,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AssetCategoryFinancialPolicy:
     """Deterministically resolve the single active or historical superseded policy covering as_of_date."""
     book = resolve_company_book(db, company_id, book_id, require_active=False)
@@ -738,7 +710,7 @@ def create_category_policy_version(
     payload: AssetCategoryFinancialPolicyVersionCreate,
     user_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AssetCategoryFinancialPolicy:
     """Create a new draft financial policy version scoped by (company_id, book_id, category_id, version_number)."""
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
@@ -813,7 +785,7 @@ def update_draft_policy_version(
     payload: AssetCategoryFinancialPolicyDraftUpdate,
     user_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AssetCategoryFinancialPolicy:
     """Update a draft policy version; strictly rejects active or superseded versions (409)."""
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
@@ -855,6 +827,8 @@ def update_draft_policy_version(
     for field, val in updates.items():
         if val is not None or field in ('effective_to', 'wdv_annual_rate', 'asset_gl_code', 'accum_depr_gl_code', 'depr_expense_gl_code', 'change_reason'):
             setattr(policy, field, val)
+    # Maker-checker integrity: modifying a draft makes the editor the maker so they cannot self-approve their own edits
+    policy.created_by_id = user_id
 
     record_security_event(
         db,
@@ -882,9 +856,12 @@ def activate_category_policy_version(
     version_id: UUID,
     user_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AssetCategoryFinancialPolicy:
-    """Atomically activate a draft policy version and supersede any prior active version."""
+    """Atomically activate a draft policy version and supersede any prior active version.
+
+    Enforces Segregation of Duties maker-checker (`approved_by_id != created_by_id`).
+    """
     # Tier 0: AssetBook (FOR KEY SHARE) + AssetCategory (FOR NO KEY UPDATE) serializes concurrent activations
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
     category = db.scalar(
@@ -915,6 +892,22 @@ def activate_category_policy_version(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Only 'draft' policy versions can be activated (current status: '{target.status}')",
+        )
+    if target.created_by_id is None or target.created_by_id == user_id:
+        emit_sod_denied(
+            db,
+            actor_id=user_id,
+            company_id=company_id,
+            control_name='policy_activation_maker_checker',
+            resource_type='AssetCategoryFinancialPolicy',
+            resource_id=str(target.id),
+            attempted_action='policy_version.activate',
+            denial_reason='maker_cannot_approve_own_policy_version',
+            maker_id=target.created_by_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Maker-checker violation: policy creator cannot approve/activate their own policy version',
         )
 
     current_active = next((v for v in versions if v.status == 'active'), None)
@@ -981,136 +974,6 @@ def activate_category_policy_version(
     return target
 
 
-def upsert_category_financial_policy(
-    db: Session,
-    company_id: UUID,
-    category_id: UUID,
-    payload: AssetCategoryFinancialPolicyUpsert,
-    user_id: UUID,
-    *,
-    book_id: UUID | None = None,
-) -> AssetCategoryFinancialPolicy:
-    """Transitional FA-1 upsert wrapper using immutable policy versioning (never mutates active versions in-place)."""
-    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
-    category = db.scalar(
-        select(AssetCategory)
-        .where(
-            AssetCategory.company_id == company_id,
-            AssetCategory.id == category_id,
-        )
-        .with_for_update(key_share=True)
-    )
-    if category is None:
-        raise HTTPException(status_code=404, detail='AssetCategory not found')
-
-    versions = list(
-        db.scalars(
-            select(AssetCategoryFinancialPolicy)
-            .where(
-                AssetCategoryFinancialPolicy.company_id == company_id,
-                AssetCategoryFinancialPolicy.book_id == book.id,
-                AssetCategoryFinancialPolicy.category_id == category_id,
-            )
-            .order_by(AssetCategoryFinancialPolicy.version_number.asc())
-            .with_for_update()
-        ).all()
-    )
-    current_active = next((v for v in versions if v.status == 'active'), None)
-    max_ver = versions[-1].version_number if versions else 0
-    created = current_active is None
-    before_snapshot = _policy_snapshot(current_active) if current_active is not None else None
-
-    if current_active is None:
-        new_eff_from = payload.effective_from or date(2000, 1, 1)
-    else:
-        requested_eff = payload.effective_from
-        if requested_eff is not None and requested_eff <= current_active.effective_from:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail='effective_from must be strictly after current active effective_from',
-            )
-        new_eff_from = requested_eff if requested_eff is not None else (current_active.effective_from + timedelta(days=1))
-        # High-3: Preserve bounded active effective_to if it already ended before new_eff_from
-        if current_active.effective_to is None or current_active.effective_to >= new_eff_from:
-            current_active.effective_to = new_eff_from - timedelta(days=1)
-        current_active.status = 'superseded'
-
-    # Medium-4: Validate effective_to >= new_eff_from and non-overlap against superseded versions
-    if payload.effective_to is not None and payload.effective_to < new_eff_from:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail='effective_to cannot precede effective_from',
-        )
-    for hist in versions:
-        if hist.status != 'superseded':
-            continue
-        hist_end = hist.effective_to
-        target_end = payload.effective_to
-        overlaps = (hist_end is None or new_eff_from <= hist_end) and (
-            target_end is None or hist.effective_from <= target_end
-        )
-        if overlaps:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f'Policy effective range overlaps superseded version {hist.version_number}',
-            )
-
-    if current_active is not None:
-        db.flush()
-
-    policy = AssetCategoryFinancialPolicy(
-        id=uuid4(),
-        company_id=company_id,
-        book_id=book.id,
-        category_id=category_id,
-        version_number=max_ver + 1,
-        effective_from=new_eff_from,
-        effective_to=payload.effective_to,
-        status='active',
-        is_fixed_asset_class=payload.is_fixed_asset_class,
-        depreciation_method=payload.depreciation_method,
-        useful_life_months=payload.useful_life_months,
-        residual_value_percent=payload.residual_value_percent,
-        capitalization_threshold=payload.capitalization_threshold,
-        wdv_annual_rate=payload.wdv_annual_rate,
-        asset_gl_code=payload.asset_gl_code,
-        accum_depr_gl_code=payload.accum_depr_gl_code,
-        depr_expense_gl_code=payload.depr_expense_gl_code,
-        created_by_id=user_id,
-        approved_by_id=user_id,
-        approved_at=datetime.now(timezone.utc),
-        change_reason=payload.change_reason,
-    )
-    db.add(policy)
-
-    record_security_event(
-        db,
-        action='category_financial_policy_created' if created else 'category_financial_policy_updated',
-        entity_type='AssetCategoryFinancialPolicy',
-        entity_id=str(policy.id),
-        actor_id=user_id,
-        company_id=company_id,
-        changes={
-            'book_id': str(book.id),
-            'category_id': str(category_id),
-            'before': before_snapshot,
-            'after': _policy_snapshot(policy),
-        },
-    )
-
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail='Category financial policy was concurrently modified; refresh and retry',
-        ) from exc
-
-    db.refresh(policy)
-    return policy
-
-
 def calculate_monthly_depreciation(
     capitalised_cost: Decimal,
     residual_value: Decimal,
@@ -1132,7 +995,7 @@ def get_or_create_financial(
     asset: Asset,
     defaults: AssetFinancialCreate | None = None,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
     flush: bool = True,
 ) -> AssetFinancial:
     """Retrieves existing book-scoped financial profile or creates a default one."""
@@ -1218,7 +1081,7 @@ def calculate_depreciation_schedule(
     company_id: UUID,
     asset_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> list[DepreciationScheduleItem]:
     """Generates the straight-line monthly depreciation schedule (posted and projected entries)."""
     book = resolve_company_book(db, company_id, book_id, require_active=False)
@@ -1347,7 +1210,7 @@ def post_single_depreciation(
     user_id: UUID,
     notes: str | None = None,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AssetDepreciationEntry:
     """Authoritative service for posting depreciation on a single asset in a specific book."""
     try:
@@ -1402,12 +1265,13 @@ def post_single_depreciation(
             detail=f'Cannot post depreciation for period {period} prior to depreciation start date {financial.depreciation_start_date}',
         )
 
-    # Boundary check 2: Disposal cutoff (FIN-04)
+    # Boundary check 2: Disposal cutoff (FIN-04 — approved disposals only; pending requests do not retire the asset)
     disposal = db.scalar(
         select(AssetDisposal).where(
             AssetDisposal.company_id == company_id,
             AssetDisposal.book_id == book.id,
             AssetDisposal.asset_id == asset_id,
+            AssetDisposal.approval_status == 'approved',
         )
     )
     if disposal is not None:
@@ -1529,7 +1393,7 @@ def post_batch_depreciation(
     notes: str | None = None,
     allowed_site_ids: set[UUID] | None = None,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> BatchDepreciationResult:
     """Authoritative service for posting batch monthly depreciation with transaction atomicity.
 
@@ -1653,12 +1517,13 @@ def post_batch_depreciation(
             })
             continue
 
-        # Check disposal cutoff (FIN-04: exclude assets disposed in or prior to period)
+        # Check disposal cutoff (FIN-04: exclude assets with approved disposals only)
         disposal = db.scalar(
             select(AssetDisposal).where(
                 AssetDisposal.company_id == company_id,
                 AssetDisposal.book_id == book.id,
                 AssetDisposal.asset_id == fin.asset_id,
+                AssetDisposal.approval_status == 'approved',
             )
         )
         if disposal is not None:
@@ -1783,9 +1648,16 @@ def dispose_asset(
     payload: AssetDisposalCreate,
     user_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AssetDisposal:
-    """Authoritative asset retirement/disposal workflow with cutoff enforcement and gain/loss calculation."""
+    """Authoritative asset retirement/disposal workflow with cutoff enforcement, gain/loss calculation,
+    and optional two-step maker-checker approval when Company.require_disposal_approval is True.
+    """
+    company = db.get(Company, company_id)
+    if company is None:
+        raise HTTPException(status_code=404, detail='Company not found')
+    require_approval = bool(company.require_disposal_approval)
+
     # Tier 0: AssetBook (FOR KEY SHARE)
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
 
@@ -1842,6 +1714,19 @@ def dispose_asset(
         financial = get_or_create_financial(db, company_id, asset, book_id=book.id)
         db.flush()
 
+    existing_disposal = db.scalar(
+        select(AssetDisposal.id).where(
+            AssetDisposal.company_id == company_id,
+            AssetDisposal.book_id == book.id,
+            AssetDisposal.asset_id == asset_id,
+        )
+    )
+    if existing_disposal is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='A disposal record already exists for this asset in this accounting book',
+        )
+
     # Disposal cutoff validation (per book):
     future_posted = db.scalar(
         select(AssetDepreciationEntry.period).where(
@@ -1875,18 +1760,22 @@ def dispose_asset(
         gain_loss=gain_loss,
         notes=payload.notes,
         disposed_by_id=user_id,
+        approval_status='pending_approval' if require_approval else 'approved',
+        requested_by_id=user_id,
+        approved_by_id=None,
+        approved_at=None,
     )
     db.add(disposal)
 
-    old_status = asset.status
-    asset.status = 'disposed'
-    financial.financial_status = 'disposed'
-
-    record_history(db, asset, 'disposed', 'status', old_status, 'disposed')
+    if not require_approval:
+        old_status = asset.status
+        asset.status = 'disposed'
+        financial.financial_status = 'disposed'
+        record_history(db, asset, 'disposed', 'status', old_status, 'disposed')
 
     record_security_event(
         db,
-        action='asset_disposed',
+        action='disposal.requested' if require_approval else 'asset_disposed',
         entity_type='AssetDisposal',
         entity_id=str(disposal.id),
         actor_id=user_id,
@@ -1895,10 +1784,170 @@ def dispose_asset(
             'book_id': str(book.id),
             'asset_id': str(asset_id),
             'asset_number': asset.asset_number,
+            'approval_status': disposal.approval_status,
             'disposal_date': payload.disposal_date.isoformat(),
             'disposal_reason': payload.disposal_reason,
             'disposal_method': payload.disposal_method,
             'sale_proceeds': str(payload.sale_proceeds),
+            'net_book_value_at_disposal': str(nbv_at_disposal),
+            'gain_loss': str(gain_loss),
+        },
+    )
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Disposal record conflict; refresh and retry',
+        ) from exc
+    db.refresh(disposal)
+    return disposal
+
+
+def approve_asset_disposal(
+    db: Session,
+    company_id: UUID,
+    asset_id: UUID,
+    user_id: UUID,
+    *,
+    book_id: UUID,
+) -> AssetDisposal:
+    """Approve a pending asset disposal with strict maker-checker enforcement (`approved_by_id != requested_by_id`)."""
+    # Plain read first to determine cutoff period so canonical lock order (Tier 0 -> 1 -> 2 -> 3) is preserved
+    precheck = db.scalar(
+        select(AssetDisposal.disposal_date).where(
+            AssetDisposal.company_id == company_id,
+            AssetDisposal.book_id == book_id,
+            AssetDisposal.asset_id == asset_id,
+        )
+    )
+    if precheck is None:
+        raise HTTPException(status_code=404, detail='Pending disposal record not found for this asset')
+
+    # Tier 0: AssetBook (FOR KEY SHARE)
+    book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
+
+    # Tier 1: AccountingPeriod (FOR SHARE)
+    disposal_cutoff_period = precheck.strftime('%Y-%m')
+    assert_period_open(db, company_id, disposal_cutoff_period, book_id=book.id)
+
+    # Tier 2: Asset (FOR NO KEY UPDATE)
+    asset = db.scalar(
+        select(Asset)
+        .where(Asset.company_id == company_id, Asset.id == asset_id)
+        .with_for_update(key_share=True)
+    )
+    if asset is None:
+        raise HTTPException(status_code=404, detail='Asset not found')
+
+    # Tier 3: AssetFinancial (FOR UPDATE) -> AssetDisposal (FOR UPDATE)
+    financial = db.scalar(
+        select(AssetFinancial)
+        .where(
+            AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
+            AssetFinancial.asset_id == asset_id,
+        )
+        .with_for_update()
+    )
+    if financial is None:
+        raise HTTPException(status_code=404, detail='Asset financial profile not found')
+
+    disposal = db.scalar(
+        select(AssetDisposal)
+        .where(
+            AssetDisposal.company_id == company_id,
+            AssetDisposal.book_id == book.id,
+            AssetDisposal.asset_id == asset_id,
+        )
+        .with_for_update()
+    )
+    if disposal is None:
+        raise HTTPException(status_code=404, detail='Pending disposal record not found for this asset')
+    if disposal.approval_status != 'pending_approval':
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Asset disposal is already approved',
+        )
+
+    maker_id = disposal.requested_by_id or disposal.disposed_by_id
+    if maker_id is None or maker_id == user_id:
+        emit_sod_denied(
+            db,
+            actor_id=user_id,
+            company_id=company_id,
+            control_name='disposal_approval_maker_checker',
+            resource_type='AssetDisposal',
+            resource_id=str(disposal.id),
+            attempted_action='disposal.approve',
+            denial_reason='maker_cannot_approve_own_disposal',
+            maker_id=maker_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Maker-checker violation: disposal requester cannot approve their own disposal',
+        )
+
+    if asset.status == 'reversed':
+        raise HTTPException(status_code=409, detail='Cannot approve disposal for a reversed asset')
+    if asset.status == 'disposed':
+        raise HTTPException(status_code=409, detail='Asset is already disposed')
+
+    active_assignment = db.scalar(
+        select(AssetAssignment.id).where(
+            AssetAssignment.company_id == company_id,
+            AssetAssignment.asset_id == asset_id,
+            AssetAssignment.status == 'active',
+        )
+    )
+    if active_assignment is not None:
+        raise HTTPException(
+            status_code=409,
+            detail='The asset has an active assignment. Return the asset before approving disposal.',
+        )
+
+    future_posted = db.scalar(
+        select(AssetDepreciationEntry.period).where(
+            AssetDepreciationEntry.company_id == company_id,
+            AssetDepreciationEntry.book_id == book.id,
+            AssetDepreciationEntry.asset_id == asset_id,
+            AssetDepreciationEntry.period > disposal_cutoff_period,
+        )
+    )
+    if future_posted is not None:
+        raise HTTPException(
+            status_code=422,
+            detail=f'Cannot approve disposal on {disposal.disposal_date} because depreciation was posted for later period {future_posted}',
+        )
+
+    nbv_at_disposal = financial.current_book_value
+    gain_loss = disposal.sale_proceeds - nbv_at_disposal
+    disposal.net_book_value_at_disposal = nbv_at_disposal
+    disposal.gain_loss = gain_loss
+    disposal.approval_status = 'approved'
+    disposal.approved_by_id = user_id
+    disposal.approved_at = datetime.now(timezone.utc)
+
+    old_status = asset.status
+    asset.status = 'disposed'
+    financial.financial_status = 'disposed'
+    record_history(db, asset, 'disposed', 'status', old_status, 'disposed')
+
+    record_security_event(
+        db,
+        action='disposal.approved',
+        entity_type='AssetDisposal',
+        entity_id=str(disposal.id),
+        actor_id=user_id,
+        company_id=company_id,
+        changes={
+            'book_id': str(book.id),
+            'asset_id': str(asset_id),
+            'asset_number': asset.asset_number,
+            'requested_by_id': str(maker_id),
+            'approved_by_id': str(user_id),
             'net_book_value_at_disposal': str(nbv_at_disposal),
             'gain_loss': str(gain_loss),
         },
@@ -1916,7 +1965,7 @@ def update_financial_profile(
     payload: AssetFinancialUpdate,
     user_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AssetFinancial:
     """Updates book-scoped financial profile, enforcing historical integrity if depreciation was already posted."""
     # Tier 0: AssetBook (FOR KEY SHARE)
@@ -2013,7 +2062,7 @@ def adjust_financial_profile(
     payload: AssetFinancialAdjust,
     user_id: UUID,
     *,
-    book_id: UUID | None = None,
+    book_id: UUID,
 ) -> AssetFinancial:
     """Prospective adjustment of useful life or residual value without rewriting historical posted entries."""
     # Tier 0: AssetBook (FOR KEY SHARE)

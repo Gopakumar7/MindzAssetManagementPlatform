@@ -208,8 +208,9 @@ def test_cp1_company_metadata_validation_and_coexistence(client, db_session):
     )
     assert asset_resp.status_code == 201, asset_resp.text
     asset_id = asset_resp.json()['id']
+    uae_book_id = client.get(f"/api/v1/companies/{uae['id']}/books").json()[0]['id']
     fin_resp = client.put(
-        f"/api/v1/companies/{uae['id']}/assets/{asset_id}/financial",
+        f"/api/v1/companies/{uae['id']}/books/{uae_book_id}/assets/{asset_id}/financial",
         json={
             'capitalised_cost': '3600.00',
             'currency': 'USD',
@@ -221,7 +222,7 @@ def test_cp1_company_metadata_validation_and_coexistence(client, db_session):
     )
     assert fin_resp.status_code == 200, fin_resp.text
     post_resp = client.post(
-        f"/api/v1/companies/{uae['id']}/assets/{asset_id}/depreciation-entries",
+        f"/api/v1/companies/{uae['id']}/books/{uae_book_id}/assets/{asset_id}/depreciation-entries",
         json={'period': '2026-01'},
     )
     assert post_resp.status_code == 201, post_resp.text

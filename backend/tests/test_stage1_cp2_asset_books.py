@@ -205,7 +205,7 @@ def test_cp2_multi_book_financial_isolation_and_fx_metadata(client, db_session):
 
     # Configure DIFFERENT financial profiles on the SAME asset in two books + Numeric(18,8) FX metadata
     fin_stat = client.put(
-        f'/api/v1/companies/{cid}/assets/{asset_id}/financial?book_id={stat_book_id}',
+        f'/api/v1/companies/{cid}/books/{stat_book_id}/assets/{asset_id}/financial',
         json={
             'capitalised_cost': '83456.7900',
             'currency': 'INR',
@@ -226,7 +226,7 @@ def test_cp2_multi_book_financial_isolation_and_fx_metadata(client, db_session):
     assert fin_stat.json()['book_id'] == stat_book_id
 
     fin_grp = client.put(
-        f'/api/v1/companies/{cid}/assets/{asset_id}/financial?book_id={grp_book_id}',
+        f'/api/v1/companies/{cid}/books/{grp_book_id}/assets/{asset_id}/financial',
         json={
             'capitalised_cost': '1000.0000',
             'currency': 'USD',
@@ -242,46 +242,66 @@ def test_cp2_multi_book_financial_isolation_and_fx_metadata(client, db_session):
 
     # Generate FY periods independently for both books
     p_stat = client.post(
-        f'/api/v1/companies/{cid}/accounting-periods/generate-fy?book_id={stat_book_id}',
+        f'/api/v1/companies/{cid}/books/{stat_book_id}/accounting-periods/generate-fy',
         json={'fiscal_year_start_year': 2026},
     )
     assert p_stat.status_code == 201
     p_grp = client.post(
-        f'/api/v1/companies/{cid}/accounting-periods/generate-fy?book_id={grp_book_id}',
+        f'/api/v1/companies/{cid}/books/{grp_book_id}/accounting-periods/generate-fy',
         json={'fiscal_year_start_year': 2026},
     )
     assert p_grp.status_code == 201
 
     # Close 2026-04 in statutory book ONLY -> statutory posting blocked (409), group_ifrs posting SUCCEEDS (201)
     apr_stat = next(p for p in p_stat.json() if p['period'] == '2026-04')
-    close_res = client.post(f"/api/v1/companies/{cid}/accounting-periods/{apr_stat['id']}/close?book_id={stat_book_id}")
+    close_res = client.post(f"/api/v1/companies/{cid}/books/{stat_book_id}/accounting-periods/{apr_stat['id']}/close")
     assert close_res.status_code == 200
 
     blocked_stat = client.post(
-        f'/api/v1/companies/{cid}/assets/{asset_id}/depreciation-entries?book_id={stat_book_id}',
+        f'/api/v1/companies/{cid}/books/{stat_book_id}/assets/{asset_id}/depreciation-entries',
         json={'period': '2026-04'},
     )
     assert blocked_stat.status_code == 409
 
     ok_grp = client.post(
-        f'/api/v1/companies/{cid}/assets/{asset_id}/depreciation-entries?book_id={grp_book_id}',
+        f'/api/v1/companies/{cid}/books/{grp_book_id}/assets/{asset_id}/depreciation-entries',
         json={'period': '2026-04'},
     )
     assert ok_grp.status_code == 201, ok_grp.text
     assert ok_grp.json()['book_id'] == grp_book_id
 
-    # Category financial policies are isolated per book
-    pol_stat = client.put(
-        f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}?book_id={stat_book_id}',
-        json={'useful_life_months': 36, 'residual_value_percent': '5.00'},
+    # Category financial policies are isolated per book (drafted by asset_manager, activated by admin)
+    role_am = db_session.scalar(select(Role).where(Role.scope == 'company', Role.code == 'asset_manager'))
+    maker = User(email='cp2-pol-maker@example.invalid', password_hash=password_hasher.hash('Secret-Pass-123!'), is_active=True)
+    db_session.add(maker)
+    db_session.flush()
+    db_session.add(CompanyMembership(company_id=UUID(cid), user_id=maker.id, role_id=role_am.id, status='active'))
+    db_session.commit()
+
+    # Login as maker to draft policies in both books
+    assert client.post('/api/v1/auth/login', json={'email': 'cp2-pol-maker@example.invalid', 'password': 'Secret-Pass-123!'}).status_code == 200
+    client.headers['X-CSRF-Token'] = client.cookies['mindzen_csrf']
+    pol_stat = client.post(
+        f'/api/v1/companies/{cid}/books/{stat_book_id}/policies/{cat_id}/versions',
+        json={'effective_from': '2026-04-01', 'useful_life_months': 36, 'residual_value_percent': '5.00'},
     )
-    pol_grp = client.put(
-        f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}?book_id={grp_book_id}',
-        json={'useful_life_months': 60, 'residual_value_percent': '0.00'},
+    pol_grp = client.post(
+        f'/api/v1/companies/{cid}/books/{grp_book_id}/policies/{cat_id}/versions',
+        json={'effective_from': '2026-04-01', 'useful_life_months': 60, 'residual_value_percent': '0.00'},
     )
-    assert pol_stat.status_code == 200 and pol_grp.status_code == 200
-    assert client.get(f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}?book_id={stat_book_id}').json()['useful_life_months'] == 36
-    assert client.get(f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}?book_id={grp_book_id}').json()['useful_life_months'] == 60
+    assert pol_stat.status_code == 201 and pol_grp.status_code == 201
+
+    # Login back as admin (checker) to activate both
+    assert client.post('/api/v1/auth/login', json={'email': 'test-admin@example.invalid', 'password': 'Correct-Horse-42!'}).status_code == 200
+    client.headers['X-CSRF-Token'] = client.cookies['mindzen_csrf']
+    assert client.post(
+        f"/api/v1/companies/{cid}/books/{stat_book_id}/policies/{cat_id}/versions/{pol_stat.json()['id']}/activate"
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/companies/{cid}/books/{grp_book_id}/policies/{cat_id}/versions/{pol_grp.json()['id']}/activate"
+    ).status_code == 200
+    assert client.get(f'/api/v1/companies/{cid}/books/{stat_book_id}/policies/{cat_id}').json()['useful_life_months'] == 36
+    assert client.get(f'/api/v1/companies/{cid}/books/{grp_book_id}/policies/{cat_id}').json()['useful_life_months'] == 60
 
 
 def test_cp2_membership_book_scope_and_db_constraints(client, db_session):
@@ -394,7 +414,7 @@ def test_cp2_membership_book_scope_and_db_constraints(client, db_session):
     listed = client.get(f'/api/v1/companies/{cid1}/books').json()
     assert [b['id'] for b in listed] == [stat_id]
     ok_put = client.put(
-        f'/api/v1/companies/{cid1}/assets/{asset1}/financial?book_id={stat_id}',
+        f'/api/v1/companies/{cid1}/books/{stat_id}/assets/{asset1}/financial',
         json={
             'capitalised_cost': '1200.00',
             'currency': 'INR',
@@ -406,11 +426,11 @@ def test_cp2_membership_book_scope_and_db_constraints(client, db_session):
     )
     assert ok_put.status_code == 200
 
-    # Denied: accessing or mutating grp_id returns 403 and emits authz.book_scope.denied audit event
+    # Denied: accessing or mutating grp_id returns 403 and emits authz.scope.denied audit event
     denied_get = client.get(f'/api/v1/companies/{cid1}/books/{grp_id}')
     assert denied_get.status_code == 403
     denied_put = client.put(
-        f'/api/v1/companies/{cid1}/assets/{asset1}/financial?book_id={grp_id}',
+        f'/api/v1/companies/{cid1}/books/{grp_id}/assets/{asset1}/financial',
         json={
             'capitalised_cost': '1200.00',
             'currency': 'USD',
@@ -433,9 +453,9 @@ def test_cp2_membership_book_scope_and_db_constraints(client, db_session):
     assert denied_event.changes.get('scope_type') == 'book'
 
     # High-2: Report endpoints enforce book scope (403 on unauthorized book, 200 on authorized book)
-    assert client.get(f'/api/v1/companies/{cid1}/reports/asset-depreciation?book_id={grp_id}').status_code == 403
-    assert client.get(f'/api/v1/companies/{cid1}/reports/asset-disposals?book_id={grp_id}').status_code == 403
-    assert client.get(f'/api/v1/companies/{cid1}/reports/asset-depreciation?book_id={stat_id}').status_code == 200
+    assert client.get(f'/api/v1/companies/{cid1}/books/{grp_id}/reports/asset-depreciation').status_code == 403
+    assert client.get(f'/api/v1/companies/{cid1}/books/{grp_id}/reports/asset-disposals').status_code == 403
+    assert client.get(f'/api/v1/companies/{cid1}/books/{stat_id}/reports/asset-depreciation').status_code == 200
 
     # High-1: Deactivating all book scope rows MUST fail closed (403), NEVER escalate to unrestricted!
     scope_row = db_session.scalar(

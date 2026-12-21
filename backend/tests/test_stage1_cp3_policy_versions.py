@@ -56,7 +56,7 @@ def _run_alembic(db_url: str, *args: str) -> None:
     assert result.returncode == 0, f'alembic {args} failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}'
 
 
-def test_cp3_immutable_policy_version_lifecycle_and_resolution(client):
+def test_cp3_immutable_policy_version_lifecycle_and_resolution(client, db_session):
     co = client.post(
         '/api/v1/companies',
         json={'code': 'CP3POL', 'name': 'Policy Version Corp', 'localization_pack_code': 'IN-v1'},
@@ -65,9 +65,21 @@ def test_cp3_immutable_policy_version_lifecycle_and_resolution(client):
     book_id = client.get(f'/api/v1/companies/{cid}/books').json()[0]['id']
     cat_id = client.get(f'/api/v1/companies/{cid}/categories').json()[0]['id']
 
-    # 1. Create v1 in draft
+    # Provision a distinct approver (company_administrator) to satisfy CP4 maker-checker SoD
+    role_ca = db_session.scalar(select(Role).where(Role.scope == 'company', Role.code == 'company_administrator'))
+    approver = User(email='cp3-approver@example.invalid', password_hash=password_hasher.hash('Secret-Pass-123!'), is_active=True)
+    db_session.add(approver)
+    db_session.flush()
+    db_session.add(CompanyMembership(company_id=UUID(cid), user_id=approver.id, role_id=role_ca.id, status='active'))
+    db_session.commit()
+
+    def _login(email: str, pw: str):
+        assert client.post('/api/v1/auth/login', json={'email': email, 'password': pw}).status_code == 200
+        client.headers['X-CSRF-Token'] = client.cookies['mindzen_csrf']
+
+    # 1. Create v1 in draft (by maker = test-admin)
     v1_res = client.post(
-        f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions?book_id={book_id}',
+        f'/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions',
         json={
             'effective_from': '2026-04-01',
             'useful_life_months': 36,
@@ -82,30 +94,32 @@ def test_cp3_immutable_policy_version_lifecycle_and_resolution(client):
 
     # 2. Edit v1 while draft -> allowed (200)
     edit_v1 = client.patch(
-        f"/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions/{v1['id']}?book_id={book_id}",
+        f"/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions/{v1['id']}",
         json={'useful_life_months': 48},
     )
     assert edit_v1.status_code == 200
     assert edit_v1.json()['useful_life_months'] == 48
 
-    # 3. Activate v1 -> becomes active
+    # 3. Activate v1 (by distinct approver) -> becomes active
+    _login('cp3-approver@example.invalid', 'Secret-Pass-123!')
     act_v1 = client.post(
-        f"/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions/{v1['id']}/activate?book_id={book_id}"
+        f"/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions/{v1['id']}/activate"
     )
     assert act_v1.status_code == 200
     assert act_v1.json()['status'] == 'active'
     assert act_v1.json()['approved_by_id'] is not None
 
     # 4. Active policy is strictly immutable -> 409
+    _login('test-admin@example.invalid', 'Correct-Horse-42!')
     mut_active = client.patch(
-        f"/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions/{v1['id']}?book_id={book_id}",
+        f"/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions/{v1['id']}",
         json={'useful_life_months': 60},
     )
     assert mut_active.status_code == 409
 
     # 5. Create v2 draft with overlapping effective_from (same date as v1) -> activation rejected (409)
     v2 = client.post(
-        f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions?book_id={book_id}',
+        f'/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions',
         json={
             'effective_from': '2026-04-01',
             'useful_life_months': 60,
@@ -114,23 +128,26 @@ def test_cp3_immutable_policy_version_lifecycle_and_resolution(client):
         },
     ).json()
     assert v2['version_number'] == 2
+    _login('cp3-approver@example.invalid', 'Secret-Pass-123!')
     assert client.post(
-        f"/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions/{v2['id']}/activate?book_id={book_id}"
+        f"/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions/{v2['id']}/activate"
     ).status_code == 409
 
     # 6. Update v2 draft to non-overlapping effective_from=2026-10-01 -> activate atomically supersedes v1
+    _login('test-admin@example.invalid', 'Correct-Horse-42!')
     assert client.patch(
-        f"/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions/{v2['id']}?book_id={book_id}",
+        f"/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions/{v2['id']}",
         json={'effective_from': '2026-10-01'},
     ).status_code == 200
+    _login('cp3-approver@example.invalid', 'Secret-Pass-123!')
     act_v2 = client.post(
-        f"/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions/{v2['id']}/activate?book_id={book_id}"
+        f"/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions/{v2['id']}/activate"
     )
     assert act_v2.status_code == 200
     assert act_v2.json()['status'] == 'active'
 
     versions = client.get(
-        f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions?book_id={book_id}'
+        f'/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions'
     ).json()
     by_ver = {row['version_number']: row for row in versions}
     assert by_ver[1]['status'] == 'superseded'
@@ -140,26 +157,26 @@ def test_cp3_immutable_policy_version_lifecycle_and_resolution(client):
 
     # 7. Superseded policy is immutable and cannot be re-activated
     assert client.patch(
-        f"/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions/{v1['id']}?book_id={book_id}",
+        f"/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions/{v1['id']}",
         json={'useful_life_months': 24},
     ).status_code == 409
     assert client.post(
-        f"/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/versions/{v1['id']}/activate?book_id={book_id}"
+        f"/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/versions/{v1['id']}/activate"
     ).status_code == 409
 
     # 8. Deterministic point-in-time resolution
     r1 = client.get(
-        f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/resolve?as_of_date=2026-06-15&book_id={book_id}'
+        f'/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/resolve?as_of_date=2026-06-15'
     )
     assert r1.status_code == 200 and r1.json()['version_number'] == 1 and r1.json()['useful_life_months'] == 48
 
     r2 = client.get(
-        f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/resolve?as_of_date=2026-10-01&book_id={book_id}'
+        f'/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/resolve?as_of_date=2026-10-01'
     )
     assert r2.status_code == 200 and r2.json()['version_number'] == 2 and r2.json()['useful_life_months'] == 60
 
     r_none = client.get(
-        f'/api/v1/companies/{cid}/fixed-assets/policies/{cat_id}/resolve?as_of_date=2025-12-31&book_id={book_id}'
+        f'/api/v1/companies/{cid}/books/{book_id}/policies/{cat_id}/resolve?as_of_date=2025-12-31'
     )
     assert r_none.status_code == 404
 
@@ -174,7 +191,7 @@ def test_cp3_custom_stub_periods_and_m10_fiscal_year_authority(client):
 
     # 1. Create custom stub period (Jan-Mar 2026 transition stub)
     stub_res = client.post(
-        f'/api/v1/companies/{cid}/accounting-periods/custom?book_id={book_id}',
+        f'/api/v1/companies/{cid}/books/{book_id}/accounting-periods/custom',
         json={
             'fiscal_year_label': 'FY2026-STUB',
             'period': '2026-STUB-Q1',
@@ -189,7 +206,7 @@ def test_cp3_custom_stub_periods_and_m10_fiscal_year_authority(client):
 
     # 2. Overlapping custom period rejected (409)
     overlap_res = client.post(
-        f'/api/v1/companies/{cid}/accounting-periods/custom?book_id={book_id}',
+        f'/api/v1/companies/{cid}/books/{book_id}/accounting-periods/custom',
         json={
             'fiscal_year_label': 'FY2026-X',
             'period': '2026-OVERLAP',
@@ -202,10 +219,10 @@ def test_cp3_custom_stub_periods_and_m10_fiscal_year_authority(client):
 
     # 3. Close and reopen custom stub period works cleanly
     assert client.post(
-        f"/api/v1/companies/{cid}/accounting-periods/{stub['id']}/close?book_id={book_id}"
+        f"/api/v1/companies/{cid}/books/{book_id}/accounting-periods/{stub['id']}/close"
     ).status_code == 200
     assert client.post(
-        f"/api/v1/companies/{cid}/accounting-periods/{stub['id']}/reopen?book_id={book_id}",
+        f"/api/v1/companies/{cid}/books/{book_id}/accounting-periods/{stub['id']}/reopen",
         json={'reason': 'Audit adjustment during stub close'},
     ).status_code == 200
 
@@ -219,13 +236,13 @@ def test_cp3_custom_stub_periods_and_m10_fiscal_year_authority(client):
 
     # Generating FY2026 (Jan-Dec 2026) overlaps 2026-STUB-Q1 -> rejected (409)
     assert client.post(
-        f'/api/v1/companies/{cid}/accounting-periods/generate-fy?book_id={book_id}',
+        f'/api/v1/companies/{cid}/books/{book_id}/accounting-periods/generate-fy',
         json={'fiscal_year_start_year': 2026},
     ).status_code == 409
 
     # Generating FY2027 (Jan-Dec 2027) succeeds with Jan-Dec labels driven by AssetBook
     fy27 = client.post(
-        f'/api/v1/companies/{cid}/accounting-periods/generate-fy?book_id={book_id}',
+        f'/api/v1/companies/{cid}/books/{book_id}/accounting-periods/generate-fy',
         json={'fiscal_year_start_year': 2027},
     )
     assert fy27.status_code == 201
@@ -323,7 +340,7 @@ def test_cp3_alembic_upgrade_downgrade_reupgrade_sqlite(tmp_path):
     finally:
         engine.dispose()
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261223_s1_policy_versions')
     engine = create_engine(db_url)
     try:
         insp = sa_inspect(engine)
@@ -351,7 +368,7 @@ def test_cp3_alembic_upgrade_downgrade_reupgrade_sqlite(tmp_path):
     finally:
         engine.dispose()
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261223_s1_policy_versions')
     engine = create_engine(db_url)
     try:
         with engine.connect() as conn:
@@ -365,7 +382,7 @@ def test_pg16_cp3_migration_catalog_and_constraints():
     if not db_url.startswith('postgresql'):
         pytest.skip('Requires disposable PostgreSQL 16 TEST_DATABASE_URL')
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261223_s1_policy_versions')
     engine = create_engine(db_url)
     try:
         with engine.connect() as conn:
@@ -403,7 +420,7 @@ def test_pg16_cp3_migration_catalog_and_constraints():
         engine.dispose()
 
     _run_alembic(db_url, 'downgrade', '20261222_s1_asset_books')
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261223_s1_policy_versions')
 
 
 def test_pg16_cp3_concurrent_policy_activation_and_period_overlap():
@@ -419,6 +436,7 @@ def test_pg16_cp3_concurrent_policy_activation_and_period_overlap():
             seed_currency_and_localization_defaults(s)
             suffix = uuid4().hex[:6]
             user = User(email=f'pg-cp3-{suffix}@example.invalid', password_hash='unused', is_active=True)
+            approver = User(email=f'pg-cp3-appr-{suffix}@example.invalid', password_hash='unused', is_active=True)
             co = Company(
                 reference_number=f'CMP-P{suffix}',
                 code=f'P{suffix}',
@@ -427,7 +445,7 @@ def test_pg16_cp3_concurrent_policy_activation_and_period_overlap():
                 functional_currency='INR',
                 primary_accounting_framework='INDIAN_AS',
             )
-            s.add_all([user, co])
+            s.add_all([user, approver, co])
             s.flush()
             book = AssetBook(
                 company_id=co.id,
@@ -445,7 +463,7 @@ def test_pg16_cp3_concurrent_policy_activation_and_period_overlap():
             cat = AssetCategory(company_id=co.id, code=f'CAT-{suffix}', name='Plant')
             s.add_all([book, cat])
             s.commit()
-            co_id, book_id, cat_id, user_id = co.id, book.id, cat.id, user.id
+            co_id, book_id, cat_id, user_id, approver_id = co.id, book.id, cat.id, user.id, approver.id
 
         # Create 2 draft policy versions with the SAME effective_from and race activation
         with SessionLocal() as s:
@@ -473,7 +491,7 @@ def test_pg16_cp3_concurrent_policy_activation_and_period_overlap():
             with SessionLocal() as sess:
                 barrier_p.wait(timeout=15)
                 try:
-                    activate_category_policy_version(sess, co_id, cat_id, ver_id, user_id, book_id=book_id)
+                    activate_category_policy_version(sess, co_id, cat_id, ver_id, approver_id, book_id=book_id)
                     return 200
                 except HTTPException as exc:
                     return exc.status_code

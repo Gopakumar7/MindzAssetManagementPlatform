@@ -14,9 +14,12 @@ from app.authentication import (
 )
 from app.database import get_db
 from app.models import (
+    AssetBook,
     AuthSession,
     AuditEvent,
+    Company,
     CompanyMembership,
+    CompanyMembershipBookScope,
     CompanyMembershipScope,
     Permission,
     Role,
@@ -31,6 +34,7 @@ from app.schemas import (
     InvitationCreateRequest,
     InvitationCreateResponse,
     MemberRead,
+    MembershipBookScopeUpdateRequest,
     MembershipSiteScopeUpdateRequest,
     MembershipUpdateRequest,
     RolePermissionsUpdateRequest,
@@ -40,6 +44,8 @@ from app.security import (
     CurrentActor,
     actor_has_permission,
     current_actor,
+    emit_scope_denied,
+    get_actor_book_scope,
     get_actor_site_scope,
     is_company_permission,
     is_system_permission,
@@ -122,6 +128,87 @@ def _apply_member_site_scopes(
     return previous_ids, sorted(unique_ids, key=str)
 
 
+def _member_book_ids(db: Session, company_id: UUID, membership_id: UUID) -> list[UUID]:
+    return sorted(
+        db.scalars(
+            select(CompanyMembershipBookScope.book_id).where(
+                CompanyMembershipBookScope.company_id == company_id,
+                CompanyMembershipBookScope.membership_id == membership_id,
+                CompanyMembershipBookScope.is_active.is_(True),
+            )
+        ).all(),
+        key=str,
+    )
+
+
+def _apply_member_book_scopes(
+    db: Session,
+    company_id: UUID,
+    membership: CompanyMembership,
+    book_ids: list[UUID],
+    actor: CurrentActor,
+) -> tuple[list[UUID], list[UUID]]:
+    unique_ids = list(dict.fromkeys(book_ids))
+    actor_book_scope = get_actor_book_scope(db, actor.user.id, company_id)
+    if actor_book_scope is not None:
+        if not unique_ids or not set(unique_ids).issubset(actor_book_scope):
+            emit_scope_denied(
+                db,
+                actor_id=actor.user.id,
+                company_id=company_id,
+                scope_type='book',
+                resource_type='CompanyMembership',
+                resource_id=str(membership.id),
+                attempted_action='security.member.book_scope_update',
+                denial_reason='cannot_grant_book_access_outside_actor_scope',
+                requested_scope=','.join(sorted(str(b) for b in unique_ids)) if unique_ids else 'unrestricted',
+                allowed_scope=sorted(str(b) for b in actor_book_scope),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail='Cannot grant book access outside your own authorised accounting book scope',
+            )
+    if unique_ids:
+        valid_ids = set(
+            db.scalars(
+                select(AssetBook.id).where(AssetBook.company_id == company_id, AssetBook.id.in_(unique_ids))
+            ).all()
+        )
+        if len(valid_ids) != len(unique_ids):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail='One or more book_ids do not belong to this company',
+            )
+    existing_rows = db.scalars(
+        select(CompanyMembershipBookScope).where(
+            CompanyMembershipBookScope.company_id == company_id,
+            CompanyMembershipBookScope.membership_id == membership.id,
+        )
+    ).all()
+    existing_by_book = {row.book_id: row for row in existing_rows}
+    previous_ids = sorted([bid for bid, row in existing_by_book.items() if row.is_active], key=str)
+    target_set = set(unique_ids)
+
+    for book_id, row in existing_by_book.items():
+        if book_id not in target_set:
+            db.delete(row)
+        elif not row.is_active:
+            row.is_active = True
+
+    for bid in unique_ids:
+        if bid not in existing_by_book:
+            db.add(
+                CompanyMembershipBookScope(
+                    company_id=company_id,
+                    membership_id=membership.id,
+                    book_id=bid,
+                    is_active=True,
+                )
+            )
+
+    return previous_ids, sorted(unique_ids, key=str)
+
+
 @router.get('/companies/{company_id}/members', response_model=list[MemberRead])
 def list_members(
     company_id: UUID,
@@ -144,10 +231,56 @@ def list_members(
             role_code=role.code,
             role_name=role.name,
             allowed_site_ids=_member_site_ids(db, company_id, membership.id),
+            allowed_book_ids=_member_book_ids(db, company_id, membership.id),
             created_at=membership.created_at,
         )
         for membership, user, role in rows
     ]
+
+
+def _assert_unrestricted_membership_admin(
+    db: Session,
+    actor: CurrentActor,
+    company_id: UUID,
+    *,
+    resource_id: str,
+    attempted_action: str,
+) -> None:
+    """Prevent site-restricted or book-restricted actors from escalating privileges via membership administration."""
+    site_scope = get_actor_site_scope(db, actor.user.id, company_id)
+    if site_scope is not None:
+        emit_scope_denied(
+            db,
+            actor_id=actor.user.id,
+            company_id=company_id,
+            scope_type='site',
+            resource_type='CompanyMembership',
+            resource_id=resource_id,
+            attempted_action=attempted_action,
+            denial_reason='site_restricted_actor_denied_membership_admin',
+            allowed_scope=sorted(str(s) for s in site_scope),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Managing company memberships requires unrestricted branch/site scope',
+        )
+    book_scope = get_actor_book_scope(db, actor.user.id, company_id)
+    if book_scope is not None:
+        emit_scope_denied(
+            db,
+            actor_id=actor.user.id,
+            company_id=company_id,
+            scope_type='book',
+            resource_type='CompanyMembership',
+            resource_id=resource_id,
+            attempted_action=attempted_action,
+            denial_reason='book_restricted_actor_denied_membership_admin',
+            allowed_scope=sorted(str(b) for b in book_scope),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Managing company memberships requires unrestricted accounting book scope',
+        )
 
 
 @router.post(
@@ -162,6 +295,9 @@ def invite_member(
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('company.members.manage')),
 ):
+    _assert_unrestricted_membership_admin(
+        db, actor, company_id, resource_id=str(company_id), attempted_action='security.member.invite'
+    )
     role = db.scalar(select(Role).where(Role.code == payload.role_code, Role.scope == 'company'))
     if role is None:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='Unknown company role')
@@ -221,6 +357,9 @@ def update_member(
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('company.members.manage')),
 ):
+    _assert_unrestricted_membership_admin(
+        db, actor, company_id, resource_id=str(membership_id), attempted_action='security.member.update'
+    )
     membership = db.scalar(
         select(CompanyMembership).where(
             CompanyMembership.id == membership_id,
@@ -235,15 +374,37 @@ def update_member(
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='No membership changes supplied')
+
+    # Validate role_code before any session mutations
+    target_role: Role | None = None
     if 'role_code' in changes:
-        role = db.scalar(select(Role).where(Role.code == changes['role_code'], Role.scope == 'company'))
-        if role is None:
+        target_role = db.scalar(select(Role).where(Role.code == changes['role_code'], Role.scope == 'company'))
+        if target_role is None:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='Unknown company role')
         actor_permissions = permission_codes(db, actor.user.id, company_id)
         actor_permissions.update(permission_codes(db, actor.user.id))
-        if not assigned_permission_codes(db, role.id).issubset(actor_permissions):
+        if not assigned_permission_codes(db, target_role.id).issubset(actor_permissions):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Cannot grant permissions you do not hold')
-        membership.role_id = role.id
+
+    event_changes = {
+        k: ([str(v) for v in val] if k in ('allowed_site_ids', 'allowed_book_ids') and val is not None else val)
+        for k, val in changes.items()
+    }
+    if 'allowed_site_ids' in changes and changes['allowed_site_ids'] is not None:
+        previous_sites, updated_sites = _apply_member_site_scopes(
+            db, company_id, membership, changes['allowed_site_ids'], actor
+        )
+        event_changes['previous_site_ids'] = [str(s) for s in previous_sites]
+        event_changes['allowed_site_ids'] = [str(s) for s in updated_sites]
+    if 'allowed_book_ids' in changes and changes['allowed_book_ids'] is not None:
+        previous_books, updated_books = _apply_member_book_scopes(
+            db, company_id, membership, changes['allowed_book_ids'], actor
+        )
+        event_changes['previous_book_ids'] = [str(b) for b in previous_books]
+        event_changes['allowed_book_ids'] = [str(b) for b in updated_books]
+
+    if target_role is not None:
+        membership.role_id = target_role.id
     if changes.get('status') == 'revoked':
         membership.status = 'revoked'
         now = datetime.now(timezone.utc)
@@ -255,16 +416,6 @@ def update_member(
             )
         ).all():
             invitation.revoked_at = now
-    event_changes = {
-        k: ([str(v) for v in val] if k == 'allowed_site_ids' and val is not None else val)
-        for k, val in changes.items()
-    }
-    if 'allowed_site_ids' in changes and changes['allowed_site_ids'] is not None:
-        previous_sites, updated_sites = _apply_member_site_scopes(
-            db, company_id, membership, changes['allowed_site_ids'], actor
-        )
-        event_changes['previous_site_ids'] = [str(s) for s in previous_sites]
-        event_changes['allowed_site_ids'] = [str(s) for s in updated_sites]
     record_security_event(
         db,
         action='security.member.updated',
@@ -286,6 +437,7 @@ def update_member(
         role_code=role.code,
         role_name=role.name,
         allowed_site_ids=_member_site_ids(db, company_id, membership.id),
+        allowed_book_ids=_member_book_ids(db, company_id, membership.id),
         created_at=membership.created_at,
     )
 
@@ -298,6 +450,9 @@ def set_member_site_scopes(
     db: Session = Depends(get_db),
     actor: CurrentActor = Depends(require_permission('company.members.manage')),
 ):
+    _assert_unrestricted_membership_admin(
+        db, actor, company_id, resource_id=str(membership_id), attempted_action='security.member.site_scope_update'
+    )
     membership = db.scalar(
         select(CompanyMembership).where(
             CompanyMembership.id == membership_id,
@@ -336,6 +491,61 @@ def set_member_site_scopes(
         role_code=role.code,
         role_name=role.name,
         allowed_site_ids=updated_sites,
+        allowed_book_ids=_member_book_ids(db, company_id, membership.id),
+        created_at=membership.created_at,
+    )
+
+
+@router.put('/companies/{company_id}/members/{membership_id}/books', response_model=MemberRead)
+def set_member_book_scopes(
+    company_id: UUID,
+    membership_id: UUID,
+    payload: MembershipBookScopeUpdateRequest,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('company.members.manage')),
+):
+    _assert_unrestricted_membership_admin(
+        db, actor, company_id, resource_id=str(membership_id), attempted_action='security.member.book_scope_update'
+    )
+    membership = db.scalar(
+        select(CompanyMembership).where(
+            CompanyMembership.id == membership_id,
+            CompanyMembership.company_id == company_id,
+        )
+    )
+    if membership is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Membership not found')
+    if membership.user_id == actor.user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='You cannot change your own membership')
+    previous_books, updated_books = _apply_member_book_scopes(
+        db, company_id, membership, payload.book_ids, actor
+    )
+    if previous_books != updated_books:
+        record_security_event(
+            db,
+            action='security.member.book_scope_updated',
+            entity_type='CompanyMembership',
+            entity_id=str(membership.id),
+            actor_id=actor.user.id,
+            company_id=company_id,
+            outcome='success',
+            changes={
+                'previous_book_ids': [str(b) for b in previous_books],
+                'allowed_book_ids': [str(b) for b in updated_books],
+            },
+        )
+    db.commit()
+    user = db.get(User, membership.user_id)
+    role = db.get(Role, membership.role_id)
+    return MemberRead(
+        id=user.id,
+        email=user.email,
+        membership_id=membership.id,
+        status=membership.status,
+        role_code=role.code,
+        role_name=role.name,
+        allowed_site_ids=_member_site_ids(db, company_id, membership.id),
+        allowed_book_ids=updated_books,
         created_at=membership.created_at,
     )
 

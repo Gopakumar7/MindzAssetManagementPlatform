@@ -190,6 +190,7 @@ _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
         'company_id', 'book_id', 'asset_id', 'disposal_date', 'disposal_reason', 'disposal_method',
         'sale_proceeds', 'transaction_currency', 'transaction_proceeds', 'disposal_fx_rate',
         'net_book_value_at_disposal', 'gain_loss', 'notes', 'disposed_by_id',
+        'approval_status', 'requested_by_id', 'approved_by_id', 'approved_at',
     ),
     AccountingPeriod: (
         'company_id', 'book_id', 'fiscal_year_label', 'period', 'period_type',

@@ -75,6 +75,7 @@ class MemberRead(BaseModel):
     role_code: str
     role_name: str
     allowed_site_ids: list[UUID] = Field(default_factory=list)
+    allowed_book_ids: list[UUID] = Field(default_factory=list)
     created_at: datetime
 
 
@@ -82,10 +83,15 @@ class MembershipUpdateRequest(BaseModel):
     role_code: str | None = Field(default=None, min_length=1, max_length=64)
     status: str | None = Field(default=None, pattern=r'^revoked$')
     allowed_site_ids: list[UUID] | None = None
+    allowed_book_ids: list[UUID] | None = None
 
 
 class MembershipSiteScopeUpdateRequest(BaseModel):
     site_ids: list[UUID] = Field(default_factory=list)
+
+
+class MembershipBookScopeUpdateRequest(BaseModel):
+    book_ids: list[UUID] = Field(default_factory=list)
 
 
 class RoleRead(BaseModel):
@@ -1891,6 +1897,10 @@ class AssetDisposalRead(Record):
     gain_loss: Decimal
     notes: str | None
     disposed_by_id: UUID
+    approval_status: str = 'approved'
+    requested_by_id: UUID | None = None
+    approved_by_id: UUID | None = None
+    approved_at: datetime | None = None
     created_at: datetime
 
 

@@ -257,7 +257,12 @@ def emit_scope_denied(
     requested_scope: str | None = None,
     allowed_scope: list[str] | None = None,
 ) -> None:
-    """Emit structured, privacy-safe `authz.scope.denied` telemetry (N-3)."""
+    """Emit structured, privacy-safe `authz.scope.denied` telemetry (N-3).
+
+    Always rolls back any uncommitted session state before recording the refusal so
+    a denied request can never partially commit earlier mutations.
+    """
+    db.rollback()
     changes: dict[str, object] = {
         'scope_type': scope_type,
         'attempted_action': attempted_action,
@@ -272,6 +277,43 @@ def emit_scope_denied(
     record_security_event(
         db,
         action='authz.scope.denied',
+        entity_type=resource_type,
+        entity_id=resource_id,
+        actor_id=actor_id,
+        company_id=company_id,
+        outcome='denied',
+        changes=changes,
+    )
+    db.commit()
+
+
+def emit_sod_denied(
+    db: Session,
+    *,
+    actor_id: UUID,
+    company_id: UUID,
+    control_name: str,
+    resource_type: str,
+    resource_id: str,
+    attempted_action: str,
+    denial_reason: str,
+    maker_id: UUID | None = None,
+) -> None:
+    """Emit structured, privacy-safe `authz.sod.denied` telemetry for Segregation of Duties refusals (S1-CP4).
+
+    Always rolls back any uncommitted session state before recording the refusal.
+    """
+    db.rollback()
+    changes: dict[str, object] = {
+        'control_name': control_name,
+        'attempted_action': attempted_action,
+        'denial_reason': denial_reason,
+    }
+    if maker_id is not None:
+        changes['maker_id'] = str(maker_id)
+    record_security_event(
+        db,
+        action='authz.sod.denied',
         entity_type=resource_type,
         entity_id=resource_id,
         actor_id=actor_id,

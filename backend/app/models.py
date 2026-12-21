@@ -1994,6 +1994,18 @@ class AssetDisposal(Base):
             'disposal_fx_rate IS NULL OR disposal_fx_rate > 0',
             name='ck_asset_disposals_fx_rate_pos',
         ),
+        CheckConstraint(
+            "approval_status IN ('pending_approval', 'approved')",
+            name='ck_asset_disposals_approval_status',
+        ),
+        CheckConstraint(
+            'approved_by_id IS NULL OR requested_by_id IS NULL OR approved_by_id != requested_by_id',
+            name='ck_asset_disposals_maker_checker',
+        ),
+        CheckConstraint(
+            "approval_status != 'pending_approval' OR approved_by_id IS NULL",
+            name='ck_asset_disposals_pending_unapproved',
+        ),
         ForeignKeyConstraint(
             ['company_id', 'book_id'],
             ['asset_books.company_id', 'asset_books.id'],
@@ -2031,6 +2043,10 @@ class AssetDisposal(Base):
     gain_loss: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     notes: Mapped[str | None] = mapped_column(Text)
     disposed_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
+    approval_status: Mapped[str] = mapped_column(String(24), nullable=False, default='approved', server_default='approved')
+    requested_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    approved_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
@@ -2109,6 +2125,10 @@ class AssetCategoryFinancialPolicy(Base):
         CheckConstraint(
             "depreciation_method != 'straight_line' OR wdv_annual_rate IS NULL",
             name='ck_cat_fin_policies_slm_no_wdv_rate',
+        ),
+        CheckConstraint(
+            'approved_by_id IS NULL OR created_by_id IS NULL OR approved_by_id != created_by_id',
+            name='ck_cat_fin_policies_maker_checker',
         ),
         ForeignKeyConstraint(
             ['company_id', 'book_id'],
