@@ -372,4 +372,146 @@ describe('FinanceWorkspaceComponent (S2-CP5 Finance Workspace UI)', () => {
     expect(comp.basisApprovalIdInput).toBe('');
     expect(comp.hfsFilter).toBe('all');
   });
+
+  it('enforces LIFO-top, open-period, and non-disposed reversal eligibility (RG-HIGH-04)', () => {
+    const fixture = TestBed.createComponent(FinanceWorkspaceComponent);
+    bootstrapAndSelectBook(fixture);
+    const comp = fixture.componentInstance;
+
+    comp.periods = [
+      { id: 'p-04', company_id: companyId, book_id: bookId, fiscal_year_label: 'FY2026-27', period: '2026-04', period_type: 'monthly', start_date: '2026-04-01', end_date: '2026-04-30', status: 'open', closed_by_id: null, closed_at: null, reopened_by_id: null, reopened_at: null, reopen_reason: null, hard_lock_requested_by_id: null, hard_lock_approved_by_id: null, hard_locked_at: null, hard_lock_reason: null, audit_issue_reference: null, created_at: '', updated_at: '' },
+      { id: 'p-05', company_id: companyId, book_id: bookId, fiscal_year_label: 'FY2026-27', period: '2026-05', period_type: 'monthly', start_date: '2026-05-01', end_date: '2026-05-31', status: 'open', closed_by_id: null, closed_at: null, reopened_by_id: null, reopened_at: null, reopen_reason: null, hard_lock_requested_by_id: null, hard_lock_approved_by_id: null, hard_locked_at: null, hard_lock_reason: null, audit_issue_reference: null, created_at: '', updated_at: '' },
+    ];
+    comp.selectedAssetFinancial = {
+      id: 'fin-1', company_id: companyId, book_id: bookId, asset_id: assetId,
+      capitalised_cost: '150000', residual_value: '0', useful_life_months: 60,
+      depreciation_method: 'straight_line', depreciation_start_date: '2026-04-01',
+      accumulated_depreciation: '5000', current_book_value: '145000',
+      financial_status: 'active', currency: 'INR', created_at: '', updated_at: '',
+    };
+    const aprEntry = {
+      id: 'e-apr', company_id: companyId, book_id: bookId, asset_id: assetId,
+      ledger_sequence: 1, entry_type: 'normal', period: '2026-04',
+      period_start_date: '2026-04-01', period_end_date: '2026-04-30',
+      depreciation_amount: '2500.00', accumulated_depreciation_after: '2500.00',
+      book_value_after: '147500.00', method: 'straight_line',
+      reverses_entry_id: null, reversal_reason: null, posted_by_id: 'u1', posted_at: '2026-04-30T00:00:00Z',
+    };
+    const mayCatchUp = {
+      id: 'e-may-cu', company_id: companyId, book_id: bookId, asset_id: assetId,
+      ledger_sequence: 2, entry_type: 'catch_up', period: '2026-05',
+      period_start_date: '2026-05-01', period_end_date: '2026-05-31',
+      depreciation_amount: '1000.00', accumulated_depreciation_after: '3500.00',
+      book_value_after: '146500.00', method: 'straight_line',
+      reverses_entry_id: null, reversal_reason: null, posted_by_id: 'u1', posted_at: '2026-05-31T00:00:00Z',
+    };
+    const mayNormal = {
+      id: 'e-may-norm', company_id: companyId, book_id: bookId, asset_id: assetId,
+      ledger_sequence: 3, entry_type: 'normal', period: '2026-05',
+      period_start_date: '2026-05-01', period_end_date: '2026-05-31',
+      depreciation_amount: '2500.00', accumulated_depreciation_after: '6000.00',
+      book_value_after: '144000.00', method: 'straight_line',
+      reverses_entry_id: null, reversal_reason: null, posted_by_id: 'u1', posted_at: '2026-05-31T00:00:00Z',
+    };
+    comp.selectedAssetEntries = [aprEntry, mayCatchUp, mayNormal];
+
+    // Only LIFO-top (2026-05 normal) is reversible
+    expect(comp.isEntryReversible(mayNormal)).toBeTrue();
+    expect(comp.isEntryReversible(mayCatchUp)).toBeFalse();
+    expect(comp.isEntryReversible(aprEntry)).toBeFalse();
+
+    // Closed period blocks reversal
+    comp.periods[1] = { ...comp.periods[1], status: 'closed' };
+    expect(comp.isEntryReversible(mayNormal)).toBeFalse();
+
+    // Re-open period, but disposed asset blocks reversal
+    comp.periods[1] = { ...comp.periods[1], status: 'open' };
+    comp.selectedAssetFinancial = { ...comp.selectedAssetFinancial, financial_status: 'disposed' };
+    expect(comp.isEntryReversible(mayNormal)).toBeFalse();
+  });
+
+  it('enforces UI maker-checker SoD and exception acknowledgement gating (RG-HIGH-05)', () => {
+    const fixture = TestBed.createComponent(FinanceWorkspaceComponent);
+    bootstrapAndSelectBook(fixture);
+    const comp = fixture.componentInstance;
+    const currentUid = auth.currentUser()!.id;
+
+    // 1. Maker cannot acknowledge exceptions or approve own run
+    const ownValidatedRun = {
+      ...comp.depreciationRuns[0],
+      status: 'validated',
+      created_by_id: currentUid,
+      error_count: 1,
+      exception_acknowledged_by_id: null,
+    };
+    expect(comp.isRunMaker(ownValidatedRun)).toBeTrue();
+    expect(comp.canAcknowledgeRunExceptions(ownValidatedRun)).toBeFalse();
+    expect(comp.canApproveRun(ownValidatedRun)).toBeFalse();
+
+    // 2. Different checker CAN acknowledge and approve
+    const otherValidatedRun = { ...ownValidatedRun, created_by_id: 'other-maker-id' };
+    expect(comp.canAcknowledgeRunExceptions(otherValidatedRun)).toBeTrue();
+    expect(comp.canApproveRun(otherValidatedRun)).toBeTrue();
+
+    // 3. Approved run with unacknowledged exception disables Post to Ledger
+    const unackApprovedRun = {
+      ...comp.depreciationRuns[0],
+      status: 'approved',
+      has_terminal_review_items: true,
+      exception_acknowledged_by_id: null,
+    };
+    expect(comp.canPostRun(unackApprovedRun)).toBeFalse();
+    const ackApprovedRun = { ...unackApprovedRun, exception_acknowledged_by_id: 'checker-id' };
+    expect(comp.canPostRun(ackApprovedRun)).toBeTrue();
+
+    // 4. Hard-lock requester cannot approve their own hard-lock request
+    const ownHardLockPeriod = {
+      id: 'p-hl', company_id: companyId, book_id: bookId, fiscal_year_label: 'FY2026-27',
+      period: '2026-04', period_type: 'monthly', start_date: '2026-04-01', end_date: '2026-04-30',
+      status: 'closed', closed_by_id: currentUid, closed_at: '2026-05-01T00:00:00Z',
+      reopened_by_id: null, reopened_at: null, reopen_reason: null,
+      hard_lock_requested_by_id: currentUid, hard_lock_approved_by_id: null, hard_locked_at: null,
+      hard_lock_reason: 'Audit complete', audit_issue_reference: 'AUD-1', created_at: '', updated_at: '',
+    };
+    expect(comp.canApproveHardLock(ownHardLockPeriod)).toBeFalse();
+    expect(comp.canApproveHardLock({ ...ownHardLockPeriod, hard_lock_requested_by_id: 'other-user' })).toBeTrue();
+  });
+
+  it('drops stale out-of-order responses for inspectRun and previewRun (RG-HIGH-06)', () => {
+    const fixture = TestBed.createComponent(FinanceWorkspaceComponent);
+    bootstrapAndSelectBook(fixture);
+    const comp = fixture.componentInstance;
+
+    // Issue two inspectRun calls; resolve second before first
+    comp.inspectRun('run-1');
+    comp.inspectRun('run-2');
+    const req1 = httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/depreciation-runs/run-1`);
+    const req2 = httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/depreciation-runs/run-2`);
+
+    req2.flush({ ...comp.depreciationRuns[0], id: 'run-2', run_number: 'DEP-RUN-002' });
+    expect(comp.selectedRun?.id).toBe('run-2');
+
+    // Delayed response for run-1 must NOT overwrite run-2
+    req1.flush({ ...comp.depreciationRuns[0], id: 'run-1', run_number: 'DEP-RUN-001' });
+    expect(comp.selectedRun?.id).toBe('run-2');
+
+    // Issue previewRun then switch book before response arrives -> stale preview must be dropped
+    comp.runPeriodInput = '2026-04';
+    comp.previewRun();
+    const prevReq = httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/depreciation-runs/preview`);
+    comp.selectBook('');
+    prevReq.flush({
+      period: '2026-04',
+      currency: 'INR',
+      total_assets_evaluated: 1,
+      eligible_count: 1,
+      skipped_count: 0,
+      error_count: 0,
+      total_regular_depreciation: '100.00',
+      total_catch_up_amount: '0.00',
+      total_depreciation_amount: '100.00',
+      items: [],
+    });
+    expect(comp.runPreview).toBeNull();
+  });
 });

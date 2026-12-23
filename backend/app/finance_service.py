@@ -556,10 +556,30 @@ def reopen_accounting_period(
             detail=f'Accounting period {period_row.period} is already open',
         )
 
+    prior_hl_req = period_row.hard_lock_requested_by_id
+    prior_hl_reason = period_row.hard_lock_reason
+    prior_hl_audit_ref = period_row.audit_issue_reference
+
     period_row.status = 'open'
     period_row.reopened_by_id = user_id
     period_row.reopened_at = datetime.now(timezone.utc)
     period_row.reopen_reason = cleaned_reason
+    # RG-MED-01: Clear any unapproved pending hard-lock request so the reopened period can be cleanly re-closed
+    period_row.hard_lock_requested_by_id = None
+    period_row.hard_lock_reason = None
+    period_row.audit_issue_reference = None
+
+    audit_changes: dict = {
+        'book_id': str(book.id),
+        'period': period_row.period,
+        'fiscal_year_label': period_row.fiscal_year_label,
+        'status': 'open',
+        'reason': cleaned_reason,
+    }
+    if prior_hl_req is not None:
+        audit_changes['cleared_hard_lock_requested_by_id'] = str(prior_hl_req)
+        audit_changes['cleared_hard_lock_reason'] = prior_hl_reason
+        audit_changes['cleared_audit_issue_reference'] = prior_hl_audit_ref
 
     record_security_event(
         db,
@@ -568,13 +588,7 @@ def reopen_accounting_period(
         entity_id=str(period_row.id),
         actor_id=user_id,
         company_id=company_id,
-        changes={
-            'book_id': str(book.id),
-            'period': period_row.period,
-            'fiscal_year_label': period_row.fiscal_year_label,
-            'status': 'open',
-            'reason': cleaned_reason,
-        },
+        changes=audit_changes,
     )
     db.commit()
     db.refresh(period_row)
@@ -1689,6 +1703,109 @@ def post_batch_depreciation(
     )
 
 
+def _post_disposal_pro_rata_depreciation(
+    db: Session,
+    *,
+    company_id: UUID,
+    book: AssetBook,
+    asset_id: UUID,
+    financial: AssetFinancial,
+    disposal_date: date,
+    user_id: UUID,
+    all_asset_entries: list[AssetDepreciationEntry],
+    reversed_ids: set[UUID],
+    active_deprec_entries: list[AssetDepreciationEntry],
+) -> None:
+    """AD-09: Post partial-period pro-rata disposal depreciation when book is pro_rata_daily,
+    an open AccountingPeriod covers disposal_date (locked FOR SHARE), asset is not HFS-suspended,
+    and the disposal period has not yet been posted.
+    """
+    afu_date = financial.available_for_use_date or financial.depreciation_start_date
+    if not (
+        book.proration_mode == 'pro_rata_daily'
+        and not financial.hfs_depreciation_suspended
+        and financial.current_book_value > financial.residual_value
+        and disposal_date >= afu_date
+    ):
+        return
+
+    disp_period = db.scalar(
+        select(AccountingPeriod)
+        .where(
+            AccountingPeriod.company_id == company_id,
+            AccountingPeriod.book_id == book.id,
+            AccountingPeriod.start_date <= disposal_date,
+            AccountingPeriod.end_date >= disposal_date,
+        )
+        .with_for_update(read=True)
+    )
+    already_posted_disp_period = (
+        disp_period is not None
+        and any(e.period == disp_period.period and e.entry_type == 'normal' for e in active_deprec_entries)
+    )
+    if disp_period is None or disp_period.status != 'open' or already_posted_disp_period:
+        return
+
+    from app.depreciation_calculator import PeriodSpec, calculate_period_depreciation, fiscal_year_bounds
+
+    cur_row = db.scalar(select(CurrencyRegistry).where(CurrencyRegistry.code == book.currency))
+    cur_scale = cur_row.minor_unit_scale if cur_row is not None else 2
+    fy_start, _ = fiscal_year_bounds(disp_period.start_date, book.fiscal_year_start_month)
+    effective_entries = [
+        e for e in all_asset_entries
+        if e.entry_type in ('normal', 'catch_up', 'legal_recast') and e.id not in reversed_ids
+    ]
+    prior_fy_accum = sum((e.depreciation_amount for e in effective_entries if e.period_end_date < fy_start), Decimal('0'))
+    fy_opening_nbv = financial.capitalised_cost - prior_fy_accum
+    disp_res = calculate_period_depreciation(
+        method=financial.depreciation_method,
+        proration_mode='pro_rata_daily',
+        currency_code=book.currency,
+        currency_scale=cur_scale,
+        capitalised_cost=financial.capitalised_cost,
+        residual_value=financial.residual_value,
+        useful_life_months=financial.useful_life_months,
+        available_for_use_date=afu_date,
+        accumulated_depreciation=financial.accumulated_depreciation,
+        period_spec=PeriodSpec(
+            period=disp_period.period,
+            start_date=disp_period.start_date,
+            end_date=disp_period.end_date,
+        ),
+        fy_start_month=book.fiscal_year_start_month,
+        wdv_annual_rate=financial.wdv_annual_rate,
+        fy_opening_nbv=fy_opening_nbv,
+        cutoff_date=disposal_date,
+        disposal_day_convention=book.disposal_day_convention,
+    )
+    if disp_res.depreciation_amount > Decimal('0'):
+        next_seq = allocate_next_ledger_sequence(db, company_id, book.id, asset_id)
+        db.add(
+            AssetDepreciationEntry(
+                id=uuid4(),
+                company_id=company_id,
+                book_id=book.id,
+                asset_id=asset_id,
+                accounting_period_id=disp_period.id,
+                ledger_sequence=next_seq,
+                entry_type='normal',
+                period=disp_period.period,
+                period_start_date=disp_period.start_date,
+                period_end_date=disp_period.end_date,
+                depreciation_amount=disp_res.depreciation_amount,
+                accumulated_depreciation_after=disp_res.accumulated_depreciation_after,
+                book_value_after=disp_res.closing_book_value,
+                method=financial.depreciation_method,
+                calculation_snapshot=disp_res.calculation_snapshot,
+                posted_by_id=user_id,
+                notes=f'Disposal pro-rata depreciation through {disposal_date.isoformat()} ({book.disposal_day_convention})',
+            )
+        )
+        db.flush()
+        financial.accumulated_depreciation = disp_res.accumulated_depreciation_after
+        financial.current_book_value = disp_res.closing_book_value
+
+
 def dispose_asset(
     db: Session,
     company_id: UUID,
@@ -1797,86 +1914,22 @@ def dispose_asset(
             detail=f'Cannot dispose asset on {payload.disposal_date} because depreciation has already been posted for later period {sorted(future_active)[0]}',
         )
 
-    # REV-HIGH-06 / AD-09: Post partial-period pro-rata disposal depreciation when book is pro_rata_daily,
-    # an open AccountingPeriod covers disposal_date, asset is not HFS-suspended, and period is not yet posted.
-    afu_date = financial.available_for_use_date or financial.depreciation_start_date
-    if (
-        book.proration_mode == 'pro_rata_daily'
-        and not financial.hfs_depreciation_suspended
-        and financial.current_book_value > financial.residual_value
-        and payload.disposal_date >= afu_date
-    ):
-        disp_period = db.scalar(
-            select(AccountingPeriod).where(
-                AccountingPeriod.company_id == company_id,
-                AccountingPeriod.book_id == book.id,
-                AccountingPeriod.start_date <= payload.disposal_date,
-                AccountingPeriod.end_date >= payload.disposal_date,
-            )
+    # RG-HIGH-01: Only post AD-09 pro-rata disposal depreciation immediately when single-step disposal
+    # does NOT require maker-checker approval. When require_approval=True, pro-rata posting is deferred
+    # to approve_asset_disposal() so unapproved requests never write irreversible ledger entries.
+    if not require_approval:
+        _post_disposal_pro_rata_depreciation(
+            db,
+            company_id=company_id,
+            book=book,
+            asset_id=asset_id,
+            financial=financial,
+            disposal_date=payload.disposal_date,
+            user_id=user_id,
+            all_asset_entries=all_asset_entries,
+            reversed_ids=reversed_ids,
+            active_deprec_entries=active_deprec_entries,
         )
-        already_posted_disp_period = (
-            disp_period is not None
-            and any(e.period == disp_period.period and e.entry_type == 'normal' for e in active_deprec_entries)
-        )
-        if disp_period is not None and disp_period.status == 'open' and not already_posted_disp_period:
-            from app.depreciation_calculator import PeriodSpec, calculate_period_depreciation, fiscal_year_bounds
-
-            cur_row = db.scalar(select(CurrencyRegistry).where(CurrencyRegistry.code == book.currency))
-            cur_scale = cur_row.minor_unit_scale if cur_row is not None else 2
-            fy_start, _ = fiscal_year_bounds(disp_period.start_date, book.fiscal_year_start_month)
-            effective_entries = [
-                e for e in all_asset_entries
-                if e.entry_type in ('normal', 'catch_up', 'legal_recast') and e.id not in reversed_ids
-            ]
-            prior_fy_accum = sum((e.depreciation_amount for e in effective_entries if e.period_end_date < fy_start), Decimal('0'))
-            fy_opening_nbv = financial.capitalised_cost - prior_fy_accum
-            disp_res = calculate_period_depreciation(
-                method=financial.depreciation_method,
-                proration_mode='pro_rata_daily',
-                currency_code=book.currency,
-                currency_scale=cur_scale,
-                capitalised_cost=financial.capitalised_cost,
-                residual_value=financial.residual_value,
-                useful_life_months=financial.useful_life_months,
-                available_for_use_date=afu_date,
-                accumulated_depreciation=financial.accumulated_depreciation,
-                period_spec=PeriodSpec(
-                    period=disp_period.period,
-                    start_date=disp_period.start_date,
-                    end_date=disp_period.end_date,
-                ),
-                fy_start_month=book.fiscal_year_start_month,
-                wdv_annual_rate=financial.wdv_annual_rate,
-                fy_opening_nbv=fy_opening_nbv,
-                cutoff_date=payload.disposal_date,
-                disposal_day_convention=book.disposal_day_convention,
-            )
-            if disp_res.depreciation_amount > Decimal('0'):
-                next_seq = allocate_next_ledger_sequence(db, company_id, book.id, asset_id)
-                db.add(
-                    AssetDepreciationEntry(
-                        id=uuid4(),
-                        company_id=company_id,
-                        book_id=book.id,
-                        asset_id=asset_id,
-                        accounting_period_id=disp_period.id,
-                        ledger_sequence=next_seq,
-                        entry_type='normal',
-                        period=disp_period.period,
-                        period_start_date=disp_period.start_date,
-                        period_end_date=disp_period.end_date,
-                        depreciation_amount=disp_res.depreciation_amount,
-                        accumulated_depreciation_after=disp_res.accumulated_depreciation_after,
-                        book_value_after=disp_res.closing_book_value,
-                        method=financial.depreciation_method,
-                        calculation_snapshot=disp_res.calculation_snapshot,
-                        posted_by_id=user_id,
-                        notes=f'Disposal pro-rata depreciation through {payload.disposal_date.isoformat()} ({book.disposal_day_convention})',
-                    )
-                )
-                db.flush()
-                financial.accumulated_depreciation = disp_res.accumulated_depreciation_after
-                financial.current_book_value = disp_res.closing_book_value
 
     nbv_at_disposal = financial.current_book_value
     gain_loss = payload.sale_proceeds - nbv_at_disposal
@@ -2044,19 +2097,41 @@ def approve_asset_disposal(
             detail='The asset has an active assignment. Return the asset before approving disposal.',
         )
 
-    future_posted = db.scalar(
-        select(AssetDepreciationEntry.period).where(
-            AssetDepreciationEntry.company_id == company_id,
-            AssetDepreciationEntry.book_id == book.id,
-            AssetDepreciationEntry.asset_id == asset_id,
-            AssetDepreciationEntry.period > disposal_cutoff_period,
-        )
+    # RG-HIGH-02: Disposal cutoff validation using ONLY active (unreversed) normal/catch_up entries
+    all_asset_entries = list(
+        db.scalars(
+            select(AssetDepreciationEntry).where(
+                AssetDepreciationEntry.company_id == company_id,
+                AssetDepreciationEntry.book_id == book.id,
+                AssetDepreciationEntry.asset_id == asset_id,
+            )
+        ).all()
     )
-    if future_posted is not None:
+    reversed_ids = {e.reverses_entry_id for e in all_asset_entries if e.reverses_entry_id is not None}
+    active_deprec_entries = [
+        e for e in all_asset_entries
+        if e.entry_type in ('normal', 'catch_up') and e.id not in reversed_ids
+    ]
+    future_active = [e.period for e in active_deprec_entries if e.period > disposal_cutoff_period]
+    if future_active:
         raise HTTPException(
             status_code=422,
-            detail=f'Cannot approve disposal on {disposal.disposal_date} because depreciation was posted for later period {future_posted}',
+            detail=f'Cannot approve disposal on {disposal.disposal_date} because depreciation was posted for later period {sorted(future_active)[0]}',
         )
+
+    # RG-HIGH-01: Post deferred AD-09 pro-rata disposal depreciation upon checker approval
+    _post_disposal_pro_rata_depreciation(
+        db,
+        company_id=company_id,
+        book=book,
+        asset_id=asset_id,
+        financial=financial,
+        disposal_date=disposal.disposal_date,
+        user_id=user_id,
+        all_asset_entries=all_asset_entries,
+        reversed_ids=reversed_ids,
+        active_deprec_entries=active_deprec_entries,
+    )
 
     nbv_at_disposal = financial.current_book_value
     gain_loss = disposal.sale_proceeds - nbv_at_disposal

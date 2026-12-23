@@ -807,17 +807,35 @@
               </div>
               <div class="fw-btn-row">
                 @if ((run.status === 'validated' || run.status === 'approved') && can('finance.depreciation.approve') && requiresExceptionAcknowledgement(run)) {
-                  <button type="button" class="fw-btn fw-btn-warning" [disabled]="submitting" (click)="promptAcknowledgeExceptions(run)">
+                  <button
+                    type="button"
+                    class="fw-btn fw-btn-warning"
+                    [disabled]="submitting || !canAcknowledgeRunExceptions(run)"
+                    [attr.title]="isRunMaker(run) ? 'Maker-checker SoD: run creator cannot acknowledge exceptions on their own run' : null"
+                    (click)="promptAcknowledgeExceptions(run)"
+                  >
                     Acknowledge Exceptions
                   </button>
                 }
                 @if (run.status === 'validated' && can('finance.depreciation.approve')) {
-                  <button type="button" class="fw-btn fw-btn-primary" [disabled]="submitting" (click)="approveRun(run)">
+                  <button
+                    type="button"
+                    class="fw-btn fw-btn-primary"
+                    [disabled]="submitting || !canApproveRun(run)"
+                    [attr.title]="isRunMaker(run) ? 'Maker-checker SoD: run creator cannot approve their own run' : null"
+                    (click)="approveRun(run)"
+                  >
                     Approve Run (Checker)
                   </button>
                 }
                 @if (run.status === 'approved' && can('finance.depreciation.post')) {
-                  <button type="button" class="fw-btn fw-btn-danger" [disabled]="submitting" (click)="promptPostRun(run)">
+                  <button
+                    type="button"
+                    class="fw-btn fw-btn-danger"
+                    [disabled]="submitting || !canPostRun(run)"
+                    [attr.title]="requiresExceptionAcknowledgement(run) ? 'Controller exception acknowledgement is required before posting this run' : null"
+                    (click)="promptPostRun(run)"
+                  >
                     Post to Ledger
                   </button>
                 }
@@ -958,7 +976,13 @@
                           </button>
                         }
                         @if (p.status === 'closed' && p.hard_lock_requested_by_id && can('finance.period.hard_lock')) {
-                          <button type="button" class="fw-btn fw-btn-sm fw-btn-danger" (click)="promptApproveHardLock(p)">
+                          <button
+                            type="button"
+                            class="fw-btn fw-btn-sm fw-btn-danger"
+                            [disabled]="submitting || !canApproveHardLock(p)"
+                            [attr.title]="isHardLockRequester(p) ? 'Maker-checker SoD: hard-lock requester cannot approve their own request' : null"
+                            (click)="promptApproveHardLock(p)"
+                          >
                             Approve Hard Lock
                           </button>
                         }

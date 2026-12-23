@@ -117,12 +117,15 @@ export class FinanceWorkspaceComponent implements OnInit {
   statusFilter = 'all';
   searchQuery = '';
 
-  // Monotonic sequence guards against stale/out-of-order async responses (REV-HIGH-10)
+  // Monotonic sequence guards against stale/out-of-order async responses (REV-HIGH-10, RG-HIGH-06)
   private contextSeq = 0;
+  private companyReqSeq = 0;
   private overviewReqSeq = 0;
   private registerReqSeq = 0;
   private detailReqSeq = 0;
   private runsReqSeq = 0;
+  private inspectRunReqSeq = 0;
+  private previewRunReqSeq = 0;
   private periodsReqSeq = 0;
   private recastsReqSeq = 0;
   private auditReqSeq = 0;
@@ -284,16 +287,97 @@ export class FinanceWorkspaceComponent implements OnInit {
     return ids;
   }
 
+  get currentUserId(): string | null {
+    return this.auth.currentUser()?.id ?? null;
+  }
+
+  get lifoTopReversibleEntryId(): string | null {
+    if (!this.can('finance.depreciation.reverse')) return null;
+    if (
+      this.selectedAssetFinancial?.financial_status === 'disposed' ||
+      this.selectedAsset?.financial_status === 'disposed'
+    ) {
+      return null;
+    }
+    const revIds = this.reversedEntryIds;
+    const candidates = this.selectedAssetEntries.filter((entry) => {
+      const entryType = entry.entry_type ?? 'normal';
+      return (
+        (entryType === 'normal' || entryType === 'catch_up') &&
+        !revIds.has(entry.id) &&
+        Number(entry.depreciation_amount) > 0
+      );
+    });
+    if (candidates.length === 0) return null;
+
+    // Match backend LIFO ordering: (period_start_date, period_end_date, normal > catch_up, ledger_sequence) DESC
+    candidates.sort((a, b) => {
+      const startCmp = (b.period_start_date ?? '').localeCompare(a.period_start_date ?? '');
+      if (startCmp !== 0) return startCmp;
+      const endCmp = (b.period_end_date ?? '').localeCompare(a.period_end_date ?? '');
+      if (endCmp !== 0) return endCmp;
+      const typeRankA = (a.entry_type ?? 'normal') === 'normal' ? 2 : 1;
+      const typeRankB = (b.entry_type ?? 'normal') === 'normal' ? 2 : 1;
+      if (typeRankB !== typeRankA) return typeRankB - typeRankA;
+      return (b.ledger_sequence ?? 0) - (a.ledger_sequence ?? 0);
+    });
+
+    const top = candidates[0];
+    if (this.periods.length > 0) {
+      const matchingPeriod = this.periods.find((p) => p.period === top.period);
+      if (!matchingPeriod || matchingPeriod.status !== 'open') {
+        return null;
+      }
+    }
+    return top.id;
+  }
+
   isEntryReversible(entry: AssetDepreciationEntry): boolean {
-    if (!this.can('finance.depreciation.reverse')) return false;
-    const entryType = entry.entry_type ?? 'normal';
-    if (entryType !== 'normal' && entryType !== 'catch_up') return false;
-    if (this.reversedEntryIds.has(entry.id)) return false;
-    return Number(entry.depreciation_amount) > 0;
+    return this.lifoTopReversibleEntryId === entry.id;
   }
 
   requiresExceptionAcknowledgement(run: DepreciationRun): boolean {
     return (run.has_terminal_review_items || run.error_count > 0) && !run.exception_acknowledged_by_id;
+  }
+
+  isRunMaker(run: DepreciationRun): boolean {
+    const uid = this.currentUserId;
+    return Boolean(uid && run.created_by_id && run.created_by_id === uid);
+  }
+
+  canAcknowledgeRunExceptions(run: DepreciationRun): boolean {
+    return (
+      (run.status === 'validated' || run.status === 'approved') &&
+      this.can('finance.depreciation.approve') &&
+      this.requiresExceptionAcknowledgement(run) &&
+      !this.isRunMaker(run)
+    );
+  }
+
+  canApproveRun(run: DepreciationRun): boolean {
+    return run.status === 'validated' && this.can('finance.depreciation.approve') && !this.isRunMaker(run);
+  }
+
+  canPostRun(run: DepreciationRun): boolean {
+    return (
+      run.status === 'approved' &&
+      this.can('finance.depreciation.post') &&
+      !this.requiresExceptionAcknowledgement(run)
+    );
+  }
+
+  isHardLockRequester(period: AccountingPeriod): boolean {
+    const uid = this.currentUserId;
+    return Boolean(uid && period.hard_lock_requested_by_id && period.hard_lock_requested_by_id === uid);
+  }
+
+  canApproveHardLock(period: AccountingPeriod): boolean {
+    return (
+      period.status === 'closed' &&
+      Boolean(period.hard_lock_requested_by_id) &&
+      this.can('finance.period.hard_lock') &&
+      !this.isHardLockRequester(period)
+    );
   }
 
   get selectedBookId(): string {
@@ -405,8 +489,10 @@ export class FinanceWorkspaceComponent implements OnInit {
 
   selectCompany(nextCompanyId: string): void {
     this.clearMessages();
+    const compReq = ++this.companyReqSeq;
     this.companyId = nextCompanyId;
     this.resetBookScopedState();
+    const ctx = this.contextSeq;
     if (!nextCompanyId) {
       this.bookContext.reset();
       return;
@@ -417,6 +503,9 @@ export class FinanceWorkspaceComponent implements OnInit {
     }
     this.bookContext.loadBooksForCompany(nextCompanyId).subscribe({
       next: () => {
+        if (compReq !== this.companyReqSeq || ctx !== this.contextSeq || this.companyId !== nextCompanyId) {
+          return;
+        }
         // Never auto-select a book; if user already had an explicit valid selection for this company, load it.
         const explicitBookId = this.bookContext.resolveExplicitBookId(nextCompanyId);
         if (explicitBookId) {
@@ -931,6 +1020,8 @@ export class FinanceWorkspaceComponent implements OnInit {
       this.errorMessage = 'Select a valid accounting period (YYYY-MM) before previewing.';
       return;
     }
+    const ctx = this.contextSeq;
+    const req = ++this.previewRunReqSeq;
     this.clearMessages();
     this.submitting = true;
     this.financeApi
@@ -940,11 +1031,13 @@ export class FinanceWorkspaceComponent implements OnInit {
       })
       .subscribe({
         next: (preview) => {
+          if (ctx !== this.contextSeq || req !== this.previewRunReqSeq) return;
           this.submitting = false;
           this.runPreview = preview;
           this.successMessage = `Dry-run preview ready for ${preview.period}: ${preview.eligible_count} eligible, total ${this.formatMoney(preview.total_depreciation_amount, preview.currency)}.`;
         },
         error: (err) => {
+          if (ctx !== this.contextSeq || req !== this.previewRunReqSeq) return;
           this.submitting = false;
           this.errorMessage = this.extractError(err, 'Unable to preview depreciation run.');
         },
@@ -988,14 +1081,18 @@ export class FinanceWorkspaceComponent implements OnInit {
   inspectRun(runId: string): void {
     const bookId = this.bookContext.resolveExplicitBookId(this.companyId);
     if (!bookId) return;
+    const ctx = this.contextSeq;
+    const req = ++this.inspectRunReqSeq;
     this.clearMessages();
     this.selectedRunLoading = true;
     this.financeApi.getDepreciationRun(this.companyId, bookId, runId).subscribe({
       next: (run) => {
+        if (ctx !== this.contextSeq || req !== this.inspectRunReqSeq) return;
         this.selectedRun = run;
         this.selectedRunLoading = false;
       },
       error: (err) => {
+        if (ctx !== this.contextSeq || req !== this.inspectRunReqSeq) return;
         this.selectedRunLoading = false;
         this.errorMessage = this.extractError(err, 'Unable to inspect depreciation run.');
       },

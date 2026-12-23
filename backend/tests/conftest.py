@@ -441,6 +441,11 @@ def install_postgresql_triggers(engine):
         _w1_mod = importlib.util.module_from_spec(_w1_spec)
         _w1_spec.loader.exec_module(_w1_mod)
         conn.execute(text(_w1_mod._PG_WAVE1_TRIGGERS_DDL))
+        _p0_mig_path = Path(__file__).resolve().parent.parent / 'alembic' / 'versions' / '20261230_s2_p0_trigger_hardening.py'
+        _p0_spec = importlib.util.spec_from_file_location('_s2_p0_triggers', _p0_mig_path)
+        _p0_mod = importlib.util.module_from_spec(_p0_spec)
+        _p0_spec.loader.exec_module(_p0_mod)
+        conn.execute(text(_p0_mod._PG_P0_TRIGGERS_DDL))
 import os
 
 import pytest
