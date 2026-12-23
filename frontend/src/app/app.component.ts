@@ -11,6 +11,10 @@ import { BookContextService } from './services/book-context.service';
     <header class="global-header">
       <a class="brand" routerLink="/">MindZen ALCM / ITAM</a>
       <nav aria-label="Application">
+        @if (auth.currentUser(); as user) {
+          <a routerLink="/">Assets</a>
+          <a routerLink="/finance">Finance</a>
+        }
         <a routerLink="/status">Status</a>
         @if (auth.currentUser(); as user) {
           <span>{{ user.email }}</span>

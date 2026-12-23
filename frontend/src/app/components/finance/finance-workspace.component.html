@@ -1,0 +1,1174 @@
+<main class="finance-workspace" aria-label="Finance Workspace">
+  <header class="fw-header">
+    <div class="fw-title-block">
+      <p class="fw-eyebrow">MindZen ALCM · Fixed Asset Subledger & Controls</p>
+      <h1>Finance Workspace</h1>
+      <p class="fw-subtitle">
+        Explicit book-scoped depreciation runs, fixed-asset register, period controls, and statutory governance.
+      </p>
+    </div>
+
+    <div class="fw-context-controls">
+      <div class="fw-picker">
+        <label for="fw-company-select">Company</label>
+        <select
+          id="fw-company-select"
+          [ngModel]="companyId"
+          (ngModelChange)="selectCompany($event)"
+          name="fwCompany"
+          [disabled]="loading || companies.length === 0"
+        >
+          @for (comp of companies; track comp.id) {
+            <option [value]="comp.id">{{ comp.name }} ({{ comp.code }})</option>
+          }
+        </select>
+      </div>
+
+      @if (companyId && can('finance.read')) {
+        <div class="fw-picker fw-book-picker">
+          <label for="fw-book-select">Accounting Book (Explicit Scope)</label>
+          <select
+            id="fw-book-select"
+            [ngModel]="selectedBookId"
+            (ngModelChange)="selectBook($event)"
+            name="fwBook"
+            [disabled]="bookContext.status() === 'loading' || assetBooks.length === 0"
+          >
+            <option value="">-- Select an accounting book --</option>
+            @for (book of assetBooks; track book.id) {
+              <option [value]="book.id">
+                {{ book.name }} ({{ book.book_code }} · {{ book.accounting_framework }} · {{ book.currency }})
+              </option>
+            }
+          </select>
+        </div>
+      }
+
+      <div class="fw-header-links">
+        <a class="fw-btn fw-btn-secondary" routerLink="/">Back to Asset Workspace</a>
+      </div>
+    </div>
+  </header>
+
+  @if (selectedBook; as book) {
+    <section class="fw-book-strip" aria-label="Active Accounting Book Context">
+      <span class="fw-chip fw-chip-primary">{{ book.book_code }} · {{ book.name }}</span>
+      <span class="fw-chip">Framework: {{ book.accounting_framework }}</span>
+      <span class="fw-chip">Type: {{ book.book_type }}</span>
+      <span class="fw-chip">Currency: {{ book.currency }}</span>
+      <span class="fw-chip">Proration: {{ book.proration_mode }}</span>
+      <span class="fw-chip">FY Start Month: {{ book.fiscal_year_start_month }}</span>
+      <span class="fw-badge" [class]="'fw-badge-' + book.status">{{ book.status | uppercase }}</span>
+    </section>
+  }
+
+  @if (errorMessage) {
+    <div class="fw-banner fw-banner-error" role="alert">
+      <span>{{ errorMessage }}</span>
+      <button type="button" class="fw-banner-close" (click)="errorMessage = ''" aria-label="Dismiss error">×</button>
+    </div>
+  }
+  @if (successMessage) {
+    <div class="fw-banner fw-banner-success" role="status">
+      <span>{{ successMessage }}</span>
+      <button type="button" class="fw-banner-close" (click)="successMessage = ''" aria-label="Dismiss notice">×</button>
+    </div>
+  }
+  @if (bookContext.errorMessage()) {
+    <div class="fw-banner fw-banner-warning" role="alert">
+      <span>{{ bookContext.errorMessage() }}</span>
+    </div>
+  }
+
+  @if (loading) {
+    <section class="fw-empty-card" aria-busy="true">
+      <p>Loading company context…</p>
+    </section>
+  } @else if (!companyId) {
+    <section class="fw-empty-card">
+      <h2>No Active Company Available</h2>
+      <p>Your account does not currently have an active company membership.</p>
+    </section>
+  } @else if (!can('finance.read')) {
+    <section class="fw-empty-card">
+      <h2>Finance Read Access Required</h2>
+      <p>
+        You do not hold <code>finance.read</code> permission for <strong>{{ activeCompany?.name }}</strong>.
+        Contact your company administrator to request access.
+      </p>
+    </section>
+  } @else {
+    <nav class="fw-tabs" role="tablist" aria-label="Finance Workspace sections">
+      <button
+        type="button"
+        role="tab"
+        id="tab-overview"
+        [attr.aria-selected]="activeTab === 'overview'"
+        aria-controls="panel-overview"
+        [class.active]="activeTab === 'overview'"
+        (click)="setTab('overview')"
+      >
+        Overview
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-register"
+        [attr.aria-selected]="activeTab === 'register'"
+        aria-controls="panel-register"
+        [class.active]="activeTab === 'register'"
+        (click)="setTab('register')"
+      >
+        Fixed Asset Register
+        @if (hfsSuspendedCount > 0) {
+          <span class="fw-tab-pill">{{ hfsSuspendedCount }} HFS</span>
+        }
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-runs"
+        [attr.aria-selected]="activeTab === 'runs'"
+        aria-controls="panel-runs"
+        [class.active]="activeTab === 'runs'"
+        (click)="setTab('runs')"
+      >
+        Depreciation Runs
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-periods"
+        [attr.aria-selected]="activeTab === 'periods'"
+        aria-controls="panel-periods"
+        [class.active]="activeTab === 'periods'"
+        (click)="setTab('periods')"
+      >
+        Accounting Periods
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-controls"
+        [attr.aria-selected]="activeTab === 'controls'"
+        aria-controls="panel-controls"
+        [class.active]="activeTab === 'controls'"
+        (click)="setTab('controls')"
+      >
+        Legal Recast & Controls
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-audit"
+        [attr.aria-selected]="activeTab === 'audit'"
+        aria-controls="panel-audit"
+        [class.active]="activeTab === 'audit'"
+        (click)="setTab('audit')"
+      >
+        Audit Trail
+      </button>
+    </nav>
+
+    @if (!selectedBook && activeTab !== 'audit') {
+      <section class="fw-book-selection-gate" aria-label="Select Accounting Book">
+        <h2>Select an Accounting Book</h2>
+        <p>
+          MindZen ALCM enforces explicit book-scoped financial controls and never auto-selects a default book.
+          Choose an authorized accounting book below to open its fixed-asset subledger.
+        </p>
+        @if (bookContext.status() === 'loading') {
+          <p class="fw-muted">Loading authorized accounting books…</p>
+        } @else if (assetBooks.length === 0) {
+          <p class="fw-muted">No authorized accounting books were found for this company.</p>
+        } @else {
+          <div class="fw-book-cards">
+            @for (book of assetBooks; track book.id) {
+              <button type="button" class="fw-book-card" (click)="selectBook(book.id)">
+                <div class="fw-book-card-head">
+                  <strong>{{ book.name }}</strong>
+                  <span class="fw-badge" [class]="'fw-badge-' + book.status">{{ book.book_code }}</span>
+                </div>
+                <div class="fw-book-card-meta">
+                  <span>{{ book.accounting_framework }}</span>
+                  <span>{{ book.book_type }}</span>
+                  <span>{{ book.currency }}</span>
+                </div>
+              </button>
+            }
+          </div>
+        }
+      </section>
+    }
+
+    <!-- TAB 1: OVERVIEW -->
+    @if (activeTab === 'overview' && selectedBook) {
+      <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" class="fw-panel">
+        <div class="fw-kpi-grid">
+          <article class="fw-kpi-card">
+            <span class="fw-kpi-label">Total Capitalised Cost</span>
+            <strong class="fw-kpi-value">{{ formatMoney(dashboardMetric?.total_capitalised_cost) }}</strong>
+          </article>
+          <article class="fw-kpi-card">
+            <span class="fw-kpi-label">Accumulated Depreciation</span>
+            <strong class="fw-kpi-value">{{ formatMoney(dashboardMetric?.total_accumulated_depreciation) }}</strong>
+          </article>
+          <article class="fw-kpi-card fw-kpi-accent">
+            <span class="fw-kpi-label">Total Net Book Value (NBV)</span>
+            <strong class="fw-kpi-value">{{ formatMoney(dashboardMetric?.total_net_book_value) }}</strong>
+          </article>
+          <article class="fw-kpi-card">
+            <span class="fw-kpi-label">HFS Suspended Assets</span>
+            <strong class="fw-kpi-value">{{ hfsSuspendedCount }}</strong>
+          </article>
+          <article class="fw-kpi-card">
+            <span class="fw-kpi-label">Fully Depreciated (Active)</span>
+            <strong class="fw-kpi-value">{{ dashboardMetric?.fully_depreciated_active_count ?? 0 }}</strong>
+          </article>
+          <article class="fw-kpi-card">
+            <span class="fw-kpi-label">Approaching End of Life</span>
+            <strong class="fw-kpi-value">{{ dashboardMetric?.approaching_eol_count ?? 0 }}</strong>
+          </article>
+          <article class="fw-kpi-card">
+            <span class="fw-kpi-label">Disposed Assets</span>
+            <strong class="fw-kpi-value">{{ dashboardMetric?.disposed_count ?? 0 }}</strong>
+          </article>
+          <article class="fw-kpi-card">
+            <span class="fw-kpi-label">Disposal Gain / Loss</span>
+            <strong class="fw-kpi-value">{{ formatMoney(dashboardMetric?.total_disposal_gain_loss) }}</strong>
+          </article>
+        </div>
+
+        <div class="fw-two-col">
+          <article class="fw-card">
+            <div class="fw-card-head">
+              <h2>Recent Depreciation Runs</h2>
+              <button type="button" class="fw-link-btn" (click)="setTab('runs')">Manage Runs →</button>
+            </div>
+            @if (depreciationRuns.length === 0) {
+              <p class="fw-muted">No depreciation runs recorded for this book yet.</p>
+            } @else {
+              <div class="fw-table-wrap">
+                <table class="fw-table">
+                  <thead>
+                    <tr>
+                      <th>Run #</th>
+                      <th>Period</th>
+                      <th>Status</th>
+                      <th>Posted / Eligible</th>
+                      <th class="num">Total Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    @for (run of depreciationRuns.slice(0, 5); track run.id) {
+                      <tr>
+                        <td>{{ run.run_number }}</td>
+                        <td>{{ run.period }}</td>
+                        <td><span class="fw-badge" [class]="'fw-badge-' + run.status">{{ run.status }}</span></td>
+                        <td>{{ run.posted_count }} / {{ run.eligible_count }}</td>
+                        <td class="num">{{ formatMoney(run.total_depreciation_amount, run.currency) }}</td>
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              </div>
+            }
+          </article>
+
+          <article class="fw-card">
+            <div class="fw-card-head">
+              <h2>Open Accounting Periods</h2>
+              <button type="button" class="fw-link-btn" (click)="setTab('periods')">Period Controls →</button>
+            </div>
+            @if (openPeriods.length === 0) {
+              <p class="fw-muted">No open periods available. Generate or review periods in Period Controls.</p>
+            } @else {
+              <div class="fw-table-wrap">
+                <table class="fw-table">
+                  <thead>
+                    <tr>
+                      <th>Period</th>
+                      <th>Fiscal Year</th>
+                      <th>Date Range</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    @for (p of openPeriods.slice(0, 6); track p.id) {
+                      <tr>
+                        <td><strong>{{ p.period }}</strong></td>
+                        <td>{{ p.fiscal_year_label }}</td>
+                        <td>{{ p.start_date }} → {{ p.end_date }}</td>
+                        <td><span class="fw-badge fw-badge-open">{{ p.status }}</span></td>
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              </div>
+            }
+          </article>
+        </div>
+      </section>
+    }
+
+    <!-- TAB 2: FIXED ASSET REGISTER -->
+    @if (activeTab === 'register' && selectedBook) {
+      <section id="panel-register" role="tabpanel" aria-labelledby="tab-register" class="fw-panel">
+        @if (activeHfsDisclaimer) {
+          <div class="fw-banner fw-banner-info" role="note">
+            <strong>HFS Reporting Standard Notice:</strong> {{ activeHfsDisclaimer }}
+          </div>
+        }
+
+        <div class="fw-card">
+          <div class="fw-toolbar">
+            <div class="fw-filter-group">
+              <label for="fw-reg-search">Search</label>
+              <input
+                id="fw-reg-search"
+                type="search"
+                [(ngModel)]="searchQuery"
+                placeholder="Asset #, name, category…"
+              />
+            </div>
+
+            <div class="fw-filter-group">
+              <label for="fw-reg-hfs">HFS Filter (Server-Scoped)</label>
+              <select id="fw-reg-hfs" [ngModel]="hfsFilter" (ngModelChange)="onHfsFilterChange($event)">
+                <option value="all">All Book Assets</option>
+                <option value="suspended">HFS Suspended Only</option>
+                <option value="active">Non-HFS Only</option>
+              </select>
+            </div>
+
+            <div class="fw-filter-group">
+              <label for="fw-reg-method">Method</label>
+              <select id="fw-reg-method" [(ngModel)]="methodFilter">
+                <option value="all">All Methods</option>
+                <option value="straight_line">Straight Line (SL)</option>
+                <option value="wdv">Written Down Value (WDV)</option>
+              </select>
+            </div>
+
+            <div class="fw-filter-group">
+              <label for="fw-reg-status">Financial Status</label>
+              <select id="fw-reg-status" [(ngModel)]="statusFilter">
+                <option value="all">All Statuses</option>
+                <option value="active">Active</option>
+                <option value="fully_depreciated">Fully Depreciated</option>
+                <option value="disposed">Disposed</option>
+              </select>
+            </div>
+          </div>
+
+          @if (registerLoading) {
+            <p class="fw-muted">Loading book-scoped fixed asset register…</p>
+          } @else if (filteredRegisterAssets.length === 0) {
+            <p class="fw-muted">No financial assets match the selected filters in this book.</p>
+          } @else {
+            <div class="fw-table-wrap">
+              <table class="fw-table">
+                <thead>
+                  <tr>
+                    <th>Asset #</th>
+                    <th>Asset / Category</th>
+                    <th>Method</th>
+                    <th>Useful Life</th>
+                    <th class="num">Capitalised Cost</th>
+                    <th class="num">Accum. Depr.</th>
+                    <th class="num">Net Book Value</th>
+                    <th>Status / HFS</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (item of filteredRegisterAssets; track item.asset_financial_id) {
+                    <tr [class.fw-row-selected]="selectedAsset?.asset_id === item.asset_id">
+                      <td><strong>{{ item.asset_number }}</strong></td>
+                      <td>
+                        <div>{{ item.asset_name }}</div>
+                        <small class="fw-muted">{{ item.category_name }}</small>
+                      </td>
+                      <td>{{ formatMethod(item.depreciation_method) }}</td>
+                      <td>{{ item.useful_life_months ? item.useful_life_months + ' mo' : '—' }}</td>
+                      <td class="num">{{ formatMoney(item.capitalised_cost, item.currency) }}</td>
+                      <td class="num">{{ formatMoney(item.accumulated_depreciation, item.currency) }}</td>
+                      <td class="num"><strong>{{ formatMoney(item.current_book_value, item.currency) }}</strong></td>
+                      <td>
+                        <span class="fw-badge" [class]="'fw-badge-' + item.financial_status">
+                          {{ item.financial_status }}
+                        </span>
+                        @if (item.hfs_depreciation_suspended) {
+                          <span class="fw-badge fw-badge-hfs" [title]="item.hfs_reason || 'Held for Sale'">
+                            HFS Suspended
+                          </span>
+                        }
+                      </td>
+                      <td>
+                        <button type="button" class="fw-btn fw-btn-sm fw-btn-secondary" (click)="openAssetDetail(item)">
+                          Inspect Ledger
+                        </button>
+                      </td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+          }
+        </div>
+
+        <!-- ASSET FINANCIAL DETAIL & LEDGER DRAWER -->
+        @if (selectedAsset; as asset) {
+          <section class="fw-card fw-detail-drawer" aria-label="Asset Financial Detail">
+            <div class="fw-card-head">
+              <div>
+                <h2>{{ asset.asset_number }} — {{ asset.asset_name }}</h2>
+                <p class="fw-muted">
+                  Book: {{ selectedBook.book_code }} · Method: {{ formatMethod(asset.depreciation_method) }} ·
+                  Status: {{ asset.financial_status }}
+                </p>
+              </div>
+              <button type="button" class="fw-btn fw-btn-secondary" (click)="closeAssetDetail()">Close</button>
+            </div>
+
+            @if (assetDetailLoading) {
+              <p class="fw-muted">Loading financial profile, depreciation ledger, and schedule…</p>
+            } @else if (selectedAssetFinancial; as fin) {
+              <div class="fw-detail-summary">
+                <div><span>Capitalised Cost</span><strong>{{ formatMoney(fin.capitalised_cost, fin.currency) }}</strong></div>
+                <div><span>Residual Value</span><strong>{{ formatMoney(fin.residual_value, fin.currency) }}</strong></div>
+                <div><span>Useful Life</span><strong>{{ fin.useful_life_months }} months</strong></div>
+                <div><span>Start Date</span><strong>{{ fin.depreciation_start_date }}</strong></div>
+                <div><span>Accumulated Depr.</span><strong>{{ formatMoney(fin.accumulated_depreciation, fin.currency) }}</strong></div>
+                <div><span>Current NBV</span><strong>{{ formatMoney(fin.current_book_value, fin.currency) }}</strong></div>
+              </div>
+
+              <div class="fw-subtabs" role="tablist">
+                <button type="button" [class.active]="assetDetailSubTab === 'ledger'" (click)="assetDetailSubTab = 'ledger'">
+                  Depreciation Ledger ({{ selectedAssetEntries.length }})
+                </button>
+                <button type="button" [class.active]="assetDetailSubTab === 'schedule'" (click)="assetDetailSubTab = 'schedule'">
+                  Depreciation Schedule ({{ selectedAssetSchedule.length }})
+                </button>
+                <button type="button" [class.active]="assetDetailSubTab === 'actions'" (click)="assetDetailSubTab = 'actions'">
+                  Controls (HFS / WDV / Basis Correction)
+                </button>
+              </div>
+
+              @if (assetDetailSubTab === 'ledger') {
+                @if (selectedAssetEntries.length === 0) {
+                  <p class="fw-muted">No depreciation ledger entries posted for this asset in this book.</p>
+                } @else {
+                  <div class="fw-table-wrap">
+                    <table class="fw-table">
+                      <thead>
+                        <tr>
+                          <th>Period</th>
+                          <th>Range</th>
+                          <th>Method</th>
+                          <th class="num">Amount</th>
+                          <th class="num">Accum. After</th>
+                          <th class="num">NBV After</th>
+                          <th>Posted At</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        @for (entry of selectedAssetEntries; track entry.id) {
+                          <tr>
+                            <td><strong>{{ entry.period }}</strong></td>
+                            <td>{{ entry.period_start_date }} → {{ entry.period_end_date }}</td>
+                            <td>{{ entry.method }}</td>
+                            <td class="num">{{ formatMoney(entry.depreciation_amount, fin.currency) }}</td>
+                            <td class="num">{{ formatMoney(entry.accumulated_depreciation_after, fin.currency) }}</td>
+                            <td class="num">{{ formatMoney(entry.book_value_after, fin.currency) }}</td>
+                            <td>{{ entry.posted_at | date:'mediumDate' }}</td>
+                            <td>
+                              @if (can('finance.depreciation.reverse') && +entry.depreciation_amount > 0) {
+                                <button
+                                  type="button"
+                                  class="fw-btn fw-btn-sm fw-btn-danger"
+                                  (click)="promptReverseEntry(entry)"
+                                >
+                                  Reverse
+                                </button>
+                              } @else {
+                                <span class="fw-muted">—</span>
+                              }
+                            </td>
+                          </tr>
+                        }
+                      </tbody>
+                    </table>
+                  </div>
+                }
+              }
+
+              @if (assetDetailSubTab === 'schedule') {
+                @if (selectedAssetSchedule.length === 0) {
+                  <p class="fw-muted">No schedule items available.</p>
+                } @else {
+                  <div class="fw-table-wrap">
+                    <table class="fw-table">
+                      <thead>
+                        <tr>
+                          <th>Period</th>
+                          <th>Start</th>
+                          <th>End</th>
+                          <th class="num">Depreciation</th>
+                          <th class="num">Accumulated</th>
+                          <th class="num">Book Value</th>
+                          <th>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        @for (row of selectedAssetSchedule; track row.period) {
+                          <tr>
+                            <td>{{ row.period }}</td>
+                            <td>{{ row.period_start_date }}</td>
+                            <td>{{ row.period_end_date }}</td>
+                            <td class="num">{{ formatMoney(row.depreciation_amount, fin.currency) }}</td>
+                            <td class="num">{{ formatMoney(row.accumulated_depreciation, fin.currency) }}</td>
+                            <td class="num">{{ formatMoney(row.book_value, fin.currency) }}</td>
+                            <td><span class="fw-badge" [class]="'fw-badge-' + row.status">{{ row.status }}</span></td>
+                          </tr>
+                        }
+                      </tbody>
+                    </table>
+                  </div>
+                }
+              }
+
+              @if (assetDetailSubTab === 'actions') {
+                <div class="fw-actions-grid">
+                  <!-- HFS Suspension -->
+                  <div class="fw-subcard">
+                    <h3>Held-for-Sale (HFS) Suspension</h3>
+                    @if (asset.hfs_depreciation_suspended) {
+                      <p class="fw-muted">
+                        Already suspended effective <strong>{{ asset.hfs_classification_date }}</strong>:
+                        {{ asset.hfs_reason }}
+                      </p>
+                    } @else if (can('finance.asset.hfs_suspend')) {
+                      <div class="fw-form-stack">
+                        <label for="hfs-date">Classification Date</label>
+                        <input id="hfs-date" type="date" [(ngModel)]="hfsSuspendDate" />
+                        <label for="hfs-reason">Reason</label>
+                        <input id="hfs-reason" type="text" [(ngModel)]="hfsSuspendReason" placeholder="Board approval / sale commitment" />
+                        <button type="button" class="fw-btn fw-btn-warning" [disabled]="submitting" (click)="promptSuspendAssetHfs()">
+                          Suspend Depreciation (HFS)
+                        </button>
+                      </div>
+                    } @else {
+                      <p class="fw-muted">Requires <code>finance.asset.hfs_suspend</code> permission.</p>
+                    }
+                  </div>
+
+                  <!-- WDV Prospective Rate Revision -->
+                  <div class="fw-subcard">
+                    <h3>Prospective WDV Rate Revision (AD-16)</h3>
+                    @if (fin.depreciation_method !== 'wdv') {
+                      <p class="fw-muted">Applies only to assets using the Written Down Value (WDV) method.</p>
+                    } @else if (can('finance.profile.manage')) {
+                      <div class="fw-form-stack">
+                        <label for="wdv-rate">New WDV Annual Rate (%)</label>
+                        <input id="wdv-rate" type="number" step="0.01" [(ngModel)]="wdvRateInput" placeholder="e.g. 31.23" />
+                        <label for="wdv-life">Useful Life Months (optional)</label>
+                        <input id="wdv-life" type="number" [(ngModel)]="wdvLifeInput" />
+                        <label for="wdv-residual">Residual Value (optional)</label>
+                        <input id="wdv-residual" type="number" step="0.01" [(ngModel)]="wdvResidualInput" />
+                        <label for="wdv-reason">Change Reason (required)</label>
+                        <input id="wdv-reason" type="text" [(ngModel)]="wdvChangeReason" placeholder="Schedule II estimate revision" />
+                        <button type="button" class="fw-btn fw-btn-primary" [disabled]="submitting" (click)="submitWdvRateRevision()">
+                          Apply Prospective Revision
+                        </button>
+                      </div>
+                      @if (lastWdvRevisionResult) {
+                        <p class="fw-muted">Revised to {{ lastWdvRevisionResult.wdv_annual_rate }}% ({{ lastWdvRevisionResult.classification }}).</p>
+                      }
+                    } @else {
+                      <p class="fw-muted">Requires <code>finance.profile.manage</code> permission.</p>
+                    }
+                  </div>
+
+                  <!-- AD-15 Basis Correction -->
+                  <div class="fw-subcard">
+                    <h3>AD-15 Retroactive Basis Correction</h3>
+                    <p class="fw-unavailable-note">
+                      Historical basis-correction request listing is not yet exposed by the backend API; enter an Approval ID below to approve or execute.
+                    </p>
+                    @if (can('finance.profile.manage')) {
+                      <div class="fw-form-stack">
+                        <label for="basis-reason">Correction Reason</label>
+                        <input id="basis-reason" type="text" [(ngModel)]="basisReason" placeholder="Capitalised cost invoice error" />
+                        <label for="basis-cost">New Capitalised Cost (optional)</label>
+                        <input id="basis-cost" type="number" step="0.01" [(ngModel)]="basisCost" />
+                        <label for="basis-residual">New Residual Value (optional)</label>
+                        <input id="basis-residual" type="number" step="0.01" [(ngModel)]="basisResidual" />
+                        <button type="button" class="fw-btn fw-btn-secondary" [disabled]="submitting" (click)="submitBasisCorrectionRequest()">
+                          Request Basis Correction
+                        </button>
+                      </div>
+                    }
+                    <div class="fw-form-stack fw-divider-top">
+                      <label for="basis-approval-id">Approval ID</label>
+                      <input id="basis-approval-id" type="text" [(ngModel)]="basisApprovalIdInput" placeholder="UUID of approval request" />
+                      <div class="fw-btn-row">
+                        @if (can('finance.book.manage')) {
+                          <button type="button" class="fw-btn fw-btn-secondary" [disabled]="submitting" (click)="approveBasisCorrectionById()">
+                            Approve (Checker)
+                          </button>
+                        }
+                        @if (can('finance.profile.manage')) {
+                          <button type="button" class="fw-btn fw-btn-danger" [disabled]="submitting" (click)="promptExecuteBasisCorrection()">
+                            Execute
+                          </button>
+                        }
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              }
+            }
+          </section>
+        }
+      </section>
+    }
+
+    <!-- TAB 3: DEPRECIATION RUNS -->
+    @if (activeTab === 'runs' && selectedBook) {
+      <section id="panel-runs" role="tabpanel" aria-labelledby="tab-runs" class="fw-panel">
+        <div class="fw-card">
+          <h2>Prepare & Preview Depreciation Run</h2>
+          <div class="fw-toolbar">
+            <div class="fw-filter-group">
+              <label for="run-period-input">Accounting Period (YYYY-MM)</label>
+              <input id="run-period-input" type="text" [(ngModel)]="runPeriodInput" list="open-period-options" placeholder="2026-04" />
+              <datalist id="open-period-options">
+                @for (p of openPeriods; track p.id) {
+                  <option [value]="p.period">{{ p.period }} ({{ p.fiscal_year_label }})</option>
+                }
+              </datalist>
+            </div>
+            <div class="fw-filter-group fw-flex-2">
+              <label for="run-notes-input">Run Notes (optional)</label>
+              <input id="run-notes-input" type="text" [(ngModel)]="runNotesInput" placeholder="Monthly scheduled depreciation" />
+            </div>
+            <div class="fw-btn-row fw-align-end">
+              <button type="button" class="fw-btn fw-btn-secondary" [disabled]="submitting" (click)="previewRun()">
+                Preview (Dry Run)
+              </button>
+              @if (can('finance.depreciation.post')) {
+                <button type="button" class="fw-btn fw-btn-primary" [disabled]="submitting" (click)="createDraftRun()">
+                  Create Draft Run
+                </button>
+              }
+            </div>
+          </div>
+
+          @if (runPreview; as prev) {
+            <div class="fw-preview-box">
+              <h3>Dry-Run Preview — {{ prev.period }}</h3>
+              <div class="fw-detail-summary">
+                <div><span>Evaluated</span><strong>{{ prev.total_assets_evaluated }}</strong></div>
+                <div><span>Eligible</span><strong>{{ prev.eligible_count }}</strong></div>
+                <div><span>Skipped / Errors</span><strong>{{ prev.skipped_count }} / {{ prev.error_count }}</strong></div>
+                <div><span>Regular Depr.</span><strong>{{ formatMoney(prev.total_regular_depreciation, prev.currency) }}</strong></div>
+                <div><span>Catch-Up</span><strong>{{ formatMoney(prev.total_catch_up_amount, prev.currency) }}</strong></div>
+                <div><span>Total Impact</span><strong>{{ formatMoney(prev.total_depreciation_amount, prev.currency) }}</strong></div>
+              </div>
+              @if (prev.items.length > 0) {
+                <div class="fw-table-wrap">
+                  <table class="fw-table">
+                    <thead>
+                      <tr>
+                        <th>Asset</th>
+                        <th>Status</th>
+                        <th class="num">Opening NBV</th>
+                        <th class="num">Depreciation</th>
+                        <th class="num">Catch-Up</th>
+                        <th class="num">Closing NBV</th>
+                        <th>Notes / Skip Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      @for (item of prev.items; track item.asset_financial_id) {
+                        <tr>
+                          <td>{{ item.asset_number || item.asset_id }}</td>
+                          <td><span class="fw-badge" [class]="'fw-badge-' + item.status">{{ item.status }}</span></td>
+                          <td class="num">{{ formatMoney(item.opening_book_value, prev.currency) }}</td>
+                          <td class="num">{{ formatMoney(item.depreciation_amount, prev.currency) }}</td>
+                          <td class="num">{{ formatMoney(item.catch_up_amount, prev.currency) }}</td>
+                          <td class="num">{{ formatMoney(item.closing_book_value, prev.currency) }}</td>
+                          <td>{{ item.skip_or_error_reason || (item.terminal_true_up_review_required ? 'Terminal true-up review required' : '—') }}</td>
+                        </tr>
+                      }
+                    </tbody>
+                  </table>
+                </div>
+              }
+            </div>
+          }
+        </div>
+
+        <div class="fw-card">
+          <div class="fw-card-head">
+            <h2>Depreciation Run History</h2>
+            <div class="fw-filter-group">
+              <label for="run-status-filter">Status</label>
+              <select id="run-status-filter" [(ngModel)]="runStatusFilter" (ngModelChange)="loadRunsData(selectedBook.id)">
+                <option value="">All Statuses</option>
+                <option value="draft">Draft</option>
+                <option value="approved">Approved</option>
+                <option value="posted">Posted</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
+            </div>
+          </div>
+
+          @if (runsLoading) {
+            <p class="fw-muted">Loading depreciation runs…</p>
+          } @else if (depreciationRuns.length === 0) {
+            <p class="fw-muted">No depreciation runs found for this book.</p>
+          } @else {
+            <div class="fw-table-wrap">
+              <table class="fw-table">
+                <thead>
+                  <tr>
+                    <th>Run #</th>
+                    <th>Period</th>
+                    <th>Status</th>
+                    <th>Eligible / Posted / Skipped</th>
+                    <th class="num">Total Depreciation</th>
+                    <th>Flags</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (run of depreciationRuns; track run.id) {
+                    <tr [class.fw-row-selected]="selectedRun?.id === run.id">
+                      <td><strong>{{ run.run_number }}</strong></td>
+                      <td>{{ run.period }}</td>
+                      <td><span class="fw-badge" [class]="'fw-badge-' + run.status">{{ run.status }}</span></td>
+                      <td>{{ run.eligible_count }} / {{ run.posted_count }} / {{ run.skipped_count }}</td>
+                      <td class="num">{{ formatMoney(run.total_depreciation_amount, run.currency) }}</td>
+                      <td>
+                        @if (run.has_catch_up_items) { <span class="fw-badge fw-badge-warning">Catch-up</span> }
+                        @if (run.has_terminal_review_items) { <span class="fw-badge fw-badge-warning">Terminal Review</span> }
+                        @if (!run.has_catch_up_items && !run.has_terminal_review_items) { <span class="fw-muted">—</span> }
+                      </td>
+                      <td>
+                        <button type="button" class="fw-btn fw-btn-sm fw-btn-secondary" (click)="inspectRun(run.id)">
+                          Inspect & Act
+                        </button>
+                      </td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+          }
+        </div>
+
+        @if (selectedRun; as run) {
+          <section class="fw-card fw-detail-drawer" aria-label="Selected Depreciation Run">
+            <div class="fw-card-head">
+              <div>
+                <h2>Run {{ run.run_number }} — Period {{ run.period }}</h2>
+                <p class="fw-muted">
+                  Status: <strong>{{ run.status }}</strong> · Maker-Checker SoD enforced by backend (approver must differ from creator).
+                </p>
+              </div>
+              <div class="fw-btn-row">
+                @if (run.status === 'draft' && can('finance.depreciation.approve') && (run.has_catch_up_items || run.has_terminal_review_items) && !run.exception_acknowledged_by_id) {
+                  <button type="button" class="fw-btn fw-btn-warning" [disabled]="submitting" (click)="promptAcknowledgeExceptions(run)">
+                    Acknowledge Exceptions
+                  </button>
+                }
+                @if (run.status === 'draft' && can('finance.depreciation.approve')) {
+                  <button type="button" class="fw-btn fw-btn-primary" [disabled]="submitting" (click)="approveRun(run)">
+                    Approve Run (Checker)
+                  </button>
+                }
+                @if (run.status === 'approved' && can('finance.depreciation.post')) {
+                  <button type="button" class="fw-btn fw-btn-danger" [disabled]="submitting" (click)="promptPostRun(run)">
+                    Post to Ledger
+                  </button>
+                }
+                @if ((run.status === 'draft' || run.status === 'approved') && can('finance.depreciation.post')) {
+                  <button type="button" class="fw-btn fw-btn-secondary" [disabled]="submitting" (click)="promptCancelRun(run)">
+                    Cancel Run
+                  </button>
+                }
+              </div>
+            </div>
+
+            @if (run.exception_acknowledgement_reason) {
+              <div class="fw-banner fw-banner-info">
+                <strong>Exception Acknowledged:</strong> {{ run.exception_acknowledgement_reason }}
+              </div>
+            }
+
+            @if (selectedRunLoading) {
+              <p class="fw-muted">Loading run line items…</p>
+            } @else if (run.items && run.items.length > 0) {
+              <div class="fw-table-wrap">
+                <table class="fw-table">
+                  <thead>
+                    <tr>
+                      <th>Asset ID</th>
+                      <th>Status</th>
+                      <th>Method</th>
+                      <th class="num">Opening NBV</th>
+                      <th class="num">Depreciation</th>
+                      <th class="num">Catch-Up</th>
+                      <th class="num">Closing NBV</th>
+                      <th>Reason / Flags</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    @for (item of run.items; track item.id) {
+                      <tr>
+                        <td><code>{{ item.asset_id }}</code></td>
+                        <td><span class="fw-badge" [class]="'fw-badge-' + item.status">{{ item.status }}</span></td>
+                        <td>{{ item.depreciation_method || '—' }}</td>
+                        <td class="num">{{ formatMoney(item.opening_book_value, run.currency) }}</td>
+                        <td class="num">{{ formatMoney(item.depreciation_amount, run.currency) }}</td>
+                        <td class="num">{{ formatMoney(item.catch_up_amount, run.currency) }}</td>
+                        <td class="num">{{ formatMoney(item.closing_book_value, run.currency) }}</td>
+                        <td>{{ item.skip_or_error_reason || (item.terminal_true_up_review_required ? 'Terminal review' : '—') }}</td>
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              </div>
+            }
+          </section>
+        }
+      </section>
+    }
+
+    <!-- TAB 4: ACCOUNTING PERIODS -->
+    @if (activeTab === 'periods' && selectedBook) {
+      <section id="panel-periods" role="tabpanel" aria-labelledby="tab-periods" class="fw-panel">
+        <div class="fw-card">
+          <div class="fw-toolbar">
+            <div class="fw-filter-group">
+              <label for="period-fy-filter">Fiscal Year Label</label>
+              <input id="period-fy-filter" type="text" [(ngModel)]="periodFyFilter" placeholder="e.g. FY2026-27" />
+            </div>
+            <div class="fw-filter-group">
+              <label for="period-status-filter">Status</label>
+              <select id="period-status-filter" [(ngModel)]="periodStatusFilter">
+                <option value="">All Statuses</option>
+                <option value="open">Open</option>
+                <option value="closed">Closed</option>
+                <option value="hard_locked">Hard Locked</option>
+              </select>
+            </div>
+            <div class="fw-btn-row fw-align-end">
+              <button type="button" class="fw-btn fw-btn-secondary" (click)="loadPeriodsData(selectedBook.id)">Apply Filter</button>
+            </div>
+
+            @if (can('finance.period.manage')) {
+              <div class="fw-filter-group fw-ml-auto">
+                <label for="generate-fy-year">Generate FY Starting Year</label>
+                <div class="fw-btn-row">
+                  <input id="generate-fy-year" type="number" [(ngModel)]="generateFyYear" min="2000" max="2100" />
+                  <button type="button" class="fw-btn fw-btn-primary" [disabled]="submitting" (click)="generateFiscalYear()">
+                    Generate FY Periods
+                  </button>
+                </div>
+              </div>
+            }
+          </div>
+
+          @if (periodsLoading) {
+            <p class="fw-muted">Loading accounting periods…</p>
+          } @else if (periods.length === 0) {
+            <p class="fw-muted">No accounting periods found for this book.</p>
+          } @else {
+            <div class="fw-table-wrap">
+              <table class="fw-table">
+                <thead>
+                  <tr>
+                    <th>Period</th>
+                    <th>Fiscal Year</th>
+                    <th>Start Date</th>
+                    <th>End Date</th>
+                    <th>Status</th>
+                    <th>Reopen Reason</th>
+                    <th>Period Controls</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (p of periods; track p.id) {
+                    <tr>
+                      <td><strong>{{ p.period }}</strong></td>
+                      <td>{{ p.fiscal_year_label }}</td>
+                      <td>{{ p.start_date }}</td>
+                      <td>{{ p.end_date }}</td>
+                      <td><span class="fw-badge" [class]="'fw-badge-' + p.status">{{ p.status }}</span></td>
+                      <td>{{ p.reopen_reason || '—' }}</td>
+                      <td class="fw-btn-row">
+                        @if (p.status === 'open' && can('finance.period.close')) {
+                          <button type="button" class="fw-btn fw-btn-sm fw-btn-secondary" (click)="promptClosePeriod(p)">
+                            Close
+                          </button>
+                        }
+                        @if (p.status === 'closed' && can('finance.period.close')) {
+                          <button type="button" class="fw-btn fw-btn-sm fw-btn-warning" (click)="promptReopenPeriod(p)">
+                            Reopen
+                          </button>
+                        }
+                        @if (p.status === 'closed' && can('finance.period.hard_lock')) {
+                          <button type="button" class="fw-btn fw-btn-sm fw-btn-danger" (click)="promptRequestHardLock(p)">
+                            Request Hard Lock
+                          </button>
+                          <button type="button" class="fw-btn fw-btn-sm fw-btn-danger" (click)="promptApproveHardLock(p)">
+                            Approve Hard Lock
+                          </button>
+                        }
+                        @if (p.status === 'hard_locked') {
+                          <span class="fw-muted">Frozen (Legal Recast Only)</span>
+                        }
+                      </td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+          }
+        </div>
+      </section>
+    }
+
+    <!-- TAB 5: LEGAL RECAST & CONTROLS -->
+    @if (activeTab === 'controls' && selectedBook) {
+      <section id="panel-controls" role="tabpanel" aria-labelledby="tab-controls" class="fw-panel">
+        <div class="fw-banner fw-banner-info" role="note">
+          <strong>Statutory Legal Recast Governance (Companies Act Sec 131 / Court Order):</strong>
+          Recast execution enforces company-wide once-per-FY uniqueness and two-step maker-checker approval.
+          <em>Note: A historical list endpoint (<code>GET /books/{{ '{' }}book_id{{ '}' }}/legal-recasts</code>) is not yet available in the backend; manage authorizations using their Authorization ID.</em>
+        </div>
+
+        <div class="fw-two-col">
+          <article class="fw-card">
+            <h2>Request Statutory Legal Recast</h2>
+            @if (!can('finance.legal_recast.request')) {
+              <p class="fw-muted">Requires <code>finance.legal_recast.request</code> permission.</p>
+            } @else {
+              <div class="fw-form-stack">
+                <label for="recast-section">Statutory Section</label>
+                <select id="recast-section" [(ngModel)]="recastSection">
+                  <option value="companies_act_sec_131">Companies Act Sec 131(1) (Voluntary Revision)</option>
+                  <option value="companies_act_sec_130">Companies Act Sec 130 (Tribunal / Court Order)</option>
+                </select>
+                <label for="recast-tribunal">Tribunal / Court Name</label>
+                <input id="recast-tribunal" type="text" [(ngModel)]="recastTribunal" placeholder="NCLT Bengaluru Bench" />
+                <label for="recast-order-ref">Order Reference Number</label>
+                <input id="recast-order-ref" type="text" [(ngModel)]="recastOrderRef" placeholder="CP/123/2026" />
+                <label for="recast-order-date">Order Date</label>
+                <input id="recast-order-date" type="date" [(ngModel)]="recastOrderDate" />
+                <label for="recast-board-ref">Board Resolution Reference</label>
+                <input id="recast-board-ref" type="text" [(ngModel)]="recastBoardRef" placeholder="BR-2026-041" />
+                <label for="recast-auditor-ref">Statutory Auditor Acknowledgement Ref</label>
+                <input id="recast-auditor-ref" type="text" [(ngModel)]="recastAuditorRef" placeholder="AUD-ACK-2026-09" />
+                <label for="recast-lookback">Lookback Financial Years</label>
+                <input id="recast-lookback" type="number" min="1" max="8" [(ngModel)]="recastLookbackFy" />
+                <label for="recast-asset">Target Asset</label>
+                <select id="recast-asset" [(ngModel)]="recastAssetId">
+                  <option value="">-- Select asset --</option>
+                  @for (a of registerAssets; track a.asset_id) {
+                    <option [value]="a.asset_id">{{ a.asset_number }} — {{ a.asset_name }}</option>
+                  }
+                </select>
+                <label for="recast-period">Target Hard-Locked Period</label>
+                <select id="recast-period" [(ngModel)]="recastPeriodId">
+                  <option value="">-- Select period --</option>
+                  @for (p of periods; track p.id) {
+                    <option [value]="p.id">{{ p.period }} ({{ p.status }})</option>
+                  }
+                </select>
+                <label for="recast-delta">Delta Depreciation Amount</label>
+                <input id="recast-delta" type="number" step="0.01" [(ngModel)]="recastDeltaAmount" placeholder="e.g. 250.00" />
+                <button type="button" class="fw-btn fw-btn-primary" [disabled]="submitting" (click)="submitLegalRecastRequest()">
+                  Submit Legal Recast Request
+                </button>
+              </div>
+            }
+          </article>
+
+          <article class="fw-card">
+            <h2>Approve & Execute Legal Recast</h2>
+            @if (!can('finance.legal_recast.approve')) {
+              <p class="fw-muted">Requires <code>finance.legal_recast.approve</code> permission.</p>
+            } @else {
+              <div class="fw-form-stack">
+                <label for="recast-auth-id">Legal Recast Authorization ID</label>
+                <input id="recast-auth-id" type="text" [(ngModel)]="recastAuthIdInput" placeholder="UUID returned from request" />
+                <div class="fw-btn-row">
+                  <button type="button" class="fw-btn fw-btn-secondary" [disabled]="submitting" (click)="approveLegalRecastById()">
+                    Approve Authorization
+                  </button>
+                  <button type="button" class="fw-btn fw-btn-danger" [disabled]="submitting" (click)="promptExecuteLegalRecast()">
+                    Execute Legal Recast
+                  </button>
+                </div>
+              </div>
+            }
+
+            @if (lastLegalRecastResult; as lr) {
+              <div class="fw-preview-box">
+                <h3>Latest Authorization State</h3>
+                <p><strong>ID:</strong> <code>{{ lr.id }}</code></p>
+                <p><strong>Status:</strong> <span class="fw-badge" [class]="'fw-badge-' + lr.status">{{ lr.status }}</span></p>
+                @if (lr.expires_at) { <p><strong>Expires At:</strong> {{ lr.expires_at }}</p> }
+                @if (lr.consumed_at) { <p><strong>Executed At:</strong> {{ lr.consumed_at }}</p> }
+              </div>
+            }
+          </article>
+        </div>
+      </section>
+    }
+
+    <!-- TAB 6: AUDIT TRAIL -->
+    @if (activeTab === 'audit') {
+      <section id="panel-audit" role="tabpanel" aria-labelledby="tab-audit" class="fw-panel">
+        <div class="fw-card">
+          <div class="fw-toolbar">
+            <div class="fw-filter-group">
+              <label for="audit-action-filter">Action Filter</label>
+              <input id="audit-action-filter" type="text" [(ngModel)]="auditActionFilter" placeholder="e.g. wdv_rate_prospectively_revised" />
+            </div>
+            <label class="fw-checkbox-inline">
+              <input type="checkbox" [(ngModel)]="auditFinancialOnly" />
+              Financial Entities & Actions Only
+            </label>
+            <div class="fw-btn-row fw-align-end">
+              <button type="button" class="fw-btn fw-btn-secondary" (click)="loadAuditTrail()">Refresh Audit Trail</button>
+            </div>
+          </div>
+
+          @if (!can('audit.read')) {
+            <p class="fw-muted">Requires <code>audit.read</code> permission to view company audit events.</p>
+          } @else if (auditLoading) {
+            <p class="fw-muted">Loading audit trail…</p>
+          } @else if (filteredAuditEvents.length === 0) {
+            <p class="fw-muted">No matching audit events found.</p>
+          } @else {
+            <div class="fw-table-wrap">
+              <table class="fw-table">
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Action</th>
+                    <th>Entity Type</th>
+                    <th>Entity ID</th>
+                    <th>Outcome</th>
+                    <th>Changes</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (ev of filteredAuditEvents; track ev.id) {
+                    <tr>
+                      <td>{{ ev.occurred_at | date:'short' }}</td>
+                      <td><code>{{ ev.action }}</code></td>
+                      <td>{{ ev.entity_type }}</td>
+                      <td><code>{{ ev.entity_id || '—' }}</code></td>
+                      <td><span class="fw-badge" [class]="'fw-badge-' + ev.outcome">{{ ev.outcome }}</span></td>
+                      <td>
+                        @if (ev.changes) {
+                          <button type="button" class="fw-link-btn" (click)="toggleAuditDetail(ev.id)">
+                            {{ expandedAuditId === ev.id ? 'Hide JSON' : 'Inspect JSON' }}
+                          </button>
+                        } @else {
+                          <span class="fw-muted">—</span>
+                        }
+                      </td>
+                    </tr>
+                    @if (expandedAuditId === ev.id && ev.changes) {
+                      <tr class="fw-audit-json-row">
+                        <td colspan="6"><pre>{{ formatJson(ev.changes) }}</pre></td>
+                      </tr>
+                    }
+                  }
+                </tbody>
+              </table>
+            </div>
+          }
+        </div>
+      </section>
+    }
+  }
+
+  <!-- IRREVERSIBLE FINANCIAL ACTION CONFIRMATION MODAL -->
+  @if (confirmDialog; as dlg) {
+    <div class="modal-backdrop" (click)="closeConfirmDialog()">
+      <div
+        class="modal-content fw-confirm-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="fw-confirm-title"
+        (click)="$event.stopPropagation()"
+      >
+        <div class="modal-header">
+          <h3 id="fw-confirm-title">{{ dlg.title }}</h3>
+          <button type="button" class="fw-banner-close" (click)="closeConfirmDialog()" aria-label="Close confirmation dialog">×</button>
+        </div>
+        <div class="modal-body">
+          <p>{{ dlg.message }}</p>
+          <div class="fw-irreversible-box" [class.fw-irreversible-danger]="dlg.severity === 'danger'" role="alert">
+            <strong>Control Warning:</strong> {{ dlg.irreversibleWarning }}
+          </div>
+
+          @if (dlg.requireReason) {
+            <div class="fw-form-stack">
+              <label for="fw-confirm-reason">{{ dlg.reasonLabel }}</label>
+              <textarea
+                id="fw-confirm-reason"
+                rows="2"
+                [(ngModel)]="dlg.reason"
+                [placeholder]="dlg.reasonPlaceholder"
+              ></textarea>
+            </div>
+          }
+
+          @if (dlg.requireAuditRef) {
+            <div class="fw-form-stack">
+              <label for="fw-confirm-audit-ref">Audit Issue / Sign-Off Reference (required)</label>
+              <input
+                id="fw-confirm-audit-ref"
+                type="text"
+                [(ngModel)]="dlg.auditRef"
+                placeholder="e.g. STAT-AUDIT-FY26-001"
+              />
+            </div>
+          }
+
+          @if (dlg.requireAcknowledgement) {
+            <label class="fw-checkbox-inline fw-ack-box">
+              <input type="checkbox" [(ngModel)]="dlg.acknowledged" />
+              I understand this financial control action is permanent and recorded in the immutable audit trail.
+            </label>
+          }
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="fw-btn fw-btn-secondary" (click)="closeConfirmDialog()" [disabled]="submitting">
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="fw-btn"
+            [class.fw-btn-danger]="dlg.severity === 'danger'"
+            [class.fw-btn-warning]="dlg.severity === 'warning'"
+            [disabled]="!canSubmitConfirmDialog"
+            (click)="confirmDialogAction()"
+          >
+            {{ submitting ? 'Processing…' : dlg.confirmLabel }}
+          </button>
+        </div>
+      </div>
+    </div>
+  }
+</main>

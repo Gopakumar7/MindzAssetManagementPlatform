@@ -19,6 +19,14 @@ export const routes: Routes = [
       import('./components/status/status.component').then((m) => m.StatusComponent),
   },
   {
+    path: 'finance',
+    canActivate: [authenticatedGuard],
+    loadComponent: () =>
+      import('./components/finance/finance-workspace.component').then(
+        (m) => m.FinanceWorkspaceComponent
+      ),
+  },
+  {
     path: '',
     canActivate: [authenticatedGuard],
     loadChildren: () =>
