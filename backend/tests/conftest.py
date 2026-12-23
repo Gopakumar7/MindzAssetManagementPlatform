@@ -428,7 +428,7 @@ def install_postgresql_triggers(engine):
             BEFORE TRUNCATE ON asset_books
             FOR EACH STATEMENT EXECUTE FUNCTION trg_fn_prevent_asset_book_retro_mutation();
         """))
-        # Mirror Stage 2A CP4 triggers verbatim from migration 20261227_s2_deprec_triggers
+        # Mirror Stage 2A CP4 + Wave 1 triggers verbatim from migrations
         import importlib.util
         from pathlib import Path
         _s2_mig_path = Path(__file__).resolve().parent.parent / 'alembic' / 'versions' / '20261227_s2_deprec_triggers.py'
@@ -436,6 +436,11 @@ def install_postgresql_triggers(engine):
         _mod = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(_mod)
         conn.execute(text(_mod._PG_S2_TRIGGERS_DDL))
+        _w1_mig_path = Path(__file__).resolve().parent.parent / 'alembic' / 'versions' / '20261229_s2_wave1_trigger_hardening.py'
+        _w1_spec = importlib.util.spec_from_file_location('_s2_wave1_triggers', _w1_mig_path)
+        _w1_mod = importlib.util.module_from_spec(_w1_spec)
+        _w1_spec.loader.exec_module(_w1_mod)
+        conn.execute(text(_w1_mod._PG_WAVE1_TRIGGERS_DDL))
 import os
 
 import pytest

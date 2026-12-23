@@ -28,6 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.audit import record_security_event
+from app.security import emit_sod_denied
 from app.depreciation_calculator import (
     PeriodSpec,
     ZERO,
@@ -652,6 +653,22 @@ def acknowledge_run_exceptions(
         raise HTTPException(status_code=404, detail='Depreciation run not found')
     if run.status in ('posted', 'cancelled'):
         raise HTTPException(status_code=409, detail=f'Cannot acknowledge exceptions on {run.status} run')
+    if run.created_by_id == actor_id:
+        emit_sod_denied(
+            db,
+            actor_id=actor_id,
+            company_id=company_id,
+            control_name='depreciation_run_exception_acknowledgement_sod',
+            resource_type='DepreciationRun',
+            resource_id=str(run.id),
+            attempted_action='depreciation_run.acknowledge_exceptions',
+            denial_reason='creator_cannot_acknowledge_own_depreciation_run_exceptions',
+            maker_id=run.created_by_id,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail='Maker-checker SoD violation: run creator cannot acknowledge own run exceptions',
+        )
     run.exception_acknowledged_by_id = actor_id
     run.exception_acknowledged_at = _utc_now()
     run.exception_acknowledgement_reason = clean_reason
@@ -691,16 +708,17 @@ def approve_depreciation_run(
     if run.status != 'validated':
         raise HTTPException(status_code=409, detail=f"Only 'validated' runs can be approved (current: '{run.status}')")
     if run.created_by_id == actor_id:
-        record_security_event(
+        emit_sod_denied(
             db,
-            action='sod_denied',
-            entity_type='DepreciationRun',
-            entity_id=str(run.id),
             actor_id=actor_id,
             company_id=company_id,
-            changes={'book_id': str(book.id), 'reason': 'creator_cannot_approve_own_depreciation_run'},
+            control_name='depreciation_run_approval_sod',
+            resource_type='DepreciationRun',
+            resource_id=str(run.id),
+            attempted_action='depreciation_run.approve',
+            denial_reason='creator_cannot_approve_own_depreciation_run',
+            maker_id=run.created_by_id,
         )
-        db.commit()
         raise HTTPException(status_code=403, detail='Maker-checker SoD violation: run creator cannot approve own run')
 
     run.status = 'approved'
@@ -1431,16 +1449,17 @@ def approve_period_hard_lock(
     if period_row.status != 'closed' or period_row.hard_lock_requested_by_id is None:
         raise HTTPException(status_code=409, detail='Hard-lock must be requested on a closed period first')
     if period_row.hard_lock_requested_by_id == actor_id:
-        record_security_event(
+        emit_sod_denied(
             db,
-            action='sod_denied',
-            entity_type='AccountingPeriod',
-            entity_id=str(period_row.id),
             actor_id=actor_id,
             company_id=company_id,
-            changes={'book_id': str(book.id), 'period': period_row.period, 'reason': 'requester_cannot_approve_hard_lock'},
+            control_name='accounting_period_hard_lock_sod',
+            resource_type='AccountingPeriod',
+            resource_id=str(period_row.id),
+            attempted_action='accounting_period.approve_hard_lock',
+            denial_reason='requester_cannot_approve_hard_lock',
+            maker_id=period_row.hard_lock_requested_by_id,
         )
-        db.commit()
         raise HTTPException(status_code=403, detail='Maker-checker SoD violation: requester cannot approve own hard-lock')
 
     period_row.status = 'hard_locked'
@@ -1565,16 +1584,17 @@ def approve_legal_recast(
     if auth.status != 'pending_approval':
         raise HTTPException(status_code=409, detail=f"Authorization in status '{auth.status}' cannot be approved")
     if auth.requested_by_id == actor_id:
-        record_security_event(
+        emit_sod_denied(
             db,
-            action='sod_denied',
-            entity_type='LegalReopeningAuthorization',
-            entity_id=str(auth.id),
             actor_id=actor_id,
             company_id=company_id,
-            changes={'book_id': str(book.id), 'reason': 'requester_cannot_approve_legal_recast'},
+            control_name='legal_recast_approval_sod',
+            resource_type='LegalReopeningAuthorization',
+            resource_id=str(auth.id),
+            attempted_action='legal_recast.approve',
+            denial_reason='requester_cannot_approve_legal_recast',
+            maker_id=auth.requested_by_id,
         )
-        db.commit()
         raise HTTPException(status_code=403, detail='Maker-checker SoD violation: requester cannot approve own legal recast')
 
     now = _utc_now()
@@ -1840,16 +1860,17 @@ def approve_basis_correction(
     if approval.status != 'pending_approval':
         raise HTTPException(status_code=409, detail=f"Approval in status '{approval.status}' cannot be approved")
     if approval.requested_by_id == actor_id:
-        record_security_event(
+        emit_sod_denied(
             db,
-            action='sod_denied',
-            entity_type='AssetFinancialBasisCorrectionApproval',
-            entity_id=str(approval.id),
             actor_id=actor_id,
             company_id=company_id,
-            changes={'book_id': str(book.id), 'asset_id': str(asset_id), 'reason': 'requester_cannot_approve_basis_correction'},
+            control_name='basis_correction_approval_sod',
+            resource_type='AssetFinancialBasisCorrectionApproval',
+            resource_id=str(approval.id),
+            attempted_action='basis_correction.approve',
+            denial_reason='requester_cannot_approve_basis_correction',
+            maker_id=approval.requested_by_id,
         )
-        db.commit()
         raise HTTPException(status_code=403, detail='Maker-checker SoD violation: requester cannot approve own basis correction')
 
     now = _utc_now()

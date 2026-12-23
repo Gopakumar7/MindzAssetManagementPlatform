@@ -50,7 +50,7 @@ app.add_middleware(
     allow_origins=settings.cors_origins_list,
     allow_credentials=True,
     allow_methods=['*'],
-    allow_headers=['Content-Type', 'X-CSRF-Token', 'X-Request-ID'],
+    allow_headers=['Content-Type', 'X-CSRF-Token', 'X-Request-ID', 'Idempotency-Key'],
 )
 
 

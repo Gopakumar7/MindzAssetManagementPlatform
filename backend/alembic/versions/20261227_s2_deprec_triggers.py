@@ -592,6 +592,122 @@ DROP FUNCTION IF EXISTS trg_fn_reconcile_depreciation_ledger_sum();
 
 DROP TRIGGER IF EXISTS trg_enforce_depreciation_ledger_integrity ON asset_depreciation_entries;
 DROP FUNCTION IF EXISTS trg_fn_enforce_depreciation_ledger_integrity();
+
+-- REV-HIGH-05: Restore Stage 1 (20261225_s1_fin_immutability) trigger functions so downgrade
+-- does not leave Stage 2A functions referencing dropped tables/columns attached.
+CREATE OR REPLACE FUNCTION trg_fn_prevent_closed_period_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF (TG_OP = 'TRUNCATE') THEN
+        RAISE EXCEPTION 'accounting_periods cannot be truncated';
+    END IF;
+    IF (TG_OP = 'DELETE') THEN
+        IF (OLD.status = 'closed') THEN
+            RAISE EXCEPTION 'Closed accounting_periods records cannot be deleted';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF (OLD.id IS DISTINCT FROM NEW.id
+        OR OLD.company_id IS DISTINCT FROM NEW.company_id
+        OR OLD.book_id IS DISTINCT FROM NEW.book_id
+        OR OLD.fiscal_year_label IS DISTINCT FROM NEW.fiscal_year_label
+        OR OLD.period IS DISTINCT FROM NEW.period
+        OR OLD.period_type IS DISTINCT FROM NEW.period_type
+        OR OLD.start_date IS DISTINCT FROM NEW.start_date
+        OR OLD.end_date IS DISTINCT FROM NEW.end_date
+        OR OLD.created_at IS DISTINCT FROM NEW.created_at) THEN
+        RAISE EXCEPTION 'Calendar and identity columns of accounting_periods are strictly immutable';
+    END IF;
+    IF (OLD.status = 'open') THEN
+        IF (NEW.status IS DISTINCT FROM 'closed'
+            OR NEW.closed_by_id IS NULL
+            OR NEW.closed_at IS NULL
+            OR (OLD.closed_at IS NOT NULL AND NEW.closed_at IS NOT DISTINCT FROM OLD.closed_at)
+            OR OLD.reopened_by_id IS DISTINCT FROM NEW.reopened_by_id
+            OR OLD.reopened_at IS DISTINCT FROM NEW.reopened_at
+            OR OLD.reopen_reason IS DISTINCT FROM NEW.reopen_reason) THEN
+            RAISE EXCEPTION 'Open accounting_periods only permit controlled period close without altering reopen audit history';
+        END IF;
+    ELSIF (OLD.status = 'closed') THEN
+        IF (NEW.status IS DISTINCT FROM 'open'
+            OR NEW.reopened_by_id IS NULL
+            OR NEW.reopened_at IS NULL
+            OR NULLIF(BTRIM(COALESCE(NEW.reopen_reason, '')), '') IS NULL
+            OR (OLD.reopened_at IS NOT NULL AND NEW.reopened_at IS NOT DISTINCT FROM OLD.reopened_at)
+            OR OLD.closed_by_id IS DISTINCT FROM NEW.closed_by_id
+            OR OLD.closed_at IS DISTINCT FROM NEW.closed_at) THEN
+            RAISE EXCEPTION 'Closed accounting_periods are immutable except for controlled audited reopen';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION trg_fn_prevent_asset_financial_retro_mutation()
+RETURNS TRIGGER AS $$
+DECLARE
+    has_posted_entries BOOLEAN;
+    has_disposals BOOLEAN;
+BEGIN
+    IF (TG_OP = 'TRUNCATE') THEN
+        RAISE EXCEPTION 'asset_financials cannot be truncated';
+    END IF;
+    IF (TG_OP = 'DELETE') THEN
+        IF (OLD.financial_status = 'disposed') THEN
+            RAISE EXCEPTION 'Disposed asset_financials records cannot be deleted';
+        END IF;
+        SELECT EXISTS (
+            SELECT 1 FROM asset_depreciation_entries
+            WHERE company_id = OLD.company_id AND book_id = OLD.book_id AND asset_id = OLD.asset_id
+        ) INTO has_posted_entries;
+        SELECT EXISTS (
+            SELECT 1 FROM asset_disposals
+            WHERE company_id = OLD.company_id AND book_id = OLD.book_id AND asset_id = OLD.asset_id
+        ) INTO has_disposals;
+        IF (has_posted_entries OR has_disposals) THEN
+            RAISE EXCEPTION 'asset_financials with posted entries or disposals cannot be deleted';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF (OLD.financial_status = 'disposed') THEN
+        RAISE EXCEPTION 'Disposed asset_financials records are strictly immutable';
+    END IF;
+    IF (NEW.current_book_value IS DISTINCT FROM (NEW.capitalised_cost - NEW.accumulated_depreciation)) THEN
+        RAISE EXCEPTION 'asset_financials current_book_value must equal capitalised_cost minus accumulated_depreciation';
+    END IF;
+    IF (NEW.accumulated_depreciation < OLD.accumulated_depreciation) THEN
+        RAISE EXCEPTION 'asset_financials accumulated_depreciation cannot decrease';
+    END IF;
+    SELECT EXISTS (
+        SELECT 1 FROM asset_depreciation_entries
+        WHERE company_id = OLD.company_id AND book_id = OLD.book_id AND asset_id = OLD.asset_id
+    ) INTO has_posted_entries;
+    SELECT EXISTS (
+        SELECT 1 FROM asset_disposals
+        WHERE company_id = OLD.company_id AND book_id = OLD.book_id AND asset_id = OLD.asset_id
+    ) INTO has_disposals;
+    IF (has_posted_entries OR has_disposals) THEN
+        IF (OLD.id IS DISTINCT FROM NEW.id
+            OR OLD.company_id IS DISTINCT FROM NEW.company_id
+            OR OLD.book_id IS DISTINCT FROM NEW.book_id
+            OR OLD.asset_id IS DISTINCT FROM NEW.asset_id
+            OR OLD.capitalised_cost IS DISTINCT FROM NEW.capitalised_cost
+            OR OLD.currency IS DISTINCT FROM NEW.currency
+            OR OLD.depreciation_method IS DISTINCT FROM NEW.depreciation_method
+            OR OLD.depreciation_start_date IS DISTINCT FROM NEW.depreciation_start_date
+            OR OLD.transaction_currency IS DISTINCT FROM NEW.transaction_currency
+            OR OLD.transaction_cost IS DISTINCT FROM NEW.transaction_cost
+            OR OLD.historical_fx_rate IS DISTINCT FROM NEW.historical_fx_rate
+            OR OLD.fx_rate_date IS DISTINCT FROM NEW.fx_rate_date
+            OR OLD.fx_rate_source IS DISTINCT FROM NEW.fx_rate_source
+            OR OLD.created_at IS DISTINCT FROM NEW.created_at
+            OR NEW.financial_status = 'draft') THEN
+            RAISE EXCEPTION 'Historical basis of asset_financials cannot be modified after depreciation entries or disposals exist';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
 """
 
 

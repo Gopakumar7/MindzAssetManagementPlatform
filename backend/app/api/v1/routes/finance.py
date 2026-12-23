@@ -89,6 +89,7 @@ from app.schemas import (
 )
 from app.security import (
     CurrentActor,
+    apply_asset_site_scope,
     assert_book_in_scope,
     assert_company_wide_scope,
     assert_site_in_scope,
@@ -823,6 +824,7 @@ def list_book_financial_assets(
     get_company(db, company_id)
     book = resolve_company_book(db, company_id, book_id, require_active=False)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
+    allowed_sites = get_actor_site_scope(db, actor.user.id, company_id)
     stmt = (
         select(AssetFinancial, Asset)
         .join(Asset, (Asset.company_id == AssetFinancial.company_id) & (Asset.id == AssetFinancial.asset_id))
@@ -832,6 +834,7 @@ def list_book_financial_assets(
         )
         .order_by(Asset.asset_number.asc())
     )
+    stmt = apply_asset_site_scope(stmt, allowed_sites)
     if hfs_suspended is True:
         stmt = stmt.where(
             AssetFinancial.hfs_depreciation_suspended.is_(True),
@@ -1000,6 +1003,9 @@ def preview_run(
     actor: CurrentActor = Depends(require_permission('finance.read')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='DepreciationRun', attempted_action='depreciation_run.preview'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
     res = preview_depreciation_run(db, company_id, book.id, body.period)
@@ -1038,6 +1044,9 @@ def create_run(
     actor: CurrentActor = Depends(require_permission('finance.depreciation.post')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='DepreciationRun', attempted_action='depreciation_run.create'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
     run, replayed = create_depreciation_run(
@@ -1058,6 +1067,9 @@ def list_runs(
     actor: CurrentActor = Depends(require_permission('finance.read')),
 ):
     get_company(db, company_id)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='DepreciationRun', attempted_action='depreciation_run.list'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=False)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
     stmt = (
@@ -1081,6 +1093,9 @@ def get_run(
     actor: CurrentActor = Depends(require_permission('finance.read')),
 ):
     get_company(db, company_id)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='DepreciationRun', attempted_action='depreciation_run.read'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=False)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
     run = db.scalar(
@@ -1105,6 +1120,9 @@ def acknowledge_exceptions(
     actor: CurrentActor = Depends(require_permission('finance.depreciation.approve')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='DepreciationRun', attempted_action='depreciation_run.acknowledge_exceptions'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
     run = acknowledge_run_exceptions(db, company_id, book.id, run_id, actor.user.id, body.reason)
@@ -1120,6 +1138,9 @@ def approve_run(
     actor: CurrentActor = Depends(require_permission('finance.depreciation.approve')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='DepreciationRun', attempted_action='depreciation_run.approve'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
     run = approve_depreciation_run(db, company_id, book.id, run_id, actor.user.id)
@@ -1136,6 +1157,9 @@ def post_run(
     actor: CurrentActor = Depends(require_permission('finance.depreciation.post')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='DepreciationRun', attempted_action='depreciation_run.post'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
     run, _replayed = post_depreciation_run(db, company_id, book.id, run_id, actor.user.id, idempotency_key)
@@ -1151,6 +1175,9 @@ def cancel_run(
     actor: CurrentActor = Depends(require_permission('finance.depreciation.post')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='DepreciationRun', attempted_action='depreciation_run.cancel'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
     run = cancel_depreciation_run(db, company_id, book.id, run_id, actor.user.id)
@@ -1171,6 +1198,16 @@ def reverse_entry(
     get_company(db, company_id, active=True)
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetDepreciationEntry')
+    orig_entry = db.scalar(
+        select(AssetDepreciationEntry).where(
+            AssetDepreciationEntry.company_id == company_id,
+            AssetDepreciationEntry.book_id == book.id,
+            AssetDepreciationEntry.id == entry_id,
+        )
+    )
+    if orig_entry is not None:
+        asset = get_scoped(db, Asset, company_id, orig_entry.asset_id, 'Asset')
+        assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     rev, replayed = reverse_depreciation_entry(db, company_id, book.id, entry_id, actor.user.id, body.reason, idempotency_key)
     if replayed:
         response.status_code = status.HTTP_200_OK
@@ -1198,6 +1235,8 @@ def hfs_suspend_asset(
     get_company(db, company_id, active=True)
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
+    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     return suspend_asset_hfs(db, company_id, book.id, asset_id, body.hfs_classification_date, body.reason, actor.user.id)
 
 
@@ -1211,6 +1250,9 @@ def period_hard_lock_request(
     actor: CurrentActor = Depends(require_permission('finance.period.hard_lock')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='AccountingPeriod', attempted_action='accounting_periods.hard_lock_request'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
     return request_period_hard_lock(db, company_id, book.id, period_id, actor.user.id, body.reason, body.audit_issue_reference)
@@ -1225,6 +1267,9 @@ def period_hard_lock_approve(
     actor: CurrentActor = Depends(require_permission('finance.period.hard_lock')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='AccountingPeriod', attempted_action='accounting_periods.hard_lock_approve'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
     return approve_period_hard_lock(db, company_id, book.id, period_id, actor.user.id)
@@ -1239,6 +1284,9 @@ def legal_recast_request(
     actor: CurrentActor = Depends(require_permission('finance.legal_recast.request')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='LegalReopeningAuthorization', attempted_action='legal_recast.request'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='LegalReopeningAuthorization')
     auth = request_legal_recast(
@@ -1267,6 +1315,9 @@ def legal_recast_approve(
     actor: CurrentActor = Depends(require_permission('finance.legal_recast.approve')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='LegalReopeningAuthorization', attempted_action='legal_recast.approve'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='LegalReopeningAuthorization')
     auth = approve_legal_recast(db, company_id, book.id, authorization_id, actor.user.id)
@@ -1283,6 +1334,9 @@ def legal_recast_execute(
     actor: CurrentActor = Depends(require_permission('finance.legal_recast.approve')),
 ):
     get_company(db, company_id, active=True)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='LegalReopeningAuthorization', attempted_action='legal_recast.execute'
+    )
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='LegalReopeningAuthorization')
     auth, _replayed = execute_legal_recast(db, company_id, book.id, authorization_id, actor.user.id, idempotency_key)
@@ -1301,6 +1355,8 @@ def basis_correction_request(
     get_company(db, company_id, active=True)
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancialBasisCorrectionApproval')
+    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     target_fields = {k: v for k, v in body.model_dump().items() if k != 'correction_reason' and v is not None}
     appr = request_basis_correction(
         db, company_id, book.id, asset_id, actor.user.id, correction_reason=body.correction_reason, target_fields=target_fields
@@ -1320,6 +1376,8 @@ def basis_correction_approve(
     get_company(db, company_id, active=True)
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancialBasisCorrectionApproval')
+    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     appr = approve_basis_correction(db, company_id, book.id, asset_id, approval_id, actor.user.id)
     return {'id': str(appr.id), 'status': appr.status, 'expires_at': appr.expires_at.isoformat() if appr.expires_at else None}
 
@@ -1337,6 +1395,8 @@ def basis_correction_execute(
     get_company(db, company_id, active=True)
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancialBasisCorrectionApproval')
+    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     fin, _replayed = execute_basis_correction(db, company_id, book.id, asset_id, approval_id, actor.user.id, idempotency_key)
     return {
         'id': str(fin.id),
@@ -1361,6 +1421,8 @@ def revise_wdv_rate_prospective(
     company = get_company(db, company_id, active=True)
     book = resolve_company_book(db, company_id, book_id, require_active=True)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
+    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
     fin = db.scalar(
         select(AssetFinancial).where(
             AssetFinancial.company_id == company_id,
