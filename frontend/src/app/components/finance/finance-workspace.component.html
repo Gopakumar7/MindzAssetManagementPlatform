@@ -98,7 +98,7 @@
       </p>
     </section>
   } @else {
-    <nav class="fw-tabs" role="tablist" aria-label="Finance Workspace sections">
+    <nav class="fw-tabs" role="tablist" aria-label="Finance Workspace sections" (keydown)="onTabKeydown($event)">
       <button
         type="button"
         role="tab"
@@ -443,14 +443,14 @@
                 <div><span>Current NBV</span><strong>{{ formatMoney(fin.current_book_value, fin.currency) }}</strong></div>
               </div>
 
-              <div class="fw-subtabs" role="tablist">
-                <button type="button" [class.active]="assetDetailSubTab === 'ledger'" (click)="assetDetailSubTab = 'ledger'">
+              <div class="fw-subtabs" role="tablist" aria-label="Asset financial detail views">
+                <button type="button" role="tab" [attr.aria-selected]="assetDetailSubTab === 'ledger'" [class.active]="assetDetailSubTab === 'ledger'" (click)="assetDetailSubTab = 'ledger'">
                   Depreciation Ledger ({{ selectedAssetEntries.length }})
                 </button>
-                <button type="button" [class.active]="assetDetailSubTab === 'schedule'" (click)="assetDetailSubTab = 'schedule'">
+                <button type="button" role="tab" [attr.aria-selected]="assetDetailSubTab === 'schedule'" [class.active]="assetDetailSubTab === 'schedule'" (click)="assetDetailSubTab = 'schedule'">
                   Depreciation Schedule ({{ selectedAssetSchedule.length }})
                 </button>
-                <button type="button" [class.active]="assetDetailSubTab === 'actions'" (click)="assetDetailSubTab = 'actions'">
+                <button type="button" role="tab" [attr.aria-selected]="assetDetailSubTab === 'actions'" [class.active]="assetDetailSubTab === 'actions'" (click)="assetDetailSubTab = 'actions'">
                   Controls (HFS / WDV / Basis Correction)
                 </button>
               </div>
@@ -463,8 +463,9 @@
                     <table class="fw-table">
                       <thead>
                         <tr>
+                          <th>Seq #</th>
                           <th>Period</th>
-                          <th>Range</th>
+                          <th>Type</th>
                           <th>Method</th>
                           <th class="num">Amount</th>
                           <th class="num">Accum. After</th>
@@ -476,15 +477,23 @@
                       <tbody>
                         @for (entry of selectedAssetEntries; track entry.id) {
                           <tr>
+                            <td><code>{{ entry.ledger_sequence ?? '—' }}</code></td>
                             <td><strong>{{ entry.period }}</strong></td>
-                            <td>{{ entry.period_start_date }} → {{ entry.period_end_date }}</td>
+                            <td>
+                              <span class="fw-badge" [class]="'fw-badge-' + (entry.entry_type || 'normal')">
+                                {{ entry.entry_type || 'normal' }}
+                              </span>
+                              @if (reversedEntryIds.has(entry.id)) {
+                                <span class="fw-badge fw-badge-closed">Reversed</span>
+                              }
+                            </td>
                             <td>{{ entry.method }}</td>
                             <td class="num">{{ formatMoney(entry.depreciation_amount, fin.currency) }}</td>
                             <td class="num">{{ formatMoney(entry.accumulated_depreciation_after, fin.currency) }}</td>
                             <td class="num">{{ formatMoney(entry.book_value_after, fin.currency) }}</td>
                             <td>{{ entry.posted_at | date:'mediumDate' }}</td>
                             <td>
-                              @if (can('finance.depreciation.reverse') && +entry.depreciation_amount > 0) {
+                              @if (isEntryReversible(entry)) {
                                 <button
                                   type="button"
                                   class="fw-btn fw-btn-sm fw-btn-danger"
@@ -594,9 +603,26 @@
                   <!-- AD-15 Basis Correction -->
                   <div class="fw-subcard">
                     <h3>AD-15 Retroactive Basis Correction</h3>
-                    <p class="fw-unavailable-note">
-                      Historical basis-correction request listing is not yet exposed by the backend API; enter an Approval ID below to approve or execute.
-                    </p>
+                    @if (selectedAssetBasisCorrections.length > 0) {
+                      <div class="fw-table-wrap">
+                        <table class="fw-table">
+                          <thead>
+                            <tr><th>Status</th><th>Reason</th><th>Select</th></tr>
+                          </thead>
+                          <tbody>
+                            @for (bc of selectedAssetBasisCorrections; track bc.id) {
+                              <tr>
+                                <td><span class="fw-badge" [class]="'fw-badge-' + bc.status">{{ bc.status }}</span></td>
+                                <td>{{ bc.correction_reason }}</td>
+                                <td>
+                                  <button type="button" class="fw-link-btn" (click)="basisApprovalIdInput = bc.id">Use ID</button>
+                                </td>
+                              </tr>
+                            }
+                          </tbody>
+                        </table>
+                      </div>
+                    }
                     @if (can('finance.profile.manage')) {
                       <div class="fw-form-stack">
                         <label for="basis-reason">Correction Reason</label>
@@ -718,7 +744,7 @@
               <label for="run-status-filter">Status</label>
               <select id="run-status-filter" [(ngModel)]="runStatusFilter" (ngModelChange)="loadRunsData(selectedBook.id)">
                 <option value="">All Statuses</option>
-                <option value="draft">Draft</option>
+                <option value="validated">Validated</option>
                 <option value="approved">Approved</option>
                 <option value="posted">Posted</option>
                 <option value="cancelled">Cancelled</option>
@@ -780,12 +806,12 @@
                 </p>
               </div>
               <div class="fw-btn-row">
-                @if (run.status === 'draft' && can('finance.depreciation.approve') && (run.has_catch_up_items || run.has_terminal_review_items) && !run.exception_acknowledged_by_id) {
+                @if ((run.status === 'validated' || run.status === 'approved') && can('finance.depreciation.approve') && requiresExceptionAcknowledgement(run)) {
                   <button type="button" class="fw-btn fw-btn-warning" [disabled]="submitting" (click)="promptAcknowledgeExceptions(run)">
                     Acknowledge Exceptions
                   </button>
                 }
-                @if (run.status === 'draft' && can('finance.depreciation.approve')) {
+                @if (run.status === 'validated' && can('finance.depreciation.approve')) {
                   <button type="button" class="fw-btn fw-btn-primary" [disabled]="submitting" (click)="approveRun(run)">
                     Approve Run (Checker)
                   </button>
@@ -795,7 +821,7 @@
                     Post to Ledger
                   </button>
                 }
-                @if ((run.status === 'draft' || run.status === 'approved') && can('finance.depreciation.post')) {
+                @if ((run.status === 'validated' || run.status === 'approved') && can('finance.depreciation.post')) {
                   <button type="button" class="fw-btn fw-btn-secondary" [disabled]="submitting" (click)="promptCancelRun(run)">
                     Cancel Run
                   </button>
@@ -908,8 +934,13 @@
                       <td>{{ p.fiscal_year_label }}</td>
                       <td>{{ p.start_date }}</td>
                       <td>{{ p.end_date }}</td>
-                      <td><span class="fw-badge" [class]="'fw-badge-' + p.status">{{ p.status }}</span></td>
-                      <td>{{ p.reopen_reason || '—' }}</td>
+                      <td>
+                        <span class="fw-badge" [class]="'fw-badge-' + p.status">{{ p.status }}</span>
+                        @if (p.status === 'closed' && p.hard_lock_requested_by_id) {
+                          <span class="fw-badge fw-badge-warning">Hard-Lock Pending</span>
+                        }
+                      </td>
+                      <td>{{ p.reopen_reason || p.hard_lock_reason || '—' }}</td>
                       <td class="fw-btn-row">
                         @if (p.status === 'open' && can('finance.period.close')) {
                           <button type="button" class="fw-btn fw-btn-sm fw-btn-secondary" (click)="promptClosePeriod(p)">
@@ -921,10 +952,12 @@
                             Reopen
                           </button>
                         }
-                        @if (p.status === 'closed' && can('finance.period.hard_lock')) {
+                        @if (p.status === 'closed' && !p.hard_lock_requested_by_id && can('finance.period.hard_lock')) {
                           <button type="button" class="fw-btn fw-btn-sm fw-btn-danger" (click)="promptRequestHardLock(p)">
                             Request Hard Lock
                           </button>
+                        }
+                        @if (p.status === 'closed' && p.hard_lock_requested_by_id && can('finance.period.hard_lock')) {
                           <button type="button" class="fw-btn fw-btn-sm fw-btn-danger" (click)="promptApproveHardLock(p)">
                             Approve Hard Lock
                           </button>
@@ -949,8 +982,41 @@
         <div class="fw-banner fw-banner-info" role="note">
           <strong>Statutory Legal Recast Governance (Companies Act Sec 131 / Court Order):</strong>
           Recast execution enforces company-wide once-per-FY uniqueness and two-step maker-checker approval.
-          <em>Note: A historical list endpoint (<code>GET /books/{{ '{' }}book_id{{ '}' }}/legal-recasts</code>) is not yet available in the backend; manage authorizations using their Authorization ID.</em>
         </div>
+
+        @if (legalRecasts.length > 0) {
+          <article class="fw-card">
+            <h2>Legal Recast Authorizations ({{ legalRecasts.length }})</h2>
+            <div class="fw-table-wrap">
+              <table class="fw-table">
+                <thead>
+                  <tr>
+                    <th>Order Ref</th>
+                    <th>Section</th>
+                    <th>Status</th>
+                    <th>Execution FY</th>
+                    <th>Items</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  @for (lr of legalRecasts; track lr.id) {
+                    <tr>
+                      <td><strong>{{ lr.order_reference_number }}</strong></td>
+                      <td>{{ lr.statutory_section }}</td>
+                      <td><span class="fw-badge" [class]="'fw-badge-' + lr.status">{{ lr.status }}</span></td>
+                      <td>{{ lr.execution_fy || '—' }}</td>
+                      <td>{{ lr.item_count }}</td>
+                      <td>
+                        <button type="button" class="fw-link-btn" (click)="recastAuthIdInput = lr.id">Select ID</button>
+                      </td>
+                    </tr>
+                  }
+                </tbody>
+              </table>
+            </div>
+          </article>
+        }
 
         <div class="fw-two-col">
           <article class="fw-card">
@@ -979,7 +1045,7 @@
                 <label for="recast-asset">Target Asset</label>
                 <select id="recast-asset" [(ngModel)]="recastAssetId">
                   <option value="">-- Select asset --</option>
-                  @for (a of registerAssets; track a.asset_id) {
+                  @for (a of allBookAssets; track a.asset_id) {
                     <option [value]="a.asset_id">{{ a.asset_number }} — {{ a.asset_name }}</option>
                   }
                 </select>
@@ -1106,6 +1172,8 @@
   @if (confirmDialog; as dlg) {
     <div class="modal-backdrop" (click)="closeConfirmDialog()">
       <div
+        id="fw-confirm-dialog"
+        tabindex="-1"
         class="modal-content fw-confirm-modal"
         role="dialog"
         aria-modal="true"
@@ -1114,7 +1182,7 @@
       >
         <div class="modal-header">
           <h3 id="fw-confirm-title">{{ dlg.title }}</h3>
-          <button type="button" class="fw-banner-close" (click)="closeConfirmDialog()" aria-label="Close confirmation dialog">×</button>
+          <button type="button" class="fw-banner-close" [disabled]="submitting" (click)="closeConfirmDialog()" aria-label="Close confirmation dialog">×</button>
         </div>
         <div class="modal-body">
           <p>{{ dlg.message }}</p>

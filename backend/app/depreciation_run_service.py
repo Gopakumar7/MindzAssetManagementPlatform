@@ -862,11 +862,13 @@ def post_depreciation_run(
     )
     eligible_items = [ri for ri in run_items if ri.status == 'eligible']
 
-    # AD-07: Terminal spike acknowledgement overrides AD-13 even when OFF
-    if any(ri.terminal_true_up_review_required for ri in eligible_items) and run.exception_acknowledged_by_id is None:
+    # AD-07 & REV-LOW-04: Terminal spike or error items require explicit Controller acknowledgement before posting
+    if (
+        any(ri.terminal_true_up_review_required for ri in eligible_items) or run.error_count > 0
+    ) and run.exception_acknowledged_by_id is None:
         raise HTTPException(
             status_code=409,
-            detail='AD-07 terminal convergence review items require explicit Controller acknowledgement before posting',
+            detail='AD-07 terminal convergence or run error items require explicit Controller acknowledgement before posting',
         )
 
     asset_ids = sorted({ri.asset_id for ri in eligible_items})

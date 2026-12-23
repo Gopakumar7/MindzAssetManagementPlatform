@@ -249,7 +249,7 @@
 
 .fw-two-col {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
   gap: 1rem;
 }
 
@@ -577,7 +577,9 @@
 }
 
 .fw-badge-draft,
+.fw-badge-validated,
 .fw-badge-pending,
+.fw-badge-pending_approval,
 .fw-badge-warning,
 .fw-badge-hfs {
   background: #fef3c7;
@@ -653,4 +655,29 @@
   border-radius: 6px;
   font-size: 0.75rem;
   overflow-x: auto;
+}
+
+@media (max-width: 480px) {
+  .finance-workspace {
+    padding: 0.85rem 0.75rem 2rem;
+  }
+
+  .fw-header,
+  .fw-card,
+  .fw-empty-card,
+  .fw-book-selection-gate {
+    padding: 0.9rem;
+  }
+
+  .fw-picker,
+  .fw-book-picker,
+  .fw-filter-group,
+  .fw-flex-2 {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .fw-ml-auto {
+    margin-left: 0;
+  }
 }

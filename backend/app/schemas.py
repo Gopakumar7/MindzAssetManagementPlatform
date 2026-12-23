@@ -1853,6 +1853,8 @@ class AssetDepreciationEntryRead(Record):
     company_id: UUID
     book_id: UUID
     asset_id: UUID
+    ledger_sequence: int = 1
+    entry_type: str = 'normal'
     period: str
     period_start_date: date
     period_end_date: date
@@ -1860,6 +1862,8 @@ class AssetDepreciationEntryRead(Record):
     accumulated_depreciation_after: Decimal
     book_value_after: Decimal
     method: str
+    reverses_entry_id: UUID | None = None
+    reversal_reason: str | None = None
     posted_by_id: UUID
     posted_at: datetime
     notes: str | None
@@ -1957,6 +1961,11 @@ class AccountingPeriodRead(Record):
     reopened_by_id: UUID | None = None
     reopened_at: datetime | None = None
     reopen_reason: str | None = None
+    hard_lock_requested_by_id: UUID | None = None
+    hard_lock_approved_by_id: UUID | None = None
+    hard_locked_at: datetime | None = None
+    hard_lock_reason: str | None = None
+    audit_issue_reference: str | None = None
     created_at: datetime
     updated_at: datetime
 

@@ -251,6 +251,8 @@ _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
         'requested_by_id', 'approved_by_id', 'approved_at', 'correction_reason',
         'target_capitalised_cost', 'target_residual_value', 'target_useful_life_months',
         'target_depreciation_method', 'target_available_for_use_date', 'target_wdv_annual_rate',
+        'target_transaction_currency', 'target_transaction_cost', 'target_historical_fx_rate',
+        'target_fx_rate_date', 'target_fx_rate_source',
         'status', 'expires_at', 'consumed_at',
     ),
     AssetAlert: (

@@ -1899,6 +1899,8 @@ export interface AssetDepreciationEntry {
   company_id: string;
   book_id: string;
   asset_id: string;
+  ledger_sequence?: number;
+  entry_type?: 'normal' | 'catch_up' | 'reversal' | 'legal_recast' | string;
   period: string;
   period_start_date: string;
   period_end_date: string;
@@ -1906,6 +1908,8 @@ export interface AssetDepreciationEntry {
   accumulated_depreciation_after: number | string;
   book_value_after: number | string;
   method: string;
+  reverses_entry_id?: string | null;
+  reversal_reason?: string | null;
   posted_by_id: string;
   posted_at: string;
   notes?: string | null;

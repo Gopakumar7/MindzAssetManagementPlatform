@@ -35,6 +35,11 @@ export interface AccountingPeriod {
   reopened_by_id: string | null;
   reopened_at: string | null;
   reopen_reason: string | null;
+  hard_lock_requested_by_id: string | null;
+  hard_lock_approved_by_id: string | null;
+  hard_locked_at: string | null;
+  hard_lock_reason: string | null;
+  audit_issue_reference: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -94,7 +99,7 @@ export interface DepreciationRun {
   accounting_period_id: string;
   period: string;
   run_number: string;
-  status: 'draft' | 'approved' | 'posted' | 'cancelled' | string;
+  status: 'validated' | 'approved' | 'posted' | 'cancelled' | string;
   currency: string;
   total_assets_evaluated: number;
   eligible_count: number;
@@ -149,6 +154,37 @@ export interface LegalRecastResponse {
   order_reference_number?: string;
   expires_at?: string | null;
   consumed_at?: string | null;
+}
+
+export interface LegalRecastListItem {
+  id: string;
+  statutory_section: string;
+  tribunal_or_court_name: string;
+  order_reference_number: string;
+  order_date: string;
+  lookback_fy_count: number;
+  status: string;
+  execution_fy: string | null;
+  requested_by_id: string;
+  approved_by_id: string | null;
+  expires_at: string | null;
+  consumed_at: string | null;
+  item_count: number;
+}
+
+export interface BasisCorrectionListItem {
+  id: string;
+  status: string;
+  correction_reason: string;
+  requested_by_id: string;
+  approved_by_id: string | null;
+  target_capitalised_cost: string;
+  target_residual_value: string;
+  target_useful_life_months: number;
+  target_depreciation_method: string;
+  target_wdv_annual_rate: string | null;
+  expires_at: string | null;
+  consumed_at: string | null;
 }
 
 export interface BasisCorrectionRequestPayload {
@@ -470,6 +506,23 @@ export class FinanceWorkspaceService {
     );
   }
 
+  listBasisCorrections(
+    companyId: string,
+    bookId: string,
+    assetId: string,
+    filters: { status?: string; limit?: number; offset?: number } = {}
+  ): Observable<BasisCorrectionListItem[]> {
+    const bid = this.requireExplicitBookId(bookId);
+    let params = new HttpParams();
+    if (filters.status) params = params.set('status', filters.status);
+    if (filters.limit) params = params.set('limit', String(filters.limit));
+    if (filters.offset) params = params.set('offset', String(filters.offset));
+    return this.http.get<BasisCorrectionListItem[]>(
+      `${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/basis-correction`,
+      { params }
+    );
+  }
+
   requestBasisCorrection(
     companyId: string,
     bookId: string,
@@ -508,6 +561,22 @@ export class FinanceWorkspaceService {
       `${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/basis-correction/${approvalId}/execute`,
       {},
       { headers: { 'Idempotency-Key': idempotencyKey } }
+    );
+  }
+
+  listLegalRecasts(
+    companyId: string,
+    bookId: string,
+    filters: { status?: string; limit?: number; offset?: number } = {}
+  ): Observable<LegalRecastListItem[]> {
+    const bid = this.requireExplicitBookId(bookId);
+    let params = new HttpParams();
+    if (filters.status) params = params.set('status', filters.status);
+    if (filters.limit) params = params.set('limit', String(filters.limit));
+    if (filters.offset) params = params.set('offset', String(filters.offset));
+    return this.http.get<LegalRecastListItem[]>(
+      `${this.base}/companies/${companyId}/books/${bid}/legal-recasts`,
+      { params }
     );
   }
 
@@ -558,6 +627,6 @@ export class FinanceWorkspaceService {
     let params = new HttpParams().set('company_id', companyId);
     if (filters.action) params = params.set('action', filters.action);
     if (filters.limit) params = params.set('limit', String(filters.limit));
-    return this.http.get<AuditEventItem[]>(`${this.base}/audit`, { params });
+    return this.http.get<AuditEventItem[]>(`${this.base}/security/audit`, { params });
   }
 }

@@ -87,13 +87,13 @@ describe('FinanceWorkspaceService (S2-CP5 Explicit Book-Scoped Finance APIs)', (
     revReq.flush({ id: 'rev-1', depreciation_amount: '-1000.00' });
   });
 
-  it('queries company-scoped audit trail endpoint with action and limit params', () => {
+  it('queries canonical /api/v1/security/audit endpoint and legal-recast/basis-correction list endpoints', () => {
     service.listAuditEvents(companyId, { action: 'wdv_rate_prospectively_revised', limit: 50 }).subscribe((events) => {
       expect(events.length).toBe(1);
     });
 
     const req = httpMock.expectOne(
-      `/api/v1/audit?company_id=${companyId}&action=wdv_rate_prospectively_revised&limit=50`
+      `/api/v1/security/audit?company_id=${companyId}&action=wdv_rate_prospectively_revised&limit=50`
     );
     expect(req.request.method).toBe('GET');
     req.flush([
@@ -110,5 +110,23 @@ describe('FinanceWorkspaceService (S2-CP5 Explicit Book-Scoped Finance APIs)', (
         changes: { new_wdv_annual_rate: '31.23' },
       },
     ]);
+
+    service.listLegalRecasts(companyId, bookId, { status: 'approved' }).subscribe((rows) => {
+      expect(rows.length).toBe(1);
+    });
+    const lrReq = httpMock.expectOne(
+      `/api/v1/companies/${companyId}/books/${bookId}/legal-recasts?status=approved`
+    );
+    expect(lrReq.request.method).toBe('GET');
+    lrReq.flush([{ id: 'lr-1', status: 'approved', order_reference_number: 'ORD-1', item_count: 1 }]);
+
+    service.listBasisCorrections(companyId, bookId, assetId).subscribe((rows) => {
+      expect(rows.length).toBe(1);
+    });
+    const bcReq = httpMock.expectOne(
+      `/api/v1/companies/${companyId}/books/${bookId}/assets/${assetId}/basis-correction`
+    );
+    expect(bcReq.request.method).toBe('GET');
+    bcReq.flush([{ id: 'bc-1', status: 'pending_approval', correction_reason: 'Fix' }]);
   });
 });

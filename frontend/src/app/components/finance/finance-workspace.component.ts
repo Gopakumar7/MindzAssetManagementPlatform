@@ -10,11 +10,13 @@ import { BookContextService } from '../../services/book-context.service';
 import {
   AccountingPeriod,
   AuditEventItem,
+  BasisCorrectionListItem,
   BasisCorrectionResponse,
   BookFinancialAssetItem,
   DepreciationRun,
   DepreciationRunPreview,
   FinanceWorkspaceService,
+  LegalRecastListItem,
   LegalRecastResponse,
   WdvRateRevisionResponse,
 } from '../../services/finance-workspace.service';
@@ -107,11 +109,24 @@ export class FinanceWorkspaceComponent implements OnInit {
 
   // Fixed Asset Register
   registerLoading = false;
+  allBookAssets: EnrichedBookAsset[] = [];
   registerAssets: EnrichedBookAsset[] = [];
+  hfsSuspendedTotal = 0;
   hfsFilter: HfsFilterMode = 'all';
   methodFilter = 'all';
   statusFilter = 'all';
   searchQuery = '';
+
+  // Monotonic sequence guards against stale/out-of-order async responses (REV-HIGH-10)
+  private contextSeq = 0;
+  private overviewReqSeq = 0;
+  private registerReqSeq = 0;
+  private detailReqSeq = 0;
+  private runsReqSeq = 0;
+  private periodsReqSeq = 0;
+  private recastsReqSeq = 0;
+  private auditReqSeq = 0;
+  private lastFocusedElement: HTMLElement | null = null;
 
   // Selected Asset Financial Detail & Ledger Drawer
   selectedAsset: EnrichedBookAsset | null = null;
@@ -119,24 +134,25 @@ export class FinanceWorkspaceComponent implements OnInit {
   selectedAssetFinancial: AssetFinancial | null = null;
   selectedAssetEntries: AssetDepreciationEntry[] = [];
   selectedAssetSchedule: DepreciationScheduleItem[] = [];
+  selectedAssetBasisCorrections: BasisCorrectionListItem[] = [];
   assetDetailSubTab: 'ledger' | 'schedule' | 'actions' = 'ledger';
 
   // HFS Suspend Form
   hfsSuspendDate = new Date().toISOString().slice(0, 10);
   hfsSuspendReason = '';
 
-  // WDV Prospective Revision Form
-  wdvRateInput = '';
-  wdvLifeInput = '';
-  wdvResidualInput = '';
+  // WDV Prospective Revision Form (REV-CRIT-07: accept string | number | null safely)
+  wdvRateInput: string | number | null = null;
+  wdvLifeInput: string | number | null = null;
+  wdvResidualInput: string | number | null = null;
   wdvChangeReason = '';
   lastWdvRevisionResult: WdvRateRevisionResponse | null = null;
 
   // AD-15 Basis Correction Form
   basisReason = '';
-  basisCost = '';
-  basisResidual = '';
-  basisUsefulLife = '';
+  basisCost: string | number | null = null;
+  basisResidual: string | number | null = null;
+  basisUsefulLife: string | number | null = null;
   basisMethod = '';
   basisApprovalIdInput = '';
   lastBasisCorrectionResult: BasisCorrectionResponse | null = null;
@@ -159,16 +175,18 @@ export class FinanceWorkspaceComponent implements OnInit {
   generateFyYear = new Date().getFullYear();
 
   // Legal Recast Controls
+  legalRecastsLoading = false;
+  legalRecasts: LegalRecastListItem[] = [];
   recastSection = 'companies_act_sec_131';
   recastTribunal = '';
   recastOrderRef = '';
   recastOrderDate = new Date().toISOString().slice(0, 10);
   recastBoardRef = '';
   recastAuditorRef = '';
-  recastLookbackFy = 1;
+  recastLookbackFy: string | number | null = 1;
   recastAssetId = '';
   recastPeriodId = '';
-  recastDeltaAmount = '';
+  recastDeltaAmount: string | number | null = null;
   recastAuthIdInput = '';
   lastLegalRecastResult: LegalRecastResponse | null = null;
 
@@ -179,8 +197,23 @@ export class FinanceWorkspaceComponent implements OnInit {
   auditFinancialOnly = true;
   expandedAuditId: string | null = null;
 
-  // Confirmation Modal
-  confirmDialog: ConfirmDialogState | null = null;
+  private _confirmDialog: ConfirmDialogState | null = null;
+
+  get confirmDialog(): ConfirmDialogState | null {
+    return this._confirmDialog;
+  }
+
+  set confirmDialog(state: ConfirmDialogState | null) {
+    if (state !== null && this._confirmDialog === null && typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      this.lastFocusedElement = document.activeElement;
+    }
+    this._confirmDialog = state;
+    if (state !== null && typeof document !== 'undefined') {
+      setTimeout(() => {
+        document.getElementById('fw-confirm-dialog')?.focus();
+      }, 0);
+    }
+  }
 
   ngOnInit(): void {
     this.auth.loadCurrentUser().subscribe({
@@ -194,10 +227,73 @@ export class FinanceWorkspaceComponent implements OnInit {
   @HostListener('document:keydown.escape')
   onEscapeKey(): void {
     if (this.confirmDialog) {
-      this.closeConfirmDialog();
+      if (!this.submitting) {
+        this.closeConfirmDialog();
+      }
     } else if (this.selectedAsset) {
       this.closeAssetDetail();
     }
+  }
+
+  private readonly tabOrder: readonly FinanceTab[] = [
+    'overview',
+    'register',
+    'runs',
+    'periods',
+    'controls',
+    'audit',
+  ];
+
+  onTabKeydown(event: KeyboardEvent): void {
+    const idx = this.tabOrder.indexOf(this.activeTab);
+    if (idx < 0) return;
+    let nextIdx = idx;
+    if (event.key === 'ArrowRight') nextIdx = (idx + 1) % this.tabOrder.length;
+    else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + this.tabOrder.length) % this.tabOrder.length;
+    else if (event.key === 'Home') nextIdx = 0;
+    else if (event.key === 'End') nextIdx = this.tabOrder.length - 1;
+    else return;
+    event.preventDefault();
+    const nextTab = this.tabOrder[nextIdx];
+    this.setTab(nextTab);
+    if (typeof document !== 'undefined') {
+      document.getElementById(`tab-${nextTab}`)?.focus();
+    }
+  }
+
+  private toTrimmedDecimal(value: string | number | null | undefined): string {
+    if (value === null || value === undefined) return '';
+    return String(value).trim();
+  }
+
+  private isValidDecimalString(value: string): boolean {
+    return /^-?\d+(\.\d+)?$/.test(value);
+  }
+
+  get hfsSuspendedCount(): number {
+    return this.hfsSuspendedTotal;
+  }
+
+  get reversedEntryIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const entry of this.selectedAssetEntries) {
+      if (entry.reverses_entry_id) {
+        ids.add(entry.reverses_entry_id);
+      }
+    }
+    return ids;
+  }
+
+  isEntryReversible(entry: AssetDepreciationEntry): boolean {
+    if (!this.can('finance.depreciation.reverse')) return false;
+    const entryType = entry.entry_type ?? 'normal';
+    if (entryType !== 'normal' && entryType !== 'catch_up') return false;
+    if (this.reversedEntryIds.has(entry.id)) return false;
+    return Number(entry.depreciation_amount) > 0;
+  }
+
+  requiresExceptionAcknowledgement(run: DepreciationRun): boolean {
+    return (run.has_terminal_review_items || run.error_count > 0) && !run.exception_acknowledged_by_id;
   }
 
   get selectedBookId(): string {
@@ -233,12 +329,9 @@ export class FinanceWorkspaceComponent implements OnInit {
     });
   }
 
-  get hfsSuspendedCount(): number {
-    return this.registerAssets.filter((a) => a.hfs_depreciation_suspended).length;
-  }
-
   get activeHfsDisclaimer(): string | null {
-    const match = this.registerAssets.find((a) => a.hfs_depreciation_suspended && a.framework_disclaimer);
+    const match = this.allBookAssets.find((a) => a.hfs_depreciation_suspended && a.framework_disclaimer)
+      ?? this.registerAssets.find((a) => a.hfs_depreciation_suspended && a.framework_disclaimer);
     return match?.framework_disclaimer ?? null;
   }
 
@@ -343,16 +436,42 @@ export class FinanceWorkspaceComponent implements OnInit {
   }
 
   private resetBookScopedState(): void {
+    this.contextSeq++;
     this.dashboardMetric = null;
+    this.allBookAssets = [];
     this.registerAssets = [];
+    this.hfsSuspendedTotal = 0;
+    this.hfsFilter = 'all';
+    this.methodFilter = 'all';
+    this.statusFilter = 'all';
+    this.searchQuery = '';
     this.selectedAsset = null;
     this.selectedAssetFinancial = null;
     this.selectedAssetEntries = [];
     this.selectedAssetSchedule = [];
+    this.selectedAssetBasisCorrections = [];
     this.depreciationRuns = [];
+    this.runStatusFilter = '';
     this.runPreview = null;
     this.selectedRun = null;
     this.periods = [];
+    this.periodFyFilter = '';
+    this.periodStatusFilter = '';
+    this.legalRecasts = [];
+    this.recastAssetId = '';
+    this.recastPeriodId = '';
+    this.recastAuthIdInput = '';
+    this.recastDeltaAmount = null;
+    this.basisApprovalIdInput = '';
+    this.basisReason = '';
+    this.basisCost = null;
+    this.basisResidual = null;
+    this.basisUsefulLife = null;
+    this.basisMethod = '';
+    this.wdvRateInput = null;
+    this.wdvLifeInput = null;
+    this.wdvResidualInput = null;
+    this.wdvChangeReason = '';
     this.auditEvents = [];
     this.lastLegalRecastResult = null;
     this.lastBasisCorrectionResult = null;
@@ -376,8 +495,8 @@ export class FinanceWorkspaceComponent implements OnInit {
     }
     if (tab === 'periods') this.loadPeriodsData(bookId);
     if (tab === 'controls') {
-      this.loadRegisterData(bookId);
       this.loadPeriodsData(bookId);
+      this.loadLegalRecastsData(bookId);
     }
   }
 
@@ -388,6 +507,9 @@ export class FinanceWorkspaceComponent implements OnInit {
     this.loadRegisterData(bookId);
     this.loadPeriodsData(bookId);
     this.loadRunsData(bookId);
+    if (this.activeTab === 'controls') {
+      this.loadLegalRecastsData(bookId);
+    }
     if (this.activeTab === 'audit') {
       this.loadAuditTrail();
     }
@@ -396,11 +518,16 @@ export class FinanceWorkspaceComponent implements OnInit {
   // --- Overview ---
 
   loadOverviewData(bookId: string): void {
-    this.registry.getFinancialDashboard(this.companyId, bookId).subscribe({
+    const ctx = this.contextSeq;
+    const req = ++this.overviewReqSeq;
+    const cid = this.companyId;
+    this.registry.getFinancialDashboard(cid, bookId).subscribe({
       next: (metric) => {
+        if (ctx !== this.contextSeq || req !== this.overviewReqSeq) return;
         this.dashboardMetric = metric;
       },
       error: (err) => {
+        if (ctx !== this.contextSeq || req !== this.overviewReqSeq) return;
         this.errorMessage = this.extractError(err, 'Unable to load financial dashboard metrics.');
       },
     });
@@ -417,6 +544,9 @@ export class FinanceWorkspaceComponent implements OnInit {
   }
 
   loadRegisterData(bookId: string): void {
+    const ctx = this.contextSeq;
+    const req = ++this.registerReqSeq;
+    const cid = this.companyId;
     this.registerLoading = true;
     const hfsParam =
       this.hfsFilter === 'suspended'
@@ -426,18 +556,19 @@ export class FinanceWorkspaceComponent implements OnInit {
           : {};
 
     forkJoin({
-      assets: this.financeApi.listBookFinancialAssets(this.companyId, bookId, hfsParam),
+      assets: this.financeApi.listBookFinancialAssets(cid, bookId, hfsParam),
       report: this.registry
-        .reportAssetDepreciation(this.companyId, bookId)
+        .reportAssetDepreciation(cid, bookId)
         .pipe(catchError(() => of([] as AssetDepreciationReportItem[]))),
     }).subscribe({
       next: ({ assets, report }) => {
+        if (ctx !== this.contextSeq || req !== this.registerReqSeq) return;
         const reportByAssetId = new Map<string, AssetDepreciationReportItem>();
         for (const r of report) {
           reportByAssetId.set(r.asset_id, r);
         }
         const bookCurrency = this.selectedBook?.currency ?? 'INR';
-        this.registerAssets = assets.map((a) => {
+        const enriched = assets.map((a) => {
           const rep = reportByAssetId.get(a.asset_id);
           return {
             ...a,
@@ -450,9 +581,16 @@ export class FinanceWorkspaceComponent implements OnInit {
             currency: rep?.currency ?? bookCurrency,
           };
         });
+        this.registerAssets = enriched;
+        // REV-MED-07: Only update unfiltered book inventory & HFS KPI total when unfiltered
+        if (this.hfsFilter === 'all') {
+          this.allBookAssets = enriched;
+          this.hfsSuspendedTotal = enriched.filter((a) => a.hfs_depreciation_suspended).length;
+        }
         this.registerLoading = false;
       },
       error: (err) => {
+        if (ctx !== this.contextSeq || req !== this.registerReqSeq) return;
         this.registerLoading = false;
         this.errorMessage = this.extractError(err, 'Unable to load book-scoped fixed asset register.');
       },
@@ -462,6 +600,9 @@ export class FinanceWorkspaceComponent implements OnInit {
   openAssetDetail(asset: EnrichedBookAsset): void {
     const bookId = this.bookContext.resolveExplicitBookId(this.companyId);
     if (!bookId) return;
+    const ctx = this.contextSeq;
+    const req = ++this.detailReqSeq;
+    const cid = this.companyId;
     this.clearMessages();
     this.selectedAsset = asset;
     this.assetDetailSubTab = 'ledger';
@@ -470,19 +611,25 @@ export class FinanceWorkspaceComponent implements OnInit {
     this.lastBasisCorrectionResult = null;
 
     forkJoin({
-      financial: this.registry.getAssetFinancial(this.companyId, bookId, asset.asset_id),
-      entries: this.registry.listDepreciationEntries(this.companyId, bookId, asset.asset_id),
+      financial: this.registry.getAssetFinancial(cid, bookId, asset.asset_id),
+      entries: this.registry.listDepreciationEntries(cid, bookId, asset.asset_id),
       schedule: this.registry
-        .getDepreciationSchedule(this.companyId, bookId, asset.asset_id)
+        .getDepreciationSchedule(cid, bookId, asset.asset_id)
         .pipe(catchError(() => of([] as DepreciationScheduleItem[]))),
+      basisCorrections: this.financeApi
+        .listBasisCorrections(cid, bookId, asset.asset_id)
+        .pipe(catchError(() => of([] as BasisCorrectionListItem[]))),
     }).subscribe({
-      next: ({ financial, entries, schedule }) => {
+      next: ({ financial, entries, schedule, basisCorrections }) => {
+        if (ctx !== this.contextSeq || req !== this.detailReqSeq) return;
         this.selectedAssetFinancial = financial;
         this.selectedAssetEntries = entries;
         this.selectedAssetSchedule = schedule;
+        this.selectedAssetBasisCorrections = basisCorrections;
         this.assetDetailLoading = false;
       },
       error: (err) => {
+        if (ctx !== this.contextSeq || req !== this.detailReqSeq) return;
         this.assetDetailLoading = false;
         this.errorMessage = this.extractError(err, 'Unable to load asset financial detail.');
       },
@@ -592,17 +739,32 @@ export class FinanceWorkspaceComponent implements OnInit {
   submitWdvRateRevision(): void {
     const bookId = this.bookContext.resolveExplicitBookId(this.companyId);
     if (!bookId || !this.selectedAsset) return;
-    if (!this.wdvRateInput.trim() || !this.wdvChangeReason.trim()) {
-      this.errorMessage = 'WDV annual rate and change reason are required.';
+    const rateStr = this.toTrimmedDecimal(this.wdvRateInput);
+    const residualStr = this.toTrimmedDecimal(this.wdvResidualInput);
+    const lifeStr = this.toTrimmedDecimal(this.wdvLifeInput);
+    if (!rateStr || !this.isValidDecimalString(rateStr) || Number(rateStr) <= 0 || Number(rateStr) > 100) {
+      this.errorMessage = 'Enter a valid WDV annual rate between 0 and 100.';
+      return;
+    }
+    if (residualStr && (!this.isValidDecimalString(residualStr) || Number(residualStr) < 0)) {
+      this.errorMessage = 'Residual value must be a non-negative number.';
+      return;
+    }
+    if (lifeStr && (!/^\d+$/.test(lifeStr) || Number(lifeStr) < 1)) {
+      this.errorMessage = 'Useful life months must be a positive integer.';
+      return;
+    }
+    if (!this.wdvChangeReason.trim()) {
+      this.errorMessage = 'Change reason is required for WDV rate revision.';
       return;
     }
     this.clearMessages();
     this.submitting = true;
     this.financeApi
       .reviseAssetWdvRate(this.companyId, bookId, this.selectedAsset.asset_id, {
-        wdv_annual_rate: this.wdvRateInput.trim(),
-        useful_life_months: this.wdvLifeInput ? Number(this.wdvLifeInput) : undefined,
-        residual_value: this.wdvResidualInput.trim() || undefined,
+        wdv_annual_rate: rateStr,
+        useful_life_months: lifeStr ? Number(lifeStr) : undefined,
+        residual_value: residualStr || undefined,
         change_reason: this.wdvChangeReason.trim(),
       })
       .subscribe({
@@ -623,8 +785,23 @@ export class FinanceWorkspaceComponent implements OnInit {
   submitBasisCorrectionRequest(): void {
     const bookId = this.bookContext.resolveExplicitBookId(this.companyId);
     if (!bookId || !this.selectedAsset) return;
+    const costStr = this.toTrimmedDecimal(this.basisCost);
+    const residualStr = this.toTrimmedDecimal(this.basisResidual);
+    const lifeStr = this.toTrimmedDecimal(this.basisUsefulLife);
     if (!this.basisReason.trim()) {
       this.errorMessage = 'Correction reason is required for AD-15 basis correction.';
+      return;
+    }
+    if (costStr && (!this.isValidDecimalString(costStr) || Number(costStr) <= 0)) {
+      this.errorMessage = 'Capitalised cost must be a positive number.';
+      return;
+    }
+    if (residualStr && (!this.isValidDecimalString(residualStr) || Number(residualStr) < 0)) {
+      this.errorMessage = 'Residual value must be a non-negative number.';
+      return;
+    }
+    if (lifeStr && (!/^\d+$/.test(lifeStr) || Number(lifeStr) < 1)) {
+      this.errorMessage = 'Useful life months must be a positive integer.';
       return;
     }
     this.clearMessages();
@@ -632,9 +809,9 @@ export class FinanceWorkspaceComponent implements OnInit {
     this.financeApi
       .requestBasisCorrection(this.companyId, bookId, this.selectedAsset.asset_id, {
         correction_reason: this.basisReason.trim(),
-        capitalised_cost: this.basisCost.trim() || undefined,
-        residual_value: this.basisResidual.trim() || undefined,
-        useful_life_months: this.basisUsefulLife ? Number(this.basisUsefulLife) : undefined,
+        capitalised_cost: costStr || undefined,
+        residual_value: residualStr || undefined,
+        useful_life_months: lifeStr ? Number(lifeStr) : undefined,
         depreciation_method: this.basisMethod || undefined,
       })
       .subscribe({
@@ -644,6 +821,7 @@ export class FinanceWorkspaceComponent implements OnInit {
           this.basisApprovalIdInput = res.id;
           this.basisReason = '';
           this.successMessage = `AD-15 basis correction requested (Approval ID: ${res.id}). Awaiting checker approval.`;
+          if (this.selectedAsset) this.openAssetDetail(this.selectedAsset);
         },
         error: (err) => {
           this.submitting = false;
@@ -726,6 +904,8 @@ export class FinanceWorkspaceComponent implements OnInit {
   // --- Depreciation Runs ---
 
   loadRunsData(bookId: string): void {
+    const ctx = this.contextSeq;
+    const req = ++this.runsReqSeq;
     this.runsLoading = true;
     this.financeApi
       .listDepreciationRuns(this.companyId, bookId, {
@@ -733,10 +913,12 @@ export class FinanceWorkspaceComponent implements OnInit {
       })
       .subscribe({
         next: (runs) => {
+          if (ctx !== this.contextSeq || req !== this.runsReqSeq) return;
           this.depreciationRuns = runs;
           this.runsLoading = false;
         },
         error: (err) => {
+          if (ctx !== this.contextSeq || req !== this.runsReqSeq) return;
           this.runsLoading = false;
           this.errorMessage = this.extractError(err, 'Unable to load depreciation runs.');
         },
@@ -959,6 +1141,8 @@ export class FinanceWorkspaceComponent implements OnInit {
   // --- Accounting Periods ---
 
   loadPeriodsData(bookId: string): void {
+    const ctx = this.contextSeq;
+    const req = ++this.periodsReqSeq;
     this.periodsLoading = true;
     this.financeApi
       .listAccountingPeriods(this.companyId, bookId, {
@@ -967,6 +1151,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       })
       .subscribe({
         next: (periods) => {
+          if (ctx !== this.contextSeq || req !== this.periodsReqSeq) return;
           this.periods = periods;
           this.periodsLoading = false;
           const firstOpen = periods.find((p) => p.status === 'open');
@@ -975,6 +1160,7 @@ export class FinanceWorkspaceComponent implements OnInit {
           }
         },
         error: (err) => {
+          if (ctx !== this.contextSeq || req !== this.periodsReqSeq) return;
           this.periodsLoading = false;
           this.errorMessage = this.extractError(err, 'Unable to load accounting periods.');
         },
@@ -1156,9 +1342,29 @@ export class FinanceWorkspaceComponent implements OnInit {
 
   // --- Legal Recast Controls ---
 
+  loadLegalRecastsData(bookId: string): void {
+    const ctx = this.contextSeq;
+    const req = ++this.recastsReqSeq;
+    this.legalRecastsLoading = true;
+    this.financeApi.listLegalRecasts(this.companyId, bookId).subscribe({
+      next: (rows) => {
+        if (ctx !== this.contextSeq || req !== this.recastsReqSeq) return;
+        this.legalRecasts = rows;
+        this.legalRecastsLoading = false;
+      },
+      error: () => {
+        if (ctx !== this.contextSeq || req !== this.recastsReqSeq) return;
+        this.legalRecasts = [];
+        this.legalRecastsLoading = false;
+      },
+    });
+  }
+
   submitLegalRecastRequest(): void {
     const bookId = this.bookContext.resolveExplicitBookId(this.companyId);
     if (!bookId) return;
+    const deltaStr = this.toTrimmedDecimal(this.recastDeltaAmount);
+    const lookbackStr = this.toTrimmedDecimal(this.recastLookbackFy);
     if (
       !this.recastTribunal.trim() ||
       !this.recastOrderRef.trim() ||
@@ -1166,9 +1372,17 @@ export class FinanceWorkspaceComponent implements OnInit {
       !this.recastAuditorRef.trim() ||
       !this.recastAssetId.trim() ||
       !this.recastPeriodId.trim() ||
-      !this.recastDeltaAmount.trim()
+      !deltaStr
     ) {
       this.errorMessage = 'All statutory order metadata fields and at least one recast line item are required.';
+      return;
+    }
+    if (!this.isValidDecimalString(deltaStr) || Number(deltaStr) === 0) {
+      this.errorMessage = 'Delta depreciation amount must be a valid non-zero number.';
+      return;
+    }
+    if (!/^\d+$/.test(lookbackStr) || Number(lookbackStr) < 1 || Number(lookbackStr) > 8) {
+      this.errorMessage = 'Lookback financial years must be an integer between 1 and 8.';
       return;
     }
     this.clearMessages();
@@ -1181,12 +1395,12 @@ export class FinanceWorkspaceComponent implements OnInit {
         order_date: this.recastOrderDate,
         board_resolution_reference: this.recastBoardRef.trim(),
         statutory_auditor_acknowledgement_ref: this.recastAuditorRef.trim(),
-        lookback_fy_count: Number(this.recastLookbackFy),
+        lookback_fy_count: Number(lookbackStr),
         items: [
           {
             asset_id: this.recastAssetId.trim(),
             accounting_period_id: this.recastPeriodId.trim(),
-            delta_amount: this.recastDeltaAmount.trim(),
+            delta_amount: deltaStr,
           },
         ],
       })
@@ -1196,6 +1410,7 @@ export class FinanceWorkspaceComponent implements OnInit {
           this.lastLegalRecastResult = res;
           this.recastAuthIdInput = res.id;
           this.successMessage = `Legal recast authorization requested (ID: ${res.id}, status: ${res.status}).`;
+          this.loadLegalRecastsData(bookId);
         },
         error: (err) => {
           this.submitting = false;
@@ -1277,6 +1492,8 @@ export class FinanceWorkspaceComponent implements OnInit {
       this.auditEvents = [];
       return;
     }
+    const ctx = this.contextSeq;
+    const req = ++this.auditReqSeq;
     this.auditLoading = true;
     this.financeApi
       .listAuditEvents(this.companyId, {
@@ -1285,10 +1502,12 @@ export class FinanceWorkspaceComponent implements OnInit {
       })
       .subscribe({
         next: (events) => {
+          if (ctx !== this.contextSeq || req !== this.auditReqSeq) return;
           this.auditEvents = events;
           this.auditLoading = false;
         },
         error: (err) => {
+          if (ctx !== this.contextSeq || req !== this.auditReqSeq) return;
           this.auditLoading = false;
           this.errorMessage = this.extractError(err, 'Unable to load company audit events.');
         },
@@ -1316,7 +1535,12 @@ export class FinanceWorkspaceComponent implements OnInit {
   }
 
   closeConfirmDialog(): void {
+    if (this.submitting) return;
     this.confirmDialog = null;
+    if (this.lastFocusedElement) {
+      this.lastFocusedElement.focus();
+      this.lastFocusedElement = null;
+    }
   }
 
   // --- Formatting Helpers ---

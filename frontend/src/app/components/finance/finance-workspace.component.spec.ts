@@ -297,4 +297,79 @@ describe('FinanceWorkspaceComponent (S2-CP5 Finance Workspace UI)', () => {
 
     expect(fixture.nativeElement.textContent).toContain('Finance Read Access Required');
   });
+
+  it('shows Approve/Cancel/Acknowledge actions for validated runs and handles numeric form inputs safely (REV-CRIT-05, REV-CRIT-07)', () => {
+    const fixture = TestBed.createComponent(FinanceWorkspaceComponent);
+    bootstrapAndSelectBook(fixture);
+    const comp = fixture.componentInstance;
+
+    // Validated run with error_count > 0 exposes Acknowledge, Approve, Cancel
+    comp.activeTab = 'runs';
+    comp.selectedRun = {
+      ...comp.depreciationRuns[0],
+      status: 'validated',
+      error_count: 1,
+    };
+    fixture.detectChanges();
+    const runText = fixture.nativeElement.textContent as string;
+    expect(runText).toContain('Acknowledge Exceptions');
+    expect(runText).toContain('Approve Run (Checker)');
+    expect(runText).toContain('Cancel Run');
+
+    // Numeric inputs (number | null) do not crash with .trim() TypeError
+    comp.selectedAsset = comp.allBookAssets[0];
+    comp.wdvRateInput = 31.23;
+    comp.wdvResidualInput = 500;
+    comp.wdvChangeReason = 'Schedule II revision';
+    comp.submitWdvRateRevision();
+    const wdvReq = httpMock.expectOne(
+      `/api/v1/companies/${companyId}/books/${bookId}/assets/${assetId}/financial/wdv-rate`
+    );
+    expect(wdvReq.request.body.wdv_annual_rate).toBe('31.23');
+    expect(wdvReq.request.body.residual_value).toBe('500');
+    wdvReq.flush({ asset_financial_id: 'fin-1', wdv_annual_rate: '31.23', useful_life_months: 60, residual_value: '500', classification: 'estimate_revision', coherence: {} });
+
+    // Drain openAssetDetail refresh triggered after WDV revision
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/assets/${assetId}/financial`).flush({ id: 'fin-1', capitalised_cost: '150000', residual_value: '500', useful_life_months: 60, depreciation_method: 'wdv', depreciation_start_date: '2025-04-01', accumulated_depreciation: '25000', current_book_value: '125000', financial_status: 'active', currency: 'INR', company_id: companyId, book_id: bookId, asset_id: assetId, created_at: '', updated_at: '' });
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/assets/${assetId}/depreciation-entries`).flush([
+      { id: 'e-rev', company_id: companyId, book_id: bookId, asset_id: assetId, ledger_sequence: 2, entry_type: 'reversal', period: '2026-04', period_start_date: '2026-04-01', period_end_date: '2026-04-30', depreciation_amount: '-1000.00', accumulated_depreciation_after: '0.00', book_value_after: '150000.00', method: 'wdv', reverses_entry_id: 'e-orig', reversal_reason: 'fix', posted_by_id: 'u1', posted_at: '2026-04-30T00:00:00Z' },
+      { id: 'e-orig', company_id: companyId, book_id: bookId, asset_id: assetId, ledger_sequence: 1, entry_type: 'normal', period: '2026-04', period_start_date: '2026-04-01', period_end_date: '2026-04-30', depreciation_amount: '1000.00', accumulated_depreciation_after: '1000.00', book_value_after: '149000.00', method: 'wdv', reverses_entry_id: null, reversal_reason: null, posted_by_id: 'u1', posted_at: '2026-04-30T00:00:00Z' },
+    ]);
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/assets/${assetId}/depreciation-schedule`).flush([]);
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/assets/${assetId}/basis-correction`).flush([]);
+
+    // REV-MED-06: already-reversed entry is NOT reversible
+    expect(comp.isEntryReversible(comp.selectedAssetEntries[1])).toBeFalse();
+    expect(comp.isEntryReversible(comp.selectedAssetEntries[0])).toBeFalse();
+  });
+
+  it('preserves HFS KPI count under active filter, resets stale forms on book switch, and blocks mid-flight modal dismissal (REV-MED-07, REV-MED-08, REV-LOW-01)', () => {
+    const fixture = TestBed.createComponent(FinanceWorkspaceComponent);
+    bootstrapAndSelectBook(fixture);
+    const comp = fixture.componentInstance;
+
+    expect(comp.hfsSuspendedCount).toBe(1);
+    comp.onHfsFilterChange('active');
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/assets?hfs_suspended=false`).flush([]);
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/reports/asset-depreciation`).flush([]);
+    expect(comp.hfsSuspendedCount).toBe(1);
+    expect(comp.allBookAssets.length).toBe(1);
+
+    // Mid-flight modal dismissal blocked (REV-MED-08)
+    comp.promptPostRun(comp.depreciationRuns[0]);
+    comp.submitting = true;
+    comp.onEscapeKey();
+    expect(comp.confirmDialog).toBeTruthy();
+    comp.submitting = false;
+    comp.onEscapeKey();
+    expect(comp.confirmDialog).toBeNull();
+
+    // Switching book clears stale UUID inputs & filters (REV-LOW-01)
+    comp.recastAuthIdInput = 'stale-uuid-123';
+    comp.basisApprovalIdInput = 'stale-bc-456';
+    comp.selectBook('');
+    expect(comp.recastAuthIdInput).toBe('');
+    expect(comp.basisApprovalIdInput).toBe('');
+    expect(comp.hfsFilter).toBe('all');
+  });
 });

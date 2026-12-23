@@ -61,8 +61,11 @@ from app.models import (
     AssetDepreciationEntry,
     AssetDisposal,
     AssetFinancial,
+    AssetFinancialBasisCorrectionApproval,
     DepreciationRun,
     DepreciationRunItem,
+    LegalReopeningAuthorization,
+    LegalReopeningAuthorizationItem,
 )
 from app.schemas import (
     AccountingPeriodCustomCreate,
@@ -396,7 +399,7 @@ def list_depreciation_entries(
             AssetDepreciationEntry.book_id == book.id,
             AssetDepreciationEntry.asset_id == asset_id,
         )
-        .order_by(AssetDepreciationEntry.period.desc())
+        .order_by(AssetDepreciationEntry.period.desc(), AssetDepreciationEntry.ledger_sequence.desc())
     ).all()
 
 
@@ -1275,6 +1278,62 @@ def period_hard_lock_approve(
     return approve_period_hard_lock(db, company_id, book.id, period_id, actor.user.id)
 
 
+@router.get('/books/{book_id}/legal-recasts')
+def list_legal_recasts(
+    company_id: UUID,
+    book_id: UUID,
+    auth_status: str | None = Query(default=None, alias='status'),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
+):
+    get_company(db, company_id)
+    _require_company_wide_scope(
+        db, actor, company_id, resource_type='LegalReopeningAuthorization', attempted_action='legal_recast.list'
+    )
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='LegalReopeningAuthorization')
+    stmt = (
+        select(LegalReopeningAuthorization)
+        .where(
+            LegalReopeningAuthorization.company_id == company_id,
+            LegalReopeningAuthorization.book_id == book.id,
+        )
+        .order_by(LegalReopeningAuthorization.requested_at.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    if auth_status:
+        stmt = stmt.where(LegalReopeningAuthorization.status == auth_status)
+    rows = list(db.scalars(stmt).all())
+    out = []
+    for auth in rows:
+        items = list(
+            db.scalars(
+                select(LegalReopeningAuthorizationItem).where(
+                    LegalReopeningAuthorizationItem.authorization_id == auth.id
+                )
+            ).all()
+        )
+        out.append({
+            'id': str(auth.id),
+            'statutory_section': auth.statutory_section,
+            'tribunal_or_court_name': auth.tribunal_or_court_name,
+            'order_reference_number': auth.order_reference_number,
+            'order_date': auth.order_date.isoformat(),
+            'lookback_fy_count': auth.lookback_fy_count,
+            'status': auth.status,
+            'execution_fy': auth.execution_fy,
+            'requested_by_id': str(auth.requested_by_id),
+            'approved_by_id': str(auth.approved_by_id) if auth.approved_by_id else None,
+            'expires_at': auth.expires_at.isoformat() if auth.expires_at else None,
+            'consumed_at': auth.consumed_at.isoformat() if auth.consumed_at else None,
+            'item_count': len(items),
+        })
+    return out
+
+
 @router.post('/books/{book_id}/legal-recasts/request', status_code=status.HTTP_201_CREATED)
 def legal_recast_request(
     company_id: UUID,
@@ -1341,6 +1400,55 @@ def legal_recast_execute(
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='LegalReopeningAuthorization')
     auth, _replayed = execute_legal_recast(db, company_id, book.id, authorization_id, actor.user.id, idempotency_key)
     return {'id': str(auth.id), 'status': auth.status, 'consumed_at': auth.consumed_at.isoformat() if auth.consumed_at else None}
+
+
+@router.get('/books/{book_id}/assets/{asset_id}/basis-correction')
+def list_basis_corrections(
+    company_id: UUID,
+    book_id: UUID,
+    asset_id: UUID,
+    approval_status: str | None = Query(default=None, alias='status'),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
+):
+    get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancialBasisCorrectionApproval')
+    asset = get_scoped(db, Asset, company_id, asset_id, 'Asset')
+    assert_site_in_scope(db, actor.user.id, company_id, asset.site_id, entity_type='Asset')
+    stmt = (
+        select(AssetFinancialBasisCorrectionApproval)
+        .where(
+            AssetFinancialBasisCorrectionApproval.company_id == company_id,
+            AssetFinancialBasisCorrectionApproval.book_id == book.id,
+            AssetFinancialBasisCorrectionApproval.asset_id == asset_id,
+        )
+        .order_by(AssetFinancialBasisCorrectionApproval.requested_at.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    if approval_status:
+        stmt = stmt.where(AssetFinancialBasisCorrectionApproval.status == approval_status)
+    rows = list(db.scalars(stmt).all())
+    return [
+        {
+            'id': str(a.id),
+            'status': a.status,
+            'correction_reason': a.correction_reason,
+            'requested_by_id': str(a.requested_by_id),
+            'approved_by_id': str(a.approved_by_id) if a.approved_by_id else None,
+            'target_capitalised_cost': str(a.target_capitalised_cost),
+            'target_residual_value': str(a.target_residual_value),
+            'target_useful_life_months': a.target_useful_life_months,
+            'target_depreciation_method': a.target_depreciation_method,
+            'target_wdv_annual_rate': str(a.target_wdv_annual_rate) if a.target_wdv_annual_rate is not None else None,
+            'expires_at': a.expires_at.isoformat() if a.expires_at else None,
+            'consumed_at': a.consumed_at.isoformat() if a.consumed_at else None,
+        }
+        for a in rows
+    ]
 
 
 @router.post('/books/{book_id}/assets/{asset_id}/basis-correction/request', status_code=status.HTTP_201_CREATED)
