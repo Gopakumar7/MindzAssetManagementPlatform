@@ -226,28 +226,46 @@ def assert_period_open(
     period: str,
     *,
     book_id: UUID,
+    target_date: date | None = None,
 ) -> AccountingPeriod | None:
     """Enforce book-scoped accounting period existence & open-state guard (Tier 1).
 
     Caller MUST hold Tier 0 AssetBook lock and supply explicit book_id.
+    When `target_date` is provided (e.g. asset disposal), resolves the period by
+    `start_date <= target_date <= end_date` first so custom/stub calendars (4-4-5,
+    '2026-S1') are locked once at Tier 1 without lock-order inversion.
+    Rejects ANY status != 'open' (both 'closed' and 'hard_locked').
     """
     if book_id is None:
         raise ValueError('Explicit book_id is required')
     resolved_book_id = book_id
-    period_row = db.scalar(
-        select(AccountingPeriod)
-        .where(
-            AccountingPeriod.company_id == company_id,
-            AccountingPeriod.book_id == resolved_book_id,
-            AccountingPeriod.period == period,
+    period_row: AccountingPeriod | None = None
+    if target_date is not None:
+        period_row = db.scalar(
+            select(AccountingPeriod)
+            .where(
+                AccountingPeriod.company_id == company_id,
+                AccountingPeriod.book_id == resolved_book_id,
+                AccountingPeriod.start_date <= target_date,
+                AccountingPeriod.end_date >= target_date,
+            )
+            .with_for_update(read=True)
         )
-        .with_for_update(read=True)
-    )
+    if period_row is None:
+        period_row = db.scalar(
+            select(AccountingPeriod)
+            .where(
+                AccountingPeriod.company_id == company_id,
+                AccountingPeriod.book_id == resolved_book_id,
+                AccountingPeriod.period == period,
+            )
+            .with_for_update(read=True)
+        )
     if period_row is not None:
-        if period_row.status == 'closed':
+        if period_row.status != 'open':
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f'Accounting period {period} is closed',
+                detail=f'Accounting period {period_row.period} is {period_row.status} and cannot accept postings',
             )
         return period_row
 
@@ -260,9 +278,10 @@ def assert_period_open(
         .limit(1)
     )
     if any_period is not None:
+        ref = target_date.isoformat() if target_date is not None else period
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f'Accounting period {period} does not exist. Generate or open the accounting period before posting.',
+            detail=f'Accounting period for {ref} does not exist. Generate or open the accounting period before posting.',
         )
     return None
 
@@ -491,10 +510,10 @@ def close_accounting_period(
     )
     if period_row is None:
         raise HTTPException(status_code=404, detail='Accounting period not found')
-    if period_row.status == 'closed':
+    if period_row.status != 'open':
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f'Accounting period {period_row.period} is already closed',
+            detail=f'Accounting period {period_row.period} is already {period_row.status}',
         )
 
     period_row.status = 'closed'
@@ -528,6 +547,7 @@ def reopen_accounting_period(
     user_id: UUID,
     *,
     book_id: UUID,
+    can_clear_hard_lock: bool = True,
 ) -> AccountingPeriod:
     cleaned_reason = (reason or '').strip()
     if not cleaned_reason:
@@ -553,7 +573,12 @@ def reopen_accounting_period(
     if period_row.status != 'closed':
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f'Accounting period {period_row.period} is already open',
+            detail=f'Accounting period {period_row.period} is {period_row.status} and cannot be reopened',
+        )
+    if period_row.hard_lock_requested_by_id is not None and not can_clear_hard_lock:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Reopening a period with a pending hard-lock request requires finance.period.hard_lock permission',
         )
 
     prior_hl_req = period_row.hard_lock_requested_by_id
@@ -1712,13 +1737,14 @@ def _post_disposal_pro_rata_depreciation(
     financial: AssetFinancial,
     disposal_date: date,
     user_id: UUID,
+    disp_period: AccountingPeriod | None,
     all_asset_entries: list[AssetDepreciationEntry],
     reversed_ids: set[UUID],
     active_deprec_entries: list[AssetDepreciationEntry],
 ) -> None:
     """AD-09: Post partial-period pro-rata disposal depreciation when book is pro_rata_daily,
-    an open AccountingPeriod covers disposal_date (locked FOR SHARE), asset is not HFS-suspended,
-    and the disposal period has not yet been posted.
+    an open AccountingPeriod covers disposal_date (already resolved & locked FOR SHARE at Tier 1),
+    asset is not HFS-suspended, and the disposal period has not yet been posted.
     """
     afu_date = financial.available_for_use_date or financial.depreciation_start_date
     if not (
@@ -1729,21 +1755,17 @@ def _post_disposal_pro_rata_depreciation(
     ):
         return
 
-    disp_period = db.scalar(
-        select(AccountingPeriod)
-        .where(
-            AccountingPeriod.company_id == company_id,
-            AccountingPeriod.book_id == book.id,
-            AccountingPeriod.start_date <= disposal_date,
-            AccountingPeriod.end_date >= disposal_date,
+    if disp_period is None:
+        return
+    if disp_period.status != 'open':
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Accounting period {disp_period.period} is {disp_period.status} and cannot accept disposal pro-rata depreciation',
         )
-        .with_for_update(read=True)
+    already_posted_disp_period = any(
+        e.period == disp_period.period and e.entry_type == 'normal' for e in active_deprec_entries
     )
-    already_posted_disp_period = (
-        disp_period is not None
-        and any(e.period == disp_period.period and e.entry_type == 'normal' for e in active_deprec_entries)
-    )
-    if disp_period is None or disp_period.status != 'open' or already_posted_disp_period:
+    if already_posted_disp_period:
         return
 
     from app.depreciation_calculator import PeriodSpec, calculate_period_depreciation, fiscal_year_bounds
@@ -1826,9 +1848,11 @@ def dispose_asset(
     # Tier 0: AssetBook (FOR KEY SHARE)
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
 
-    # Tier 1: AccountingPeriod (FOR SHARE)
+    # Tier 1: AccountingPeriod (FOR SHARE) — resolved by date range once at Tier 1 (RGR-P0-01, RGR-P1-03)
     disposal_cutoff_period = payload.disposal_date.strftime('%Y-%m')
-    assert_period_open(db, company_id, disposal_cutoff_period, book_id=book.id)
+    disp_period = assert_period_open(
+        db, company_id, disposal_cutoff_period, book_id=book.id, target_date=payload.disposal_date
+    )
 
     # Tier 2: Asset (FOR NO KEY UPDATE — compatible with FK FOR KEY SHARE checks)
     asset = db.scalar(
@@ -1892,7 +1916,7 @@ def dispose_asset(
             detail='A disposal record already exists for this asset in this accounting book',
         )
 
-    # REV-HIGH-06: Disposal cutoff validation using ONLY active (unreversed) normal/catch_up entries
+    # REV-HIGH-06 / RGR-P1-03: Date-based disposal cutoff validation using ONLY active (unreversed) normal/catch_up entries
     all_asset_entries = list(
         db.scalars(
             select(AssetDepreciationEntry).where(
@@ -1907,7 +1931,8 @@ def dispose_asset(
         e for e in all_asset_entries
         if e.entry_type in ('normal', 'catch_up') and e.id not in reversed_ids
     ]
-    future_active = [e.period for e in active_deprec_entries if e.period > disposal_cutoff_period]
+    cutoff_end_date = disp_period.end_date if disp_period is not None else payload.disposal_date
+    future_active = [e.period for e in active_deprec_entries if e.period_start_date > cutoff_end_date]
     if future_active:
         raise HTTPException(
             status_code=422,
@@ -1926,6 +1951,7 @@ def dispose_asset(
             financial=financial,
             disposal_date=payload.disposal_date,
             user_id=user_id,
+            disp_period=disp_period,
             all_asset_entries=all_asset_entries,
             reversed_ids=reversed_ids,
             active_deprec_entries=active_deprec_entries,
@@ -2004,9 +2030,9 @@ def approve_asset_disposal(
     book_id: UUID,
 ) -> AssetDisposal:
     """Approve a pending asset disposal with strict maker-checker enforcement (`approved_by_id != requested_by_id`)."""
-    # Plain read first to determine cutoff period so canonical lock order (Tier 0 -> 1 -> 2 -> 3) is preserved
+    # Plain read first to determine disposal_date and idempotency so canonical lock order (Tier 0 -> 1 -> 2 -> 3) is preserved
     precheck = db.scalar(
-        select(AssetDisposal.disposal_date).where(
+        select(AssetDisposal).where(
             AssetDisposal.company_id == company_id,
             AssetDisposal.book_id == book_id,
             AssetDisposal.asset_id == asset_id,
@@ -2015,12 +2041,35 @@ def approve_asset_disposal(
     if precheck is None:
         raise HTTPException(status_code=404, detail='Pending disposal record not found for this asset')
 
+    # RGR-P2-04: Repeated checker approval is idempotent (200) while preserving maker-checker SoD
+    if precheck.approval_status == 'approved':
+        maker_id = precheck.requested_by_id or precheck.disposed_by_id
+        if maker_id is None or maker_id == user_id:
+            emit_sod_denied(
+                db,
+                actor_id=user_id,
+                company_id=company_id,
+                control_name='disposal_approval_maker_checker',
+                resource_type='AssetDisposal',
+                resource_id=str(precheck.id),
+                attempted_action='disposal.approve',
+                denial_reason='maker_cannot_approve_own_disposal',
+                maker_id=maker_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail='Maker-checker violation: disposal requester cannot approve their own disposal',
+            )
+        return precheck
+
     # Tier 0: AssetBook (FOR KEY SHARE)
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
 
-    # Tier 1: AccountingPeriod (FOR SHARE)
-    disposal_cutoff_period = precheck.strftime('%Y-%m')
-    assert_period_open(db, company_id, disposal_cutoff_period, book_id=book.id)
+    # Tier 1: AccountingPeriod (FOR SHARE) — resolved by date range once at Tier 1 (RGR-P0-01, RGR-P1-03)
+    disposal_cutoff_period = precheck.disposal_date.strftime('%Y-%m')
+    disp_period = assert_period_open(
+        db, company_id, disposal_cutoff_period, book_id=book.id, target_date=precheck.disposal_date
+    )
 
     # Tier 2: Asset (FOR NO KEY UPDATE)
     asset = db.scalar(
@@ -2055,12 +2104,6 @@ def approve_asset_disposal(
     )
     if disposal is None:
         raise HTTPException(status_code=404, detail='Pending disposal record not found for this asset')
-    if disposal.approval_status != 'pending_approval':
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail='Asset disposal is already approved',
-        )
-
     maker_id = disposal.requested_by_id or disposal.disposed_by_id
     if maker_id is None or maker_id == user_id:
         emit_sod_denied(
@@ -2078,6 +2121,9 @@ def approve_asset_disposal(
             status_code=status.HTTP_403_FORBIDDEN,
             detail='Maker-checker violation: disposal requester cannot approve their own disposal',
         )
+    # RGR-P2-04: Idempotent return if another checker already approved concurrently
+    if disposal.approval_status == 'approved':
+        return disposal
 
     if asset.status == 'reversed':
         raise HTTPException(status_code=409, detail='Cannot approve disposal for a reversed asset')
@@ -2112,14 +2158,15 @@ def approve_asset_disposal(
         e for e in all_asset_entries
         if e.entry_type in ('normal', 'catch_up') and e.id not in reversed_ids
     ]
-    future_active = [e.period for e in active_deprec_entries if e.period > disposal_cutoff_period]
+    cutoff_end_date = disp_period.end_date if disp_period is not None else disposal.disposal_date
+    future_active = [e.period for e in active_deprec_entries if e.period_start_date > cutoff_end_date]
     if future_active:
         raise HTTPException(
             status_code=422,
             detail=f'Cannot approve disposal on {disposal.disposal_date} because depreciation was posted for later period {sorted(future_active)[0]}',
         )
 
-    # RG-HIGH-01: Post deferred AD-09 pro-rata disposal depreciation upon checker approval
+    # RG-HIGH-01 / RGR-P1-03: Post deferred AD-09 pro-rata disposal depreciation using Tier 1 locked disp_period
     _post_disposal_pro_rata_depreciation(
         db,
         company_id=company_id,
@@ -2128,6 +2175,7 @@ def approve_asset_disposal(
         financial=financial,
         disposal_date=disposal.disposal_date,
         user_id=user_id,
+        disp_period=disp_period,
         all_asset_entries=all_asset_entries,
         reversed_ids=reversed_ids,
         active_deprec_entries=active_deprec_entries,

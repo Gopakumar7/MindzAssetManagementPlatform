@@ -172,6 +172,7 @@ export class FinanceWorkspaceComponent implements OnInit {
 
   // Accounting Periods
   periodsLoading = false;
+  allBookPeriods: AccountingPeriod[] = [];
   periods: AccountingPeriod[] = [];
   periodFyFilter = '';
   periodStatusFilter = '';
@@ -323,11 +324,13 @@ export class FinanceWorkspaceComponent implements OnInit {
     });
 
     const top = candidates[0];
-    if (this.periods.length > 0) {
-      const matchingPeriod = this.periods.find((p) => p.period === top.period);
-      if (!matchingPeriod || matchingPeriod.status !== 'open') {
-        return null;
-      }
+    // RGR-P2-01: Fail-closed against unfiltered book periods (never fail-open when empty or filtered)
+    if (this.allBookPeriods.length === 0) {
+      return null;
+    }
+    const matchingPeriod = this.allBookPeriods.find((p) => p.period === top.period);
+    if (!matchingPeriod || matchingPeriod.status !== 'open') {
+      return null;
     }
     return top.id;
   }
@@ -378,6 +381,30 @@ export class FinanceWorkspaceComponent implements OnInit {
       this.can('finance.period.hard_lock') &&
       !this.isHardLockRequester(period)
     );
+  }
+
+  isBasisCorrectionMaker(): boolean {
+    const uid = this.currentUserId;
+    const id = this.basisApprovalIdInput.trim();
+    if (!uid || !id) return false;
+    const item = this.selectedAssetBasisCorrections.find((b) => b.id === id);
+    return Boolean(item && item.requested_by_id === uid);
+  }
+
+  canApproveBasisCorrection(): boolean {
+    return this.can('finance.book.manage') && !this.isBasisCorrectionMaker();
+  }
+
+  isLegalRecastMaker(): boolean {
+    const uid = this.currentUserId;
+    const id = this.recastAuthIdInput.trim();
+    if (!uid || !id) return false;
+    const item = this.legalRecasts.find((lr) => lr.id === id);
+    return Boolean(item && item.requested_by_id === uid);
+  }
+
+  canApproveLegalRecast(): boolean {
+    return this.can('finance.legal_recast.approve') && !this.isLegalRecastMaker();
   }
 
   get selectedBookId(): string {
@@ -526,6 +553,15 @@ export class FinanceWorkspaceComponent implements OnInit {
 
   private resetBookScopedState(): void {
     this.contextSeq++;
+    // RGR-P1-02: Reset submitting and all 7 book-scoped loading flags so superseded in-flight calls never deadlock the UI
+    this.submitting = false;
+    this.registerLoading = false;
+    this.assetDetailLoading = false;
+    this.runsLoading = false;
+    this.selectedRunLoading = false;
+    this.periodsLoading = false;
+    this.legalRecastsLoading = false;
+    this.auditLoading = false;
     this.dashboardMetric = null;
     this.allBookAssets = [];
     this.registerAssets = [];
@@ -543,6 +579,7 @@ export class FinanceWorkspaceComponent implements OnInit {
     this.runStatusFilter = '';
     this.runPreview = null;
     this.selectedRun = null;
+    this.allBookPeriods = [];
     this.periods = [];
     this.periodFyFilter = '';
     this.periodStatusFilter = '';
@@ -1050,6 +1087,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       this.errorMessage = 'Select a valid accounting period (YYYY-MM) before creating a draft run.';
       return;
     }
+    const ctx = this.contextSeq;
     this.clearMessages();
     this.submitting = true;
     const key = this.financeApi.generateIdempotencyKey('run-create');
@@ -1065,6 +1103,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       )
       .subscribe({
         next: (run) => {
+          if (ctx !== this.contextSeq) return;
           this.submitting = false;
           this.selectedRun = run;
           this.runPreview = null;
@@ -1072,6 +1111,7 @@ export class FinanceWorkspaceComponent implements OnInit {
           this.loadRunsData(bookId);
         },
         error: (err) => {
+          if (ctx !== this.contextSeq) return;
           this.submitting = false;
           this.errorMessage = this.extractError(err, 'Unable to create draft depreciation run.');
         },
@@ -1141,16 +1181,19 @@ export class FinanceWorkspaceComponent implements OnInit {
   approveRun(run: DepreciationRun): void {
     const bookId = this.bookContext.resolveExplicitBookId(this.companyId);
     if (!bookId) return;
+    const ctx = this.contextSeq;
     this.clearMessages();
     this.submitting = true;
     this.financeApi.approveDepreciationRun(this.companyId, bookId, run.id).subscribe({
       next: (updated) => {
+        if (ctx !== this.contextSeq) return;
         this.submitting = false;
         this.selectedRun = updated;
         this.successMessage = `Depreciation run ${updated.run_number} approved for posting.`;
         this.loadRunsData(bookId);
       },
       error: (err) => {
+        if (ctx !== this.contextSeq) return;
         this.submitting = false;
         this.errorMessage = this.extractError(err, 'Failed to approve depreciation run.');
       },
@@ -1240,6 +1283,7 @@ export class FinanceWorkspaceComponent implements OnInit {
   loadPeriodsData(bookId: string): void {
     const ctx = this.contextSeq;
     const req = ++this.periodsReqSeq;
+    const isUnfiltered = !this.periodFyFilter.trim() && !this.periodStatusFilter;
     this.periodsLoading = true;
     this.financeApi
       .listAccountingPeriods(this.companyId, bookId, {
@@ -1250,6 +1294,9 @@ export class FinanceWorkspaceComponent implements OnInit {
         next: (periods) => {
           if (ctx !== this.contextSeq || req !== this.periodsReqSeq) return;
           this.periods = periods;
+          if (isUnfiltered) {
+            this.allBookPeriods = periods;
+          }
           this.periodsLoading = false;
           const firstOpen = periods.find((p) => p.status === 'open');
           if (firstOpen && !this.runPeriodInput) {

@@ -341,8 +341,10 @@ def test_cp4_maker_checker_policy_activation_and_disposal_approval(client, db_se
     assert len(client.get(f'/api/v1/companies/{cid}/books/{book_id}/reports/asset-disposals').json()) == 1
     assert client.get(f'/api/v1/companies/{cid}/books/{book_id}/dashboard/financial').json()['disposed_count'] == 1
 
-    # Duplicate approval rejected (409)
-    assert client.post(f'/api/v1/companies/{cid}/books/{book_id}/assets/{aid}/disposal/approve').status_code == 409
+    # Repeated checker approval is idempotent (200, RGR-P2-04) without duplicate side effects
+    repeat_disp = client.post(f'/api/v1/companies/{cid}/books/{book_id}/assets/{aid}/disposal/approve')
+    assert repeat_disp.status_code == 200
+    assert repeat_disp.json()['id'] == ok_disp.json()['id']
 
     # DB CheckConstraint rejects direct self-approved disposal row
     aid2 = client.post(

@@ -446,6 +446,11 @@ def install_postgresql_triggers(engine):
         _p0_mod = importlib.util.module_from_spec(_p0_spec)
         _p0_spec.loader.exec_module(_p0_mod)
         conn.execute(text(_p0_mod._PG_P0_TRIGGERS_DDL))
+        _w4_mig_path = Path(__file__).resolve().parent.parent / 'alembic' / 'versions' / '20261231_s2_wave4_integrity_hardening.py'
+        _w4_spec = importlib.util.spec_from_file_location('_s2_wave4_triggers', _w4_mig_path)
+        _w4_mod = importlib.util.module_from_spec(_w4_spec)
+        _w4_spec.loader.exec_module(_w4_mod)
+        conn.execute(text(_w4_mod._PG_WAVE4_TRIGGERS_DDL))
 import os
 
 import pytest

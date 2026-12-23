@@ -632,6 +632,9 @@ def reopen_period(
     )
     book = resolve_company_book(db, company_id, book_id, require_active=False)
     assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
+    from app.security import actor_has_permission as _actor_has_permission
+
+    can_clear_hard_lock = _actor_has_permission(db, actor.user.id, company_id, 'finance.period.hard_lock')
     return reopen_accounting_period(
         db,
         company_id=company_id,
@@ -639,6 +642,7 @@ def reopen_period(
         reason=payload.reason,
         user_id=actor.user.id,
         book_id=book.id,
+        can_clear_hard_lock=can_clear_hard_lock,
     )
 
 

@@ -1,15 +1,20 @@
-"""Reproducible PostgreSQL 16 1,000-Asset Batch Depreciation Benchmark (RSK-11).
+"""Reproducible PostgreSQL 16 1,000-Asset Mixed-Workload Batch Depreciation Benchmark (RSK-11 / RGR-P1-05).
 
 Usage (against a disposable PostgreSQL 16 database ONLY):
-    $env:TEST_DATABASE_URL = "postgresql+psycopg://postgres:postgres@127.0.0.1:55432/mindzen_bench"
-    python scripts/benchmark_depreciation_1000.py --runs 3
+    $env:TEST_DATABASE_URL = "postgresql+psycopg://postgres:postgres@127.0.0.1:55434/mindzen_bench"
+    python scripts/benchmark_depreciation_1000.py --assets 1000 --runs 3
 
-Measures per iteration:
-- Total wall-clock seconds for create_depreciation_run, approve_depreciation_run, and post_depreciation_run
-- Exact SQL statement count during post_depreciation_run
-- AuditEvent count written during post_depreciation_run
-- EXPLAIN (ANALYZE, BUFFERS) summary for the hot asset_financials lock-and-load query
-- pg_locks wait count check
+Workload mix (realistic enterprise register):
+- 60% Straight-Line (`pro_rata_daily`)
+- 35% Written Down Value (`wdv`, 25% annual rate, `pro_rata_daily`)
+-  5% Held-for-Sale suspended (`hfs_depreciation_suspended=True`, skipped cleanly)
+
+Measures per iteration (with per-period ANALYZE):
+- Wall-clock seconds for create_depreciation_run, approve_depreciation_run, and post_depreciation_run
+- Exact SQL statement count & AuditEvent count during post_depreciation_run
+- pg_locks wait count (`granted = false`) telemetry
+- EXPLAIN (ANALYZE, BUFFERS) for both the ordered `asset_financials` scan AND the
+  `trg_fn_reconcile_depreciation_ledger_sum()` SUM(depreciation_amount) query (verifying `ix_ade_reconcile_cover`)
 
 IMPORTANT: Refuses to run against the configured application DATABASE_URL.
 """
@@ -65,7 +70,8 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
     post_times: list[float] = []
     sql_counts: list[int] = []
     audit_counts: list[int] = []
-    explain_summary = ''
+    lock_waits: list[int] = []
+    sample_asset_id = None
 
     with SessionLocal() as db:
         seed_security_defaults(db)
@@ -101,7 +107,7 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
             accounting_framework='IND_AS',
             currency='INR',
             fiscal_year_start_month=4,
-            proration_mode='full_month',
+            proration_mode='pro_rata_daily',
             disposal_day_convention='inclusive',
             effective_from=date(2026, 4, 1),
             is_primary=True,
@@ -110,7 +116,7 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
         db.add(book)
         db.flush()
 
-        cat = models.AssetCategory(company_id=company.id, name='Benchmark IT', code='BIT')
+        cat = models.AssetCategory(company_id=company.id, name='Benchmark Mixed Assets', code='BMA')
         db.add(cat)
         db.flush()
 
@@ -118,8 +124,17 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
 
         assets_to_add = []
         fins_to_add = []
+        sl_cutoff = int(asset_count * 0.60)
+        wdv_cutoff = int(asset_count * 0.95)
+        expected_eligible = wdv_cutoff
+
         for idx in range(asset_count):
             aid = uuid4()
+            if idx == 0:
+                sample_asset_id = aid
+            is_wdv = sl_cutoff <= idx < wdv_cutoff
+            is_hfs = idx >= wdv_cutoff
+            cost = Decimal('100000.00') if is_wdv else Decimal('36500.00')
             assets_to_add.append(
                 models.Asset(
                     id=aid,
@@ -128,7 +143,7 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
                     category_id=cat.id,
                     model=f'Bench Model {idx}',
                     status='active',
-                    acquisition_cost=Decimal('12000.00'),
+                    acquisition_cost=cost,
                     acquisition_date=date(2026, 4, 1),
                 )
             )
@@ -138,16 +153,20 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
                     company_id=company.id,
                     book_id=book.id,
                     asset_id=aid,
-                    capitalised_cost=Decimal('12000.00'),
+                    capitalised_cost=cost,
                     currency='INR',
-                    depreciation_method='straight_line',
-                    useful_life_months=12,
-                    residual_value=Decimal('0.00'),
+                    depreciation_method='wdv' if is_wdv else 'straight_line',
+                    wdv_annual_rate=Decimal('25.00') if is_wdv else None,
+                    useful_life_months=60 if is_wdv else 12,
+                    residual_value=Decimal('5000.00') if is_wdv else Decimal('0.00'),
                     depreciation_start_date=date(2026, 4, 1),
                     available_for_use_date=date(2026, 4, 1),
                     accumulated_depreciation=Decimal('0.00'),
-                    current_book_value=Decimal('12000.00'),
+                    current_book_value=cost,
                     financial_status='active',
+                    hfs_depreciation_suspended=is_hfs,
+                    hfs_classification_date=date(2026, 4, 1) if is_hfs else None,
+                    hfs_reason='Benchmark HFS cohort' if is_hfs else None,
                 )
             )
         db.add_all(assets_to_add)
@@ -155,30 +174,18 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
         db.add_all(fins_to_add)
         db.commit()
 
-        # Run ANALYZE so planner statistics are realistic
-        db.execute(text('ANALYZE assets, asset_financials, accounting_periods, asset_depreciation_entries'))
-        db.commit()
-
-        explain_rows = db.execute(
-            text(
-                'EXPLAIN (ANALYZE, BUFFERS) '
-                'SELECT id, asset_id, accumulated_depreciation, current_book_value '
-                'FROM asset_financials '
-                'WHERE company_id = :cid AND book_id = :bid '
-                'ORDER BY asset_id ASC'
-            ),
-            {'cid': company.id, 'bid': book.id},
-        ).scalars().all()
-        explain_summary = '\n'.join(explain_rows)
-
         periods = [f'2026-{m:02d}' for m in range(4, 4 + iterations)]
         for idx, period_label in enumerate(periods, start=1):
+            # Per-period ANALYZE so planner statistics accurately reflect growing ledger rows
+            db.execute(text('ANALYZE assets, asset_financials, accounting_periods, asset_depreciation_entries, depreciation_runs, depreciation_run_items'))
+            db.commit()
+
             t_c0 = time.perf_counter()
             run, _ = create_depreciation_run(
                 db, company.id, book.id, period_label, maker.id, f'bench-create-{idx}'
             )
             t_c = time.perf_counter() - t_c0
-            assert run.eligible_count == asset_count
+            assert run.eligible_count == expected_eligible, f'Expected {expected_eligible} eligible, got {run.eligible_count}'
 
             t_a0 = time.perf_counter()
             approve_depreciation_run(db, company.id, book.id, run.id, checker.id)
@@ -199,37 +206,66 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
             t_p = time.perf_counter() - t_p0
             event.remove(engine, 'before_cursor_execute', _count_sql)
             audit_after = db.scalar(select(func.count(models.AuditEvent.id))) or 0
+            ungranted_locks = db.execute(text('SELECT COUNT(*) FROM pg_locks WHERE NOT granted')).scalar_one()
 
             assert posted_run.status == 'posted'
-            assert posted_run.posted_count == asset_count
+            assert posted_run.posted_count == expected_eligible
 
             create_times.append(t_c)
             approve_times.append(t_a)
             post_times.append(t_p)
             sql_counts.append(sql_count)
             audit_counts.append(audit_after - audit_before)
+            lock_waits.append(int(ungranted_locks))
             print(
-                f'ITER={idx} PERIOD={period_label} CREATE_S={t_c:.4f} APPROVE_S={t_a:.4f} '
-                f'POST_S={t_p:.4f} POST_SQL={sql_count} POST_AUDIT_EVENTS={audit_after - audit_before}'
+                f'ITER={idx} PERIOD={period_label} ELIGIBLE={expected_eligible} CREATE_S={t_c:.4f} '
+                f'APPROVE_S={t_a:.4f} POST_S={t_p:.4f} POST_SQL={sql_count} '
+                f'POST_AUDIT_EVENTS={audit_after - audit_before} LOCK_WAITS={ungranted_locks}'
             )
+
+        db.execute(text('ANALYZE asset_depreciation_entries, asset_financials'))
+        db.commit()
+        explain_fin = '\n'.join(
+            db.execute(
+                text(
+                    'EXPLAIN (ANALYZE, BUFFERS) '
+                    'SELECT id, asset_id, accumulated_depreciation, current_book_value '
+                    'FROM asset_financials '
+                    'WHERE company_id = :cid AND book_id = :bid '
+                    'ORDER BY asset_id ASC'
+                ),
+                {'cid': company.id, 'bid': book.id},
+            ).scalars().all()
+        )
+        explain_reconcile = '\n'.join(
+            db.execute(
+                text(
+                    'EXPLAIN (ANALYZE, BUFFERS) '
+                    'SELECT COALESCE(SUM(depreciation_amount), 0) '
+                    'FROM asset_depreciation_entries '
+                    'WHERE company_id = :cid AND book_id = :bid AND asset_id = :aid'
+                ),
+                {'cid': company.id, 'bid': book.id, 'aid': sample_asset_id},
+            ).scalars().all()
+        )
 
     Base.metadata.drop_all(engine)
     engine.dispose()
 
     med_post = statistics.median(post_times)
-    min_post = min(post_times)
-    max_post = max(post_times)
     print('--- SUMMARY ---')
-    print(f'ASSET_COUNT={asset_count} ITERATIONS={iterations}')
-    print(f'POST_MEDIAN_S={med_post:.4f} POST_MIN_S={min_post:.4f} POST_MAX_S={max_post:.4f}')
-    print(f'POST_SQL_COUNTS={sql_counts} POST_AUDIT_COUNTS={audit_counts}')
+    print(f'ASSET_COUNT={asset_count} ELIGIBLE={expected_eligible} MIX=60SL/35WDV/5HFS ITERATIONS={iterations}')
+    print(f'POST_MEDIAN_S={med_post:.4f} POST_MIN_S={min(post_times):.4f} POST_MAX_S={max(post_times):.4f}')
+    print(f'POST_SQL_COUNTS={sql_counts} POST_AUDIT_COUNTS={audit_counts} LOCK_WAITS={lock_waits}')
     print(f'THRESHOLD_2S_MET={med_post < 2.0}')
     print('--- EXPLAIN ANALYZE (asset_financials ordered scan) ---')
-    print(explain_summary)
+    print(explain_fin)
+    print('--- EXPLAIN ANALYZE (reconciliation trigger SUM with ix_ade_reconcile_cover) ---')
+    print(explain_reconcile)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description='PG16 1,000-asset batch depreciation benchmark (RSK-11).')
+    parser = argparse.ArgumentParser(description='PG16 1,000-asset mixed-workload batch depreciation benchmark (RSK-11).')
     parser.add_argument('--assets', type=int, default=1000)
     parser.add_argument('--runs', type=int, default=3)
     args = parser.parse_args()

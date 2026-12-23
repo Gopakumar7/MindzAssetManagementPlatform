@@ -641,7 +641,14 @@
                       <input id="basis-approval-id" type="text" [(ngModel)]="basisApprovalIdInput" placeholder="UUID of approval request" />
                       <div class="fw-btn-row">
                         @if (can('finance.book.manage')) {
-                          <button type="button" class="fw-btn fw-btn-secondary" [disabled]="submitting" (click)="approveBasisCorrectionById()">
+                          <button
+                            type="button"
+                            class="fw-btn fw-btn-secondary"
+                            [disabled]="submitting || !canApproveBasisCorrection()"
+                            [attr.aria-describedby]="isBasisCorrectionMaker() ? 'bc-sod-notice' : null"
+                            [attr.title]="isBasisCorrectionMaker() ? 'Maker-checker SoD: requester cannot approve their own basis correction' : null"
+                            (click)="approveBasisCorrectionById()"
+                          >
                             Approve (Checker)
                           </button>
                         }
@@ -651,6 +658,11 @@
                           </button>
                         }
                       </div>
+                      @if (isBasisCorrectionMaker()) {
+                        <p id="bc-sod-notice" class="fw-muted" role="note">
+                          Maker-checker SoD: you requested this basis correction; a distinct checker must approve it.
+                        </p>
+                      }
                     </div>
                   </div>
                 </div>
@@ -811,6 +823,7 @@
                     type="button"
                     class="fw-btn fw-btn-warning"
                     [disabled]="submitting || !canAcknowledgeRunExceptions(run)"
+                    [attr.aria-describedby]="isRunMaker(run) ? 'run-sod-notice' : null"
                     [attr.title]="isRunMaker(run) ? 'Maker-checker SoD: run creator cannot acknowledge exceptions on their own run' : null"
                     (click)="promptAcknowledgeExceptions(run)"
                   >
@@ -822,6 +835,7 @@
                     type="button"
                     class="fw-btn fw-btn-primary"
                     [disabled]="submitting || !canApproveRun(run)"
+                    [attr.aria-describedby]="isRunMaker(run) ? 'run-sod-notice' : null"
                     [attr.title]="isRunMaker(run) ? 'Maker-checker SoD: run creator cannot approve their own run' : null"
                     (click)="approveRun(run)"
                   >
@@ -833,6 +847,7 @@
                     type="button"
                     class="fw-btn fw-btn-danger"
                     [disabled]="submitting || !canPostRun(run)"
+                    [attr.aria-describedby]="requiresExceptionAcknowledgement(run) ? 'run-exc-notice' : null"
                     [attr.title]="requiresExceptionAcknowledgement(run) ? 'Controller exception acknowledgement is required before posting this run' : null"
                     (click)="promptPostRun(run)"
                   >
@@ -846,6 +861,17 @@
                 }
               </div>
             </div>
+
+            @if ((run.status === 'validated' || run.status === 'approved') && isRunMaker(run)) {
+              <div id="run-sod-notice" class="fw-banner fw-banner-warning" role="note">
+                <strong>Maker-Checker SoD:</strong> You created this run; a different authorized checker must acknowledge exceptions and approve it.
+              </div>
+            }
+            @if (run.status === 'approved' && requiresExceptionAcknowledgement(run)) {
+              <div id="run-exc-notice" class="fw-banner fw-banner-warning" role="note">
+                <strong>Exception Acknowledgement Required:</strong> Posting is blocked until a controller acknowledges run exceptions.
+              </div>
+            }
 
             @if (run.exception_acknowledgement_reason) {
               <div class="fw-banner fw-banner-info">
@@ -980,11 +1006,15 @@
                             type="button"
                             class="fw-btn fw-btn-sm fw-btn-danger"
                             [disabled]="submitting || !canApproveHardLock(p)"
+                            [attr.aria-describedby]="isHardLockRequester(p) ? 'hl-sod-' + p.id : null"
                             [attr.title]="isHardLockRequester(p) ? 'Maker-checker SoD: hard-lock requester cannot approve their own request' : null"
                             (click)="promptApproveHardLock(p)"
                           >
                             Approve Hard Lock
                           </button>
+                          @if (isHardLockRequester(p)) {
+                            <span [id]="'hl-sod-' + p.id" class="fw-muted" role="note">Awaiting distinct checker</span>
+                          }
                         }
                         @if (p.status === 'hard_locked') {
                           <span class="fw-muted">Frozen (Legal Recast Only)</span>
@@ -1098,13 +1128,25 @@
                 <label for="recast-auth-id">Legal Recast Authorization ID</label>
                 <input id="recast-auth-id" type="text" [(ngModel)]="recastAuthIdInput" placeholder="UUID returned from request" />
                 <div class="fw-btn-row">
-                  <button type="button" class="fw-btn fw-btn-secondary" [disabled]="submitting" (click)="approveLegalRecastById()">
+                  <button
+                    type="button"
+                    class="fw-btn fw-btn-secondary"
+                    [disabled]="submitting || !canApproveLegalRecast()"
+                    [attr.aria-describedby]="isLegalRecastMaker() ? 'lr-sod-notice' : null"
+                    [attr.title]="isLegalRecastMaker() ? 'Maker-checker SoD: requester cannot approve their own legal recast' : null"
+                    (click)="approveLegalRecastById()"
+                  >
                     Approve Authorization
                   </button>
                   <button type="button" class="fw-btn fw-btn-danger" [disabled]="submitting" (click)="promptExecuteLegalRecast()">
                     Execute Legal Recast
                   </button>
                 </div>
+                @if (isLegalRecastMaker()) {
+                  <p id="lr-sod-notice" class="fw-muted" role="note">
+                    Maker-checker SoD: you requested this legal recast; a distinct checker must approve it.
+                  </p>
+                }
               </div>
             }
 

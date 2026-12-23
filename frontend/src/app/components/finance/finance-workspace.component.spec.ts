@@ -378,10 +378,11 @@ describe('FinanceWorkspaceComponent (S2-CP5 Finance Workspace UI)', () => {
     bootstrapAndSelectBook(fixture);
     const comp = fixture.componentInstance;
 
-    comp.periods = [
+    comp.allBookPeriods = [
       { id: 'p-04', company_id: companyId, book_id: bookId, fiscal_year_label: 'FY2026-27', period: '2026-04', period_type: 'monthly', start_date: '2026-04-01', end_date: '2026-04-30', status: 'open', closed_by_id: null, closed_at: null, reopened_by_id: null, reopened_at: null, reopen_reason: null, hard_lock_requested_by_id: null, hard_lock_approved_by_id: null, hard_locked_at: null, hard_lock_reason: null, audit_issue_reference: null, created_at: '', updated_at: '' },
       { id: 'p-05', company_id: companyId, book_id: bookId, fiscal_year_label: 'FY2026-27', period: '2026-05', period_type: 'monthly', start_date: '2026-05-01', end_date: '2026-05-31', status: 'open', closed_by_id: null, closed_at: null, reopened_by_id: null, reopened_at: null, reopen_reason: null, hard_lock_requested_by_id: null, hard_lock_approved_by_id: null, hard_locked_at: null, hard_lock_reason: null, audit_issue_reference: null, created_at: '', updated_at: '' },
     ];
+    comp.periods = [...comp.allBookPeriods];
     comp.selectedAssetFinancial = {
       id: 'fin-1', company_id: companyId, book_id: bookId, asset_id: assetId,
       capitalised_cost: '150000', residual_value: '0', useful_life_months: 60,
@@ -421,11 +422,21 @@ describe('FinanceWorkspaceComponent (S2-CP5 Finance Workspace UI)', () => {
     expect(comp.isEntryReversible(aprEntry)).toBeFalse();
 
     // Closed period blocks reversal
-    comp.periods[1] = { ...comp.periods[1], status: 'closed' };
+    comp.allBookPeriods[1] = { ...comp.allBookPeriods[1], status: 'closed' };
     expect(comp.isEntryReversible(mayNormal)).toBeFalse();
 
-    // Re-open period, but disposed asset blocks reversal
-    comp.periods[1] = { ...comp.periods[1], status: 'open' };
+    // RGR-P2-01: Empty allBookPeriods fails CLOSED (never fail-open!)
+    const savedPeriods = [...comp.allBookPeriods];
+    comp.allBookPeriods = [];
+    expect(comp.isEntryReversible(mayNormal)).toBeFalse();
+    comp.allBookPeriods = savedPeriods;
+
+    // Re-open period, verify filtered comp.periods=[] does NOT break reversal against unfiltered allBookPeriods
+    comp.allBookPeriods[1] = { ...comp.allBookPeriods[1], status: 'open' };
+    comp.periods = [];
+    expect(comp.isEntryReversible(mayNormal)).toBeTrue();
+
+    // Disposed asset blocks reversal
     comp.selectedAssetFinancial = { ...comp.selectedAssetFinancial, financial_status: 'disposed' };
     expect(comp.isEntryReversible(mayNormal)).toBeFalse();
   });
@@ -496,10 +507,27 @@ describe('FinanceWorkspaceComponent (S2-CP5 Finance Workspace UI)', () => {
     expect(comp.selectedRun?.id).toBe('run-2');
 
     // Issue previewRun then switch book before response arrives -> stale preview must be dropped
+    // AND submitting + all 7 loading flags MUST reset to false (RGR-P1-02)
     comp.runPeriodInput = '2026-04';
     comp.previewRun();
+    expect(comp.submitting).toBeTrue();
+    comp.selectedRunLoading = true;
+    comp.registerLoading = true;
+    comp.assetDetailLoading = true;
+    comp.runsLoading = true;
+    comp.periodsLoading = true;
+    comp.legalRecastsLoading = true;
+    comp.auditLoading = true;
     const prevReq = httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/depreciation-runs/preview`);
     comp.selectBook('');
+    expect(comp.submitting).toBeFalse();
+    expect(comp.selectedRunLoading).toBeFalse();
+    expect(comp.registerLoading).toBeFalse();
+    expect(comp.assetDetailLoading).toBeFalse();
+    expect(comp.runsLoading).toBeFalse();
+    expect(comp.periodsLoading).toBeFalse();
+    expect(comp.legalRecastsLoading).toBeFalse();
+    expect(comp.auditLoading).toBeFalse();
     prevReq.flush({
       period: '2026-04',
       currency: 'INR',
@@ -513,5 +541,31 @@ describe('FinanceWorkspaceComponent (S2-CP5 Finance Workspace UI)', () => {
       items: [],
     });
     expect(comp.runPreview).toBeNull();
+    expect(comp.submitting).toBeFalse();
+  });
+
+  it('enforces UI SoD on Basis Correction and Legal Recast approvals (RGR-P2-02)', () => {
+    const fixture = TestBed.createComponent(FinanceWorkspaceComponent);
+    bootstrapAndSelectBook(fixture);
+    const comp = fixture.componentInstance;
+    const currentUid = auth.currentUser()!.id;
+
+    comp.selectedAssetBasisCorrections = [
+      { id: 'bc-1', status: 'pending_approval', correction_reason: 'Invoice fix', requested_by_id: currentUid, approved_by_id: null, expires_at: '', consumed_at: null, target_capitalised_cost: '100000', target_residual_value: '0', target_useful_life_months: 60, target_depreciation_method: 'straight_line', target_wdv_annual_rate: null },
+    ];
+    comp.basisApprovalIdInput = 'bc-1';
+    expect(comp.isBasisCorrectionMaker()).toBeTrue();
+    expect(comp.canApproveBasisCorrection()).toBeFalse();
+    comp.selectedAssetBasisCorrections = [{ ...comp.selectedAssetBasisCorrections[0], requested_by_id: 'other-user' }];
+    expect(comp.canApproveBasisCorrection()).toBeTrue();
+
+    comp.legalRecasts = [
+      { id: 'lr-1', statutory_section: 'companies_act_sec_131', tribunal_or_court_name: 'NCLT', order_reference_number: 'CP-1', order_date: '2026-05-01', lookback_fy_count: 1, status: 'pending_approval', requested_by_id: currentUid, approved_by_id: null, execution_fy: null, expires_at: null, consumed_at: null, item_count: 1 },
+    ];
+    comp.recastAuthIdInput = 'lr-1';
+    expect(comp.isLegalRecastMaker()).toBeTrue();
+    expect(comp.canApproveLegalRecast()).toBeFalse();
+    comp.legalRecasts = [{ ...comp.legalRecasts[0], requested_by_id: 'other-user' }];
+    expect(comp.canApproveLegalRecast()).toBeTrue();
   });
 });

@@ -1,53 +1,59 @@
-# MindZen ALCM — `pgAudit` & Out-of-Band WORM Log Shipping Runbook (`IRA-CRIT-04`)
+# MindZen ALCM — `pgAudit` & Out-of-Band WORM Log Shipping Runbook (`IRA-CRIT-04` / `RGR-P1-04`)
 
 ## Operational Verification Status
 
 > **IMPORTANT — HONESTY DISCLOSURE:**
-> - **Configuration & Policy Artifacts:** Delivered and review-ready in `infra/pgaudit/`.
-> - **Live Operational Immutability Verification:** **NOT VERIFIED** in this repository checkout because no staging/production AWS account, S3 Object Lock bucket, KMS key, or RDS PostgreSQL 16 instance is accessible from the isolated development environment.
-> - **Release Gate Requirement:** `IRA-CRIT-04` remains **OPEN (PARTIALLY CLOSED — CONFIG DELIVERED, LIVE DRILL PENDING)** until the Tamper-Evidence Drill below is executed and signed off in the target staging/production AWS environment.
+> - **Configuration & Policy Artifacts:** Delivered and hardened in `infra/pgaudit/` (covering both AWS RDS PG16 and Self-Managed PG16).
+> - **Live Operational Immutability Verification:** **NOT VERIFIED** in this repository checkout because no staging/production AWS account, S3 Object Lock bucket, KMS key, or RDS PostgreSQL 16 instance is accessible from this isolated workspace.
+> - **Release Gate Requirement:** `IRA-CRIT-04` remains **NOT VERIFIED / OPEN** until the Tamper-Evidence Drill in Section 4 is executed and signed off in the target staging/production AWS environment.
 
 ---
 
 ## 1. Architecture & Statutory Basis
 
 - **Statutory requirement:** Companies Act, 2013 Section 128(5) and Companies (Accounts) Rules, 2014 Rule 3(1) require an unalterable audit trail preserved for not less than **8 financial years** (2,922 days).
-- **Threat addressed:** Even with PostgreSQL 16 append-only triggers on `audit_events` and `asset_depreciation_entries`, a compromised PostgreSQL superuser / DBA could run `ALTER TABLE ... DISABLE TRIGGER` or `DROP TRIGGER`. Out-of-band `pgAudit` shipping ensures any DDL, role change, or trigger disablement is captured and persisted to an immutable WORM store before a DBA can erase local logs.
+- **Threats addressed:**
+  1. Direct DDL trigger disablement (`ALTER TABLE ... DISABLE TRIGGER`, `DROP TRIGGER`).
+  2. Session-level trigger bypass (`SET session_replication_role = 'replica'`) — captured via `pgaudit.log = 'ddl, role, write, misc_set'`.
+  3. Role/privilege escalation (`ALTER ROLE`, `GRANT`) and local log erasure by a compromised DBA.
 
-## 2. Deployment Checklist (Staging / Production)
+## 2. Deployment Architecture A — AWS RDS PostgreSQL 16 (Recommended for Production)
 
-1. **Provision S3 WORM Bucket (separate Security/Audit AWS account recommended):**
-   - Enable S3 Versioning and **S3 Object Lock (`COMPLIANCE` mode, default retention = `2922` days)** at bucket creation time.
-   - Enable SSE-KMS with a dedicated CMK and restrict key deletion.
-2. **Apply Least-Privilege IAM Policies (`iam-worm-policies.json`):**
-   - Attach `shipper_role_policy` to the Fluent Bit shipper service account / EC2 instance profile.
-   - Attach `dba_and_app_explicit_deny_policy` to all DBA, DevOps-DB, and FastAPI application roles.
-   - Attach `auditor_readonly_policy` to the Statutory Auditor / Internal Audit role.
-3. **Configure PostgreSQL 16 (`postgresql-pgaudit.conf`):**
-   - Apply parameters to PG16 (or RDS Parameter Group), reboot if `shared_preload_libraries` changed, and execute `CREATE EXTENSION IF NOT EXISTS pgaudit;`.
-   - Verify `SHOW pgaudit.log;` returns `ddl, role, write`.
-4. **Deploy Out-of-Band Log Shipper (`fluent-bit-worm-shipper.conf`):**
-   - Mount `/var/log/postgresql/audit` read-only into the Fluent Bit container/service.
-   - Configure CloudWatch / Prometheus alerts on:
-     - `fluentbit_output_errors_total > 0` for 2 minutes
-     - `fluentbit_storage_chunks_fs > 100` (buffer backlog)
-     - Absence of new S3 objects in `pgaudit/` for > 15 minutes during active DB traffic
-     - Any `pgaudit` event matching `DISABLE TRIGGER`, `DROP TRIGGER`, `ALTER ROLE`, or `TRUNCATE` (immediate PagerDuty/Security SIEM alert).
+AWS RDS does not expose local filesystem log directories to sidecar tailers. Use managed out-of-band shipping:
 
-## 3. Mandatory Tamper-Evidence Drill Procedure (Pre-Production Sign-Off)
+1. **RDS DB Parameter Group (PG16):** Apply Section A of `postgresql-pgaudit.conf`:
+   - `shared_preload_libraries = pgaudit` (static — requires instance reboot)
+   - `pgaudit.log = ddl,role,write,misc_set`, `pgaudit.log_catalog = 0`, `pgaudit.log_parameter = 0`, `pgaudit.log_relation = 1`, `pgaudit.log_statement_once = 1`
+   - Run `CREATE EXTENSION IF NOT EXISTS pgaudit;` in the application database.
+2. **Enable RDS CloudWatch Logs Export:** Export `postgresql` logs to `/aws/rds/instance/<db-id>/postgresql`.
+3. **Out-of-Band WORM Shipping:** Attach a CloudWatch Logs Subscription Filter (`""` or `"AUDIT:"`) forwarding to **Amazon Data Firehose** (`BufferingHints: IntervalInSeconds = 60, SizeInMBs = 5`, GZIP compression, SSE-KMS) delivering to a dedicated Security/Audit-account **S3 Object Lock bucket (`COMPLIANCE` mode, 2,922 days)**.
+4. **IAM Separation (`iam-worm-policies.json`):** Attach `shipper_role_policy` to the Firehose delivery role, `dba_and_app_explicit_deny_policy` to all DBA/app roles, and `auditor_readonly_policy` to the Statutory Auditor role.
 
-Execute in **staging** (never against production financial data) and attach outputs to the Release Sign-Off Ticket:
+## 3. Deployment Architecture B — Self-Managed PG16 (EC2 / Container)
 
-1. **Trigger-tamper detection test:**
-   - As staging DBA, run:
-     ```sql
-     BEGIN;
-     ALTER TABLE asset_depreciation_entries DISABLE TRIGGER ALL;
-     ROLLBACK;
-     ```
-   - Confirm within 60 seconds that a `.json.gz` object lands in `s3://<WORM_BUCKET>/pgaudit/...` containing the `AUDIT: SESSION,...,DDL,ALTER TABLE,TABLE,public.asset_depreciation_entries` record and that the Security SIEM alert fires.
+1. Apply Sections A & B of `postgresql-pgaudit.conf`.
+2. Mount `/var/log/postgresql/audit` read-only into Fluent Bit (`>= 3.1`) running `fluent-bit-worm-shipper.conf` + `parsers.conf` (`upload_timeout 30s`).
+3. Configure `logrotate` on `/var/log/postgresql/audit/*.json` (`daily`, `rotate 7`, `compress`, `delaycompress`, `missingok`, `notifempty`) so shipped local logs do not exhaust disk space.
+
+## 4. Mandatory SIEM Alerts & Tamper-Evidence Drill (Pre-Production Sign-Off)
+
+### SIEM Alert Patterns (Immediate PagerDuty / Security Alert)
+Alert immediately on any `pgAudit` record matching:
+`DISABLE TRIGGER|DROP TRIGGER|ALTER ROLE|TRUNCATE|session_replication_role`
+
+### Staging Tamper-Evidence Drill Procedure
+Execute in **staging** and attach evidence to the Release Sign-Off Ticket:
+
+1. **Trigger-tamper AND `session_replication_role` detection test:**
+   ```sql
+   BEGIN;
+   ALTER TABLE asset_depreciation_entries DISABLE TRIGGER ALL;
+   SET LOCAL session_replication_role = 'replica';
+   ROLLBACK;
+   ```
+   - Confirm within **60 seconds** (Self-Managed) or **90 seconds** (RDS Firehose 60s buffer) that both `DDL` (`ALTER TABLE`) and `MISC_SET` (`SET LOCAL session_replication_role`) records appear in `s3://<WORM_BUCKET>/pgaudit/...` and trigger the SIEM alert.
 2. **WORM immutability test:**
    - Attempt `aws s3api delete-object --bucket <WORM_BUCKET> --key <SHIPPED_KEY> --version-id <VERSION_ID>` using both the **Shipper Role** and **DBA Role**.
-   - Expected result: `AccessDenied` (403) on both roles; `aws s3api get-object-retention` confirms `Mode: COMPLIANCE` with `RetainUntilDate` >= 8 years in the future.
+   - Expected: `AccessDenied` (403) on both; `aws s3api get-object-retention` confirms `Mode: COMPLIANCE` with `RetainUntilDate >= +2922 days`.
 3. **Auditor read verification:**
-   - Using the **Auditor Read-Only Role**, download and decompress `<SHIPPED_KEY>`, verify JSON integrity, and confirm the `ALTER TABLE ... DISABLE TRIGGER` event is present with timestamp, user, and session ID.
+   - Using the **Auditor Read-Only Role**, download and decompress `<SHIPPED_KEY>` and verify both tamper events are intact with timestamps and user identities.
