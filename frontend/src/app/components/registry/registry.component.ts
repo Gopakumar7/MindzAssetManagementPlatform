@@ -352,8 +352,8 @@ export class RegistryComponent implements OnInit, OnDestroy {
   disposeAssetModalOpen = false;
   disposeAssetForm: AssetDisposalCreate = {
     disposal_date: this.today(),
-    disposal_reason: 'end_of_life',
-    disposal_method: 'scrap',
+    disposal_reason: 'obsolete',
+    disposal_method: 'written_off',
     sale_proceeds: 0,
     notes: ''
   };

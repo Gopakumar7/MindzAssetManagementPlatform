@@ -19,6 +19,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.audit import record_security_event
+from app.currency_service import get_active_currency
+from app.depreciation_calculator import quantize_amount
 from app.security import emit_sod_denied
 from app.models import (
     AccountingPeriod,
@@ -978,15 +980,33 @@ def calculate_monthly_depreciation(
     capitalised_cost: Decimal,
     residual_value: Decimal,
     useful_life_months: int,
+    currency_scale: int = 2,
 ) -> Decimal:
-    """Calculates straight-line monthly depreciation with decimal safety and ROUND_HALF_UP."""
+    """Calculates straight-line monthly depreciation with decimal safety and ISO-4217 ROUND_HALF_UP."""
     if useful_life_months <= 0:
-        return Decimal('0.00')
+        return quantize_amount(Decimal('0'), currency_scale)
     basis = capitalised_cost - residual_value
     if basis <= Decimal('0.00'):
-        return Decimal('0.00')
+        return quantize_amount(Decimal('0'), currency_scale)
     monthly = basis / Decimal(useful_life_months)
-    return monthly.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    return quantize_amount(monthly, currency_scale)
+
+
+def allocate_next_ledger_sequence(
+    db: Session,
+    company_id: UUID,
+    book_id: UUID,
+    asset_id: UUID,
+) -> int:
+    """Allocate next monotonic per-(company, book, asset) ledger_sequence under Tier 3 lock."""
+    max_seq = db.scalar(
+        select(func.coalesce(func.max(AssetDepreciationEntry.ledger_sequence), 0)).where(
+            AssetDepreciationEntry.company_id == company_id,
+            AssetDepreciationEntry.book_id == book_id,
+            AssetDepreciationEntry.asset_id == asset_id,
+        )
+    ) or 0
+    return int(max_seq) + 1
 
 
 def get_or_create_financial(
@@ -1058,6 +1078,7 @@ def get_or_create_financial(
         useful_life_months=useful_life,
         residual_value=residual,
         depreciation_start_date=start_date,
+        available_for_use_date=start_date,
         accumulated_depreciation=Decimal('0.00'),
         current_book_value=cost,
         financial_status=financial_status,
@@ -1072,7 +1093,7 @@ def _assert_supported_depreciation_method(method: str) -> None:
     if method != 'straight_line':
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Depreciation method '{method}' is not yet supported by the calculation engine (straight_line only in FA-1)",
+            detail=f"Legacy FA-1 endpoint supports straight_line only (got '{method}'); use Stage 2 depreciation runs for WDV",
         )
 
 
@@ -1114,12 +1135,12 @@ def calculate_depreciation_schedule(
     depreciable_basis = financial.capitalised_cost - financial.residual_value
     remaining_pending_months = max(0, financial.useful_life_months - len(posted_entries))
     remaining_basis_after_posted = max(Decimal('0.00'), depreciable_basis - financial.accumulated_depreciation)
+    cur_row = db.scalar(select(CurrencyRegistry).where(CurrencyRegistry.code == book.currency))
+    cur_scale = cur_row.minor_unit_scale if cur_row is not None else 2
     prospective_monthly_rate = (
-        (remaining_basis_after_posted / Decimal(remaining_pending_months)).quantize(
-            Decimal('0.01'), rounding=ROUND_HALF_UP
-        )
+        quantize_amount(remaining_basis_after_posted / Decimal(remaining_pending_months), cur_scale)
         if remaining_pending_months > 0 and remaining_basis_after_posted > Decimal('0.00')
-        else Decimal('0.00')
+        else quantize_amount(Decimal('0'), cur_scale)
     )
 
     start_date = financial.depreciation_start_date
@@ -1181,19 +1202,20 @@ def calculate_depreciation_schedule(
 def _calculate_period_depreciation(
     financial: AssetFinancial,
     posted_count: int,
+    currency_scale: int = 2,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """Helper calculating prospective (period_amount, accumulated_after, book_value_after)."""
     _assert_supported_depreciation_method(financial.depreciation_method)
     depreciable_basis = financial.capitalised_cost - financial.residual_value
     remaining_basis = depreciable_basis - financial.accumulated_depreciation
     if remaining_basis <= Decimal('0.00'):
-        return Decimal('0.00'), financial.accumulated_depreciation, financial.current_book_value
+        return quantize_amount(Decimal('0'), currency_scale), financial.accumulated_depreciation, financial.current_book_value
 
     remaining_months = financial.useful_life_months - posted_count
     if remaining_months <= 0:
-        return Decimal('0.00'), financial.accumulated_depreciation, financial.current_book_value
+        return quantize_amount(Decimal('0'), currency_scale), financial.accumulated_depreciation, financial.current_book_value
 
-    monthly = (remaining_basis / Decimal(remaining_months)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    monthly = quantize_amount(remaining_basis / Decimal(remaining_months), currency_scale)
     is_final_period = (remaining_months == 1) or (monthly >= remaining_basis)
     period_amount = remaining_basis if is_final_period else monthly
 
@@ -1332,12 +1354,25 @@ def post_single_depreciation(
             detail=f'Asset has reached the end of its useful life ({financial.useful_life_months} months)',
         )
 
-    period_amount, accum_after, book_val_after = _calculate_period_depreciation(financial, posted_count)
+    cur_row = db.scalar(select(CurrencyRegistry).where(CurrencyRegistry.code == book.currency))
+    cur_scale = cur_row.minor_unit_scale if cur_row is not None else 2
+    period_amount, accum_after, book_val_after = _calculate_period_depreciation(financial, posted_count, currency_scale=cur_scale)
+    period_row = db.scalar(
+        select(AccountingPeriod).where(
+            AccountingPeriod.company_id == company_id,
+            AccountingPeriod.book_id == book.id,
+            AccountingPeriod.period == period,
+        )
+    )
+    next_seq = allocate_next_ledger_sequence(db, company_id, book.id, asset_id)
 
     entry = AssetDepreciationEntry(
         company_id=company_id,
         book_id=book.id,
         asset_id=asset_id,
+        accounting_period_id=period_row.id if period_row is not None else None,
+        ledger_sequence=next_seq,
+        entry_type='normal',
         period=period,
         period_start_date=period_start,
         period_end_date=period_end,
@@ -1580,12 +1615,25 @@ def post_batch_depreciation(
             })
             continue
 
-        period_amount, accum_after, book_val_after = _calculate_period_depreciation(fin, posted_entries_count)
+        cur_row = db.scalar(select(CurrencyRegistry).where(CurrencyRegistry.code == book.currency))
+        cur_scale = cur_row.minor_unit_scale if cur_row is not None else 2
+        period_amount, accum_after, book_val_after = _calculate_period_depreciation(fin, posted_entries_count, currency_scale=cur_scale)
+        period_row = db.scalar(
+            select(AccountingPeriod).where(
+                AccountingPeriod.company_id == company_id,
+                AccountingPeriod.book_id == book.id,
+                AccountingPeriod.period == period,
+            )
+        )
+        next_seq = allocate_next_ledger_sequence(db, company_id, book.id, fin.asset_id)
 
         entry = AssetDepreciationEntry(
             company_id=company_id,
             book_id=book.id,
             asset_id=fin.asset_id,
+            accounting_period_id=period_row.id if period_row is not None else None,
+            ledger_sequence=next_seq,
+            entry_type='normal',
             period=period,
             period_start_date=period_start,
             period_end_date=period_end,

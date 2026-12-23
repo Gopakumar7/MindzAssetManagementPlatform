@@ -1412,6 +1412,71 @@ export class RegistryService {
     return this.http.get<AssetDisposal>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/disposal`);
   }
 
+  // Stage 2A Explicit Book-Scoped Depreciation Runs, Reversals, HFS, Hard-Lock, Legal Recast & AD-15
+  previewDepreciationRun(companyId: string, bookId: string, payload: { period: string; notes?: string }): Observable<any> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/depreciation-runs/preview`, payload);
+  }
+
+  createDepreciationRun(companyId: string, bookId: string, payload: { period: string; notes?: string }, idempotencyKey: string): Observable<any> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/depreciation-runs`, payload, {
+      headers: { 'Idempotency-Key': idempotencyKey }
+    });
+  }
+
+  listDepreciationRuns(companyId: string, bookId: string, filters: { period?: string; status?: string } = {}): Observable<any[]> {
+    const bid = this.requireExplicitBookId(bookId);
+    let params = new HttpParams();
+    if (filters.period) params = params.set('period', filters.period);
+    if (filters.status) params = params.set('status', filters.status);
+    return this.http.get<any[]>(`${this.base}/companies/${companyId}/books/${bid}/depreciation-runs`, { params });
+  }
+
+  approveDepreciationRun(companyId: string, bookId: string, runId: string): Observable<any> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/depreciation-runs/${runId}/approve`, {});
+  }
+
+  acknowledgeRunExceptions(companyId: string, bookId: string, runId: string, reason: string): Observable<any> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/depreciation-runs/${runId}/acknowledge-exceptions`, { reason });
+  }
+
+  postDepreciationRun(companyId: string, bookId: string, runId: string, idempotencyKey: string): Observable<any> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/depreciation-runs/${runId}/post`, {}, {
+      headers: { 'Idempotency-Key': idempotencyKey }
+    });
+  }
+
+  reverseDepreciationEntry(companyId: string, bookId: string, entryId: string, reason: string, idempotencyKey: string): Observable<any> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/depreciation-entries/${entryId}/reverse`, { reason }, {
+      headers: { 'Idempotency-Key': idempotencyKey }
+    });
+  }
+
+  suspendAssetHfs(companyId: string, bookId: string, assetId: string, payload: { hfs_classification_date: string; reason: string }): Observable<any> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/hfs-suspend`, payload);
+  }
+
+  requestPeriodHardLock(companyId: string, bookId: string, periodId: string, payload: { reason: string; audit_issue_reference: string }): Observable<any> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/periods/${periodId}/hard-lock/request`, payload);
+  }
+
+  approvePeriodHardLock(companyId: string, bookId: string, periodId: string): Observable<any> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/periods/${periodId}/hard-lock/approve`, {});
+  }
+
+  reviseAssetWdvRate(companyId: string, bookId: string, assetId: string, payload: { wdv_annual_rate: number | string; useful_life_months?: number; residual_value?: number | string; change_reason: string }): Observable<any> {
+    const bid = this.requireExplicitBookId(bookId);
+    return this.http.patch<any>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/financial/wdv-rate`, payload);
+  }
+
   reportAssetDepreciation(companyId: string, bookId: string, filters: { category_id?: string; site_id?: string; location_id?: string; financial_status?: string } = {}): Observable<AssetDepreciationReportItem[]> {
     const bid = this.requireExplicitBookId(bookId);
     let params = new HttpParams();

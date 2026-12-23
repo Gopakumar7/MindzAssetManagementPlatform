@@ -110,7 +110,7 @@ def test_cp5_alembic_upgrade_downgrade_reupgrade_sqlite(tmp_path):
     finally:
         engine.dispose()
 
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261225_s1_fin_immutability')
     engine = create_engine(db_url)
     try:
         with engine.connect() as conn:
@@ -119,7 +119,7 @@ def test_cp5_alembic_upgrade_downgrade_reupgrade_sqlite(tmp_path):
         engine.dispose()
 
     _run_alembic(db_url, 'downgrade', '20261224_s1_sod_rbac')
-    _run_alembic(db_url, 'upgrade', 'head')
+    _run_alembic(db_url, 'upgrade', '20261225_s1_fin_immutability')
     engine = create_engine(db_url)
     try:
         with engine.connect() as conn:

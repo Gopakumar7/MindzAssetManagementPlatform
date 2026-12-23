@@ -1,12 +1,35 @@
 from datetime import date
+from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.audit import record_security_event
 from app.database import get_db
+from app.depreciation_calculator import check_wdv_rate_coherence
+from app.depreciation_run_service import (
+    acknowledge_run_exceptions,
+    approve_basis_correction,
+    approve_depreciation_run,
+    approve_legal_recast,
+    approve_period_hard_lock,
+    cancel_depreciation_run,
+    create_depreciation_run,
+    execute_basis_correction,
+    execute_legal_recast,
+    post_depreciation_run,
+    preview_depreciation_run,
+    request_basis_correction,
+    request_legal_recast,
+    request_period_hard_lock,
+    reverse_depreciation_entry,
+    suspend_asset_hfs,
+)
 from app.finance_service import (
     activate_category_policy_version,
     adjust_financial_profile,
@@ -33,7 +56,14 @@ from app.finance_service import (
     update_draft_policy_version,
     update_financial_profile,
 )
-from app.models import Asset, AssetDepreciationEntry, AssetDisposal, AssetFinancial
+from app.models import (
+    Asset,
+    AssetDepreciationEntry,
+    AssetDisposal,
+    AssetFinancial,
+    DepreciationRun,
+    DepreciationRunItem,
+)
 from app.schemas import (
     AccountingPeriodCustomCreate,
     AccountingPeriodGenerateFY,
@@ -779,3 +809,559 @@ def resolve_policy_as_of(
         as_of_date=as_of_date,
         book_id=book.id,
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 2A Book-Scoped Depreciation Runs, Reversals, HFS, Hard-Lock, Recast & AD-15
+# ---------------------------------------------------------------------------
+
+class DepreciationRunCreateBody(BaseModel):
+    period: str = Field(..., min_length=4, max_length=16)
+    notes: str | None = None
+
+
+class ExceptionAckBody(BaseModel):
+    reason: str = Field(..., min_length=1)
+
+
+class ReversalBody(BaseModel):
+    reason: str = Field(..., min_length=1)
+
+
+class HfsSuspendBody(BaseModel):
+    hfs_classification_date: date
+    reason: str = Field(..., min_length=1)
+
+
+class HardLockRequestBody(BaseModel):
+    reason: str = Field(..., min_length=1)
+    audit_issue_reference: str = Field(..., min_length=1, max_length=128)
+
+
+class LegalRecastItemBody(BaseModel):
+    asset_id: UUID
+    accounting_period_id: UUID
+    delta_amount: Decimal
+
+
+class LegalRecastRequestBody(BaseModel):
+    statutory_section: str
+    tribunal_or_court_name: str
+    order_reference_number: str
+    order_date: date
+    board_resolution_reference: str
+    statutory_auditor_acknowledgement_ref: str
+    lookback_fy_count: int
+    items: list[LegalRecastItemBody]
+
+
+class BasisCorrectionRequestBody(BaseModel):
+    correction_reason: str = Field(..., min_length=1)
+    capitalised_cost: Decimal | None = None
+    residual_value: Decimal | None = None
+    useful_life_months: int | None = None
+    depreciation_method: str | None = None
+    available_for_use_date: date | None = None
+    wdv_annual_rate: Decimal | None = None
+    transaction_currency: str | None = None
+    transaction_cost: Decimal | None = None
+    historical_fx_rate: Decimal | None = None
+    fx_rate_date: date | None = None
+    fx_rate_source: str | None = None
+
+
+class WdvRateRevisionBody(BaseModel):
+    wdv_annual_rate: Decimal = Field(..., gt=0, le=100)
+    useful_life_months: int | None = Field(default=None, gt=0)
+    residual_value: Decimal | None = Field(default=None, ge=0)
+    change_reason: str = Field(..., min_length=1)
+
+
+def _serialize_run(db: Session, run: DepreciationRun, *, include_items: bool = False) -> dict[str, Any]:
+    items = list(
+        db.scalars(
+            select(DepreciationRunItem)
+            .where(DepreciationRunItem.run_id == run.id)
+            .order_by(DepreciationRunItem.asset_id.asc())
+        ).all()
+    )
+    total_catch_up = sum((i.catch_up_amount for i in items), Decimal('0.00'))
+    out: dict[str, Any] = {
+        'id': str(run.id),
+        'company_id': str(run.company_id),
+        'book_id': str(run.book_id),
+        'accounting_period_id': str(run.accounting_period_id),
+        'period': run.period,
+        'run_number': run.run_number,
+        'status': run.status,
+        'currency': run.currency,
+        'total_assets_evaluated': run.total_assets_evaluated,
+        'eligible_count': run.eligible_count,
+        'posted_count': run.posted_count,
+        'skipped_count': run.skipped_count,
+        'error_count': run.error_count,
+        'total_depreciation_amount': str(run.total_depreciation_amount),
+        'total_catch_up_amount': str(total_catch_up),
+        'has_catch_up_items': total_catch_up > Decimal('0'),
+        'has_terminal_review_items': any(i.terminal_true_up_review_required for i in items),
+        'created_by_id': str(run.created_by_id),
+        'approved_by_id': str(run.approved_by_id) if run.approved_by_id else None,
+        'posted_by_id': str(run.posted_by_id) if run.posted_by_id else None,
+        'exception_acknowledged_by_id': str(run.exception_acknowledged_by_id) if run.exception_acknowledged_by_id else None,
+        'exception_acknowledgement_reason': run.exception_acknowledgement_reason,
+        'notes': run.notes,
+        'created_at': run.created_at.isoformat() if run.created_at else None,
+    }
+    if include_items:
+        out['items'] = [
+            {
+                'id': str(i.id),
+                'asset_id': str(i.asset_id),
+                'status': i.status,
+                'skip_or_error_reason': i.skip_or_error_reason,
+                'depreciation_method': i.depreciation_method,
+                'opening_book_value': str(i.opening_book_value),
+                'depreciation_amount': str(i.depreciation_amount),
+                'catch_up_amount': str(i.catch_up_amount),
+                'accumulated_depreciation_after': str(i.accumulated_depreciation_after),
+                'closing_book_value': str(i.closing_book_value),
+                'terminal_true_up_review_required': i.terminal_true_up_review_required,
+                'posted_entry_id': str(i.posted_entry_id) if i.posted_entry_id else None,
+                'catch_up_entry_id': str(i.catch_up_entry_id) if i.catch_up_entry_id else None,
+                'calculation_snapshot': i.calculation_snapshot,
+            }
+            for i in items
+        ]
+    return out
+
+
+@router.post('/books/{book_id}/depreciation-runs/preview')
+def preview_run(
+    company_id: UUID,
+    book_id: UUID,
+    body: DepreciationRunCreateBody,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
+    res = preview_depreciation_run(db, company_id, book.id, body.period)
+    return {
+        **res,
+        'accounting_period_id': str(res['accounting_period_id']),
+        'total_regular_depreciation': str(res['total_regular_depreciation']),
+        'total_catch_up_amount': str(res['total_catch_up_amount']),
+        'total_depreciation_amount': str(res['total_depreciation_amount']),
+        'items': [
+            {
+                **item,
+                'asset_id': str(item['asset_id']),
+                'asset_financial_id': str(item['asset_financial_id']),
+                'opening_book_value': str(item['opening_book_value']),
+                'depreciation_amount': str(item['depreciation_amount']),
+                'catch_up_amount': str(item['catch_up_amount']),
+                'accumulated_depreciation_after': str(item['accumulated_depreciation_after']),
+                'closing_book_value': str(item['closing_book_value']),
+                'attributed_from_date': item['attributed_from_date'].isoformat() if item['attributed_from_date'] else None,
+                'attributed_to_date': item['attributed_to_date'].isoformat() if item['attributed_to_date'] else None,
+            }
+            for item in res['items']
+        ],
+    }
+
+
+@router.post('/books/{book_id}/depreciation-runs', status_code=status.HTTP_201_CREATED)
+def create_run(
+    company_id: UUID,
+    book_id: UUID,
+    body: DepreciationRunCreateBody,
+    response: Response,
+    idempotency_key: str = Header(..., alias='Idempotency-Key'),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.depreciation.post')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
+    run, replayed = create_depreciation_run(
+        db, company_id, book.id, body.period, actor.user.id, idempotency_key, notes=body.notes
+    )
+    if replayed:
+        response.status_code = status.HTTP_200_OK
+    return _serialize_run(db, run, include_items=True)
+
+
+@router.get('/books/{book_id}/depreciation-runs')
+def list_runs(
+    company_id: UUID,
+    book_id: UUID,
+    period: str | None = Query(default=None),
+    run_status: str | None = Query(default=None, alias='status'),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
+):
+    get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
+    stmt = (
+        select(DepreciationRun)
+        .where(DepreciationRun.company_id == company_id, DepreciationRun.book_id == book.id)
+        .order_by(DepreciationRun.created_at.desc())
+    )
+    if period:
+        stmt = stmt.where(DepreciationRun.period == period)
+    if run_status:
+        stmt = stmt.where(DepreciationRun.status == run_status)
+    return [_serialize_run(db, r) for r in db.scalars(stmt).all()]
+
+
+@router.get('/books/{book_id}/depreciation-runs/{run_id}')
+def get_run(
+    company_id: UUID,
+    book_id: UUID,
+    run_id: UUID,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
+):
+    get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
+    run = db.scalar(
+        select(DepreciationRun).where(
+            DepreciationRun.company_id == company_id,
+            DepreciationRun.book_id == book.id,
+            DepreciationRun.id == run_id,
+        )
+    )
+    if run is None:
+        raise HTTPException(status_code=404, detail='Depreciation run not found')
+    return _serialize_run(db, run, include_items=True)
+
+
+@router.post('/books/{book_id}/depreciation-runs/{run_id}/acknowledge-exceptions')
+def acknowledge_exceptions(
+    company_id: UUID,
+    book_id: UUID,
+    run_id: UUID,
+    body: ExceptionAckBody,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.depreciation.approve')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
+    run = acknowledge_run_exceptions(db, company_id, book.id, run_id, actor.user.id, body.reason)
+    return _serialize_run(db, run, include_items=True)
+
+
+@router.post('/books/{book_id}/depreciation-runs/{run_id}/approve')
+def approve_run(
+    company_id: UUID,
+    book_id: UUID,
+    run_id: UUID,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.depreciation.approve')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
+    run = approve_depreciation_run(db, company_id, book.id, run_id, actor.user.id)
+    return _serialize_run(db, run, include_items=True)
+
+
+@router.post('/books/{book_id}/depreciation-runs/{run_id}/post')
+def post_run(
+    company_id: UUID,
+    book_id: UUID,
+    run_id: UUID,
+    idempotency_key: str = Header(..., alias='Idempotency-Key'),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.depreciation.post')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
+    run, _replayed = post_depreciation_run(db, company_id, book.id, run_id, actor.user.id, idempotency_key)
+    return _serialize_run(db, run, include_items=True)
+
+
+@router.post('/books/{book_id}/depreciation-runs/{run_id}/cancel')
+def cancel_run(
+    company_id: UUID,
+    book_id: UUID,
+    run_id: UUID,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.depreciation.post')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='DepreciationRun')
+    run = cancel_depreciation_run(db, company_id, book.id, run_id, actor.user.id)
+    return _serialize_run(db, run)
+
+
+@router.post('/books/{book_id}/depreciation-entries/{entry_id}/reverse', status_code=status.HTTP_201_CREATED)
+def reverse_entry(
+    company_id: UUID,
+    book_id: UUID,
+    entry_id: UUID,
+    body: ReversalBody,
+    response: Response,
+    idempotency_key: str = Header(..., alias='Idempotency-Key'),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.depreciation.reverse')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetDepreciationEntry')
+    rev, replayed = reverse_depreciation_entry(db, company_id, book.id, entry_id, actor.user.id, body.reason, idempotency_key)
+    if replayed:
+        response.status_code = status.HTTP_200_OK
+    return {
+        'id': str(rev.id),
+        'asset_id': str(rev.asset_id),
+        'period': rev.period,
+        'entry_type': rev.entry_type,
+        'ledger_sequence': rev.ledger_sequence,
+        'depreciation_amount': str(rev.depreciation_amount),
+        'reverses_entry_id': str(rev.reverses_entry_id),
+        'reversal_reason': rev.reversal_reason,
+    }
+
+
+@router.post('/books/{book_id}/assets/{asset_id}/hfs-suspend')
+def hfs_suspend_asset(
+    company_id: UUID,
+    book_id: UUID,
+    asset_id: UUID,
+    body: HfsSuspendBody,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.asset.hfs_suspend')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
+    return suspend_asset_hfs(db, company_id, book.id, asset_id, body.hfs_classification_date, body.reason, actor.user.id)
+
+
+@router.post('/books/{book_id}/periods/{period_id}/hard-lock/request', response_model=AccountingPeriodRead)
+def period_hard_lock_request(
+    company_id: UUID,
+    book_id: UUID,
+    period_id: UUID,
+    body: HardLockRequestBody,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.period.hard_lock')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
+    return request_period_hard_lock(db, company_id, book.id, period_id, actor.user.id, body.reason, body.audit_issue_reference)
+
+
+@router.post('/books/{book_id}/periods/{period_id}/hard-lock/approve', response_model=AccountingPeriodRead)
+def period_hard_lock_approve(
+    company_id: UUID,
+    book_id: UUID,
+    period_id: UUID,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.period.hard_lock')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AccountingPeriod')
+    return approve_period_hard_lock(db, company_id, book.id, period_id, actor.user.id)
+
+
+@router.post('/books/{book_id}/legal-recasts/request', status_code=status.HTTP_201_CREATED)
+def legal_recast_request(
+    company_id: UUID,
+    book_id: UUID,
+    body: LegalRecastRequestBody,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.legal_recast.request')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='LegalReopeningAuthorization')
+    auth = request_legal_recast(
+        db,
+        company_id,
+        book.id,
+        actor.user.id,
+        statutory_section=body.statutory_section,
+        tribunal_or_court_name=body.tribunal_or_court_name,
+        order_reference_number=body.order_reference_number,
+        order_date=body.order_date,
+        board_resolution_reference=body.board_resolution_reference,
+        statutory_auditor_acknowledgement_ref=body.statutory_auditor_acknowledgement_ref,
+        lookback_fy_count=body.lookback_fy_count,
+        items=[i.model_dump() for i in body.items],
+    )
+    return {'id': str(auth.id), 'status': auth.status, 'order_reference_number': auth.order_reference_number}
+
+
+@router.post('/books/{book_id}/legal-recasts/{authorization_id}/approve')
+def legal_recast_approve(
+    company_id: UUID,
+    book_id: UUID,
+    authorization_id: UUID,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.legal_recast.approve')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='LegalReopeningAuthorization')
+    auth = approve_legal_recast(db, company_id, book.id, authorization_id, actor.user.id)
+    return {'id': str(auth.id), 'status': auth.status, 'expires_at': auth.expires_at.isoformat() if auth.expires_at else None}
+
+
+@router.post('/books/{book_id}/legal-recasts/{authorization_id}/execute')
+def legal_recast_execute(
+    company_id: UUID,
+    book_id: UUID,
+    authorization_id: UUID,
+    idempotency_key: str = Header(..., alias='Idempotency-Key'),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.legal_recast.approve')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='LegalReopeningAuthorization')
+    auth, _replayed = execute_legal_recast(db, company_id, book.id, authorization_id, actor.user.id, idempotency_key)
+    return {'id': str(auth.id), 'status': auth.status, 'consumed_at': auth.consumed_at.isoformat() if auth.consumed_at else None}
+
+
+@router.post('/books/{book_id}/assets/{asset_id}/basis-correction/request', status_code=status.HTTP_201_CREATED)
+def basis_correction_request(
+    company_id: UUID,
+    book_id: UUID,
+    asset_id: UUID,
+    body: BasisCorrectionRequestBody,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.profile.manage')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancialBasisCorrectionApproval')
+    target_fields = {k: v for k, v in body.model_dump().items() if k != 'correction_reason' and v is not None}
+    appr = request_basis_correction(
+        db, company_id, book.id, asset_id, actor.user.id, correction_reason=body.correction_reason, target_fields=target_fields
+    )
+    return {'id': str(appr.id), 'status': appr.status}
+
+
+@router.post('/books/{book_id}/assets/{asset_id}/basis-correction/{approval_id}/approve')
+def basis_correction_approve(
+    company_id: UUID,
+    book_id: UUID,
+    asset_id: UUID,
+    approval_id: UUID,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.book.manage')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancialBasisCorrectionApproval')
+    appr = approve_basis_correction(db, company_id, book.id, asset_id, approval_id, actor.user.id)
+    return {'id': str(appr.id), 'status': appr.status, 'expires_at': appr.expires_at.isoformat() if appr.expires_at else None}
+
+
+@router.post('/books/{book_id}/assets/{asset_id}/basis-correction/{approval_id}/execute')
+def basis_correction_execute(
+    company_id: UUID,
+    book_id: UUID,
+    asset_id: UUID,
+    approval_id: UUID,
+    idempotency_key: str = Header(..., alias='Idempotency-Key'),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.profile.manage')),
+):
+    get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancialBasisCorrectionApproval')
+    fin, _replayed = execute_basis_correction(db, company_id, book.id, asset_id, approval_id, actor.user.id, idempotency_key)
+    return {
+        'id': str(fin.id),
+        'capitalised_cost': str(fin.capitalised_cost),
+        'residual_value': str(fin.residual_value),
+        'useful_life_months': fin.useful_life_months,
+        'depreciation_method': fin.depreciation_method,
+        'current_book_value': str(fin.current_book_value),
+    }
+
+
+@router.patch('/books/{book_id}/assets/{asset_id}/financial/wdv-rate')
+def revise_wdv_rate_prospective(
+    company_id: UUID,
+    book_id: UUID,
+    asset_id: UUID,
+    body: WdvRateRevisionBody,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.profile.manage')),
+):
+    """AD-16: Prospective wdv_annual_rate revision with change_reason, estimate_revision tag & coherence check."""
+    company = get_company(db, company_id, active=True)
+    book = resolve_company_book(db, company_id, book_id, require_active=True)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
+    fin = db.scalar(
+        select(AssetFinancial).where(
+            AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
+            AssetFinancial.asset_id == asset_id,
+        )
+    )
+    if fin is None:
+        raise HTTPException(status_code=404, detail='Asset financial profile not found')
+    if fin.depreciation_method != 'wdv':
+        raise HTTPException(status_code=422, detail='Prospective WDV rate revision applies only to wdv assets')
+    if fin.financial_status == 'disposed':
+        raise HTTPException(status_code=409, detail='Cannot revise WDV rate on a disposed asset')
+    clean_reason = body.change_reason.strip()
+    if not clean_reason:
+        raise HTTPException(status_code=422, detail='Non-blank change_reason is required')
+
+    old_rate = fin.wdv_annual_rate
+    fin.wdv_annual_rate = body.wdv_annual_rate
+    if body.useful_life_months is not None:
+        fin.useful_life_months = body.useful_life_months
+    if body.residual_value is not None:
+        if body.residual_value > fin.current_book_value:
+            raise HTTPException(status_code=422, detail='residual_value cannot exceed current_book_value')
+        fin.residual_value = body.residual_value
+
+    coherence = check_wdv_rate_coherence(
+        configured_rate_pct=fin.wdv_annual_rate,
+        opening_basis=fin.current_book_value,
+        residual_value=fin.residual_value,
+        remaining_useful_life_months=fin.useful_life_months,
+        warning_threshold_pp=company.wdv_rate_divergence_warning_pp,
+    )
+    record_security_event(
+        db,
+        action='wdv_rate_prospectively_revised',
+        entity_type='AssetFinancial',
+        entity_id=str(fin.id),
+        actor_id=actor.user.id,
+        company_id=company_id,
+        changes={
+            'book_id': str(book.id),
+            'asset_id': str(asset_id),
+            'classification': 'estimate_revision',
+            'change_reason': clean_reason,
+            'old_wdv_annual_rate': str(old_rate) if old_rate is not None else None,
+            'new_wdv_annual_rate': str(fin.wdv_annual_rate),
+            'coherence': coherence,
+        },
+    )
+    db.commit()
+    db.refresh(fin)
+    return {
+        'asset_financial_id': str(fin.id),
+        'wdv_annual_rate': str(fin.wdv_annual_rate),
+        'useful_life_months': fin.useful_life_months,
+        'residual_value': str(fin.residual_value),
+        'classification': 'estimate_revision',
+        'coherence': coherence,
+    }

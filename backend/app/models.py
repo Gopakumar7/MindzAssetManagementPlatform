@@ -134,6 +134,14 @@ class Company(Base):
         String(16), nullable=False, default='full_month', server_default='full_month'
     )
     require_disposal_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
+    require_depreciation_run_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default='true')
+    wdv_rate_divergence_warning_pp: Mapped[Decimal] = mapped_column(
+        Numeric(5, 2), nullable=False, default=Decimal('2.00'), server_default='2.00'
+    )
+    wdv_terminal_review_multiplier: Mapped[Decimal] = mapped_column(
+        Numeric(5, 2), nullable=False, default=Decimal('2.00'), server_default='2.00'
+    )
+    full_month_disposal_materiality_threshold: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
     country_code: Mapped[str | None] = mapped_column(String(2))
     tax_jurisdiction: Mapped[str | None] = mapped_column(String(32))
     functional_currency: Mapped[str | None] = mapped_column(
@@ -1832,6 +1840,10 @@ class AssetBook(Base):
             "proration_mode IN ('full_month', 'pro_rata_daily')",
             name='ck_asset_books_proration_mode',
         ),
+        CheckConstraint(
+            "disposal_day_convention IN ('inclusive', 'exclusive')",
+            name='ck_asset_books_disposal_day_convention',
+        ),
         CheckConstraint("status IN ('active', 'inactive')", name='ck_asset_books_status'),
         CheckConstraint('effective_to IS NULL OR effective_to >= effective_from', name='ck_asset_books_effective_dates'),
         CheckConstraint("NOT is_primary OR status = 'active'", name='ck_asset_books_primary_active'),
@@ -1849,6 +1861,9 @@ class AssetBook(Base):
     )
     fiscal_year_start_month: Mapped[int] = mapped_column(Integer, nullable=False)
     proration_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    disposal_day_convention: Mapped[str] = mapped_column(
+        String(16), nullable=False, default='inclusive', server_default='inclusive'
+    )
     localization_pack_code: Mapped[str | None] = mapped_column(
         String(32), ForeignKey('localization_packs.code', ondelete='RESTRICT', name='fk_asset_books_localization_pack')
     )
@@ -1864,6 +1879,7 @@ class AssetFinancial(Base):
     __tablename__ = 'asset_financials'
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_asset_financials_company_id_id'),
+        UniqueConstraint('company_id', 'book_id', 'id', name='uq_asset_financials_company_book_id'),
         UniqueConstraint('company_id', 'book_id', 'asset_id', name='uq_asset_financials_company_book_asset'),
         CheckConstraint('capitalised_cost >= 0', name='ck_asset_financials_capitalised_cost'),
         CheckConstraint('residual_value >= 0', name='ck_asset_financials_residual_value'),
@@ -1885,8 +1901,13 @@ class AssetFinancial(Base):
             name='ck_asset_financials_status',
         ),
         CheckConstraint(
-            "depreciation_method IN ('straight_line')",
+            "depreciation_method IN ('straight_line', 'wdv')",
             name='ck_asset_financials_method',
+        ),
+        CheckConstraint(
+            "(depreciation_method = 'straight_line' AND wdv_annual_rate IS NULL) OR "
+            "(depreciation_method = 'wdv' AND wdv_annual_rate > 0 AND wdv_annual_rate <= 100)",
+            name='ck_asset_financials_wdv_rate',
         ),
         ForeignKeyConstraint(
             ['company_id', 'book_id'],
@@ -1898,6 +1919,12 @@ class AssetFinancial(Base):
             ['company_id', 'asset_id'],
             ['assets.company_id', 'assets.id'],
             ondelete='RESTRICT',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'policy_version_id'],
+            ['asset_category_financial_policies.company_id', 'asset_category_financial_policies.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_financials_policy_version',
         ),
         Index('ix_asset_financials_company_status', 'company_id', 'financial_status'),
         Index('ix_asset_financials_company_book_asset', 'company_id', 'book_id', 'asset_id'),
@@ -1920,6 +1947,15 @@ class AssetFinancial(Base):
     useful_life_months: Mapped[int] = mapped_column(Integer, nullable=False)
     residual_value: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal('0.00'))
     depreciation_start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    available_for_use_date: Mapped[date | None] = mapped_column(Date)
+    commissioning_reference: Mapped[str | None] = mapped_column(String(128))
+    wdv_annual_rate: Mapped[Decimal | None] = mapped_column(Numeric(7, 4))
+    policy_version_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    hfs_depreciation_suspended: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
+    hfs_classification_date: Mapped[date | None] = mapped_column(Date)
+    hfs_suspended_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    hfs_suspended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    hfs_reason: Mapped[str | None] = mapped_column(Text)
     accumulated_depreciation: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal('0.00'))
     current_book_value: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     financial_status: Mapped[str] = mapped_column(String(32), nullable=False, default='active')
@@ -1931,8 +1967,31 @@ class AssetDepreciationEntry(Base):
     __tablename__ = 'asset_depreciation_entries'
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_asset_deprec_entries_company_id_id'),
-        UniqueConstraint('company_id', 'book_id', 'asset_id', 'period', name='uq_asset_deprec_entries_company_book_asset_period'),
-        CheckConstraint('depreciation_amount >= 0', name='ck_asset_deprec_entries_amount'),
+        UniqueConstraint('company_id', 'book_id', 'id', name='uq_asset_deprec_entries_company_book_id'),
+        UniqueConstraint(
+            'company_id', 'book_id', 'asset_id', 'ledger_sequence',
+            name='uq_asset_deprec_entries_company_book_asset_seq',
+        ),
+        CheckConstraint(
+            "(entry_type = 'normal' AND depreciation_amount >= 0) OR "
+            "(entry_type = 'catch_up' AND depreciation_amount > 0) OR "
+            "(entry_type = 'reversal' AND depreciation_amount < 0) OR "
+            "(entry_type = 'legal_recast' AND depreciation_amount != 0)",
+            name='ck_asset_deprec_entries_amount',
+        ),
+        CheckConstraint("entry_type IN ('normal', 'reversal', 'catch_up', 'legal_recast')", name='ck_asset_deprec_entries_entry_type'),
+        CheckConstraint('ledger_sequence > 0', name='ck_asset_deprec_entries_ledger_seq'),
+        CheckConstraint(
+            "(entry_type = 'catch_up' AND attributed_from_date IS NOT NULL AND attributed_to_date IS NOT NULL AND attributed_from_date <= attributed_to_date) OR "
+            "(entry_type != 'catch_up' AND attributed_from_date IS NULL AND attributed_to_date IS NULL)",
+            name='ck_asset_deprec_entries_attributed_dates',
+        ),
+        CheckConstraint(
+            "(entry_type IN ('normal', 'catch_up') AND reverses_entry_id IS NULL AND legal_authorization_item_id IS NULL) OR "
+            "(entry_type = 'reversal' AND reverses_entry_id IS NOT NULL AND legal_authorization_item_id IS NULL AND reversal_reason IS NOT NULL AND LENGTH(TRIM(reversal_reason)) > 0) OR "
+            "(entry_type = 'legal_recast' AND reverses_entry_id IS NULL AND legal_authorization_item_id IS NOT NULL)",
+            name='ck_asset_deprec_entries_reversal_integrity',
+        ),
         CheckConstraint('accumulated_depreciation_after >= 0', name='ck_asset_deprec_entries_accum'),
         CheckConstraint('book_value_after >= 0', name='ck_asset_deprec_entries_book_value'),
         ForeignKeyConstraint(
@@ -1952,6 +2011,37 @@ class AssetDepreciationEntry(Base):
             ondelete='RESTRICT',
             name='fk_asset_deprec_entries_company_book_asset',
         ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'accounting_period_id'],
+            ['accounting_periods.company_id', 'accounting_periods.book_id', 'accounting_periods.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_deprec_entries_period',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'run_id'],
+            ['depreciation_runs.company_id', 'depreciation_runs.book_id', 'depreciation_runs.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_deprec_entries_run',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'reverses_entry_id'],
+            ['asset_depreciation_entries.company_id', 'asset_depreciation_entries.book_id', 'asset_depreciation_entries.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_deprec_entries_reverses',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'legal_authorization_item_id'],
+            ['legal_reopening_authorization_items.company_id', 'legal_reopening_authorization_items.book_id', 'legal_reopening_authorization_items.id'],
+            ondelete='RESTRICT',
+            name='fk_asset_deprec_entries_legal_item',
+        ),
+        Index(
+            'uq_asset_deprec_entries_single_reversal',
+            'reverses_entry_id',
+            unique=True,
+            postgresql_where=text('reverses_entry_id IS NOT NULL'),
+            sqlite_where=text('reverses_entry_id IS NOT NULL'),
+        ),
         Index('ix_asset_deprec_entries_company_book_period', 'company_id', 'book_id', 'period'),
         Index('ix_asset_deprec_entries_book_asset_period', 'company_id', 'book_id', 'asset_id', 'period'),
     )
@@ -1960,13 +2050,23 @@ class AssetDepreciationEntry(Base):
     company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
     book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
-    period: Mapped[str] = mapped_column(String(7), nullable=False)  # 'YYYY-MM'
+    accounting_period_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    run_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    ledger_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default='1')
+    entry_type: Mapped[str] = mapped_column(String(16), nullable=False, default='normal', server_default='normal')
+    period: Mapped[str] = mapped_column(String(16), nullable=False)  # 'YYYY-MM' or stub/custom period code
     period_start_date: Mapped[date] = mapped_column(Date, nullable=False)
     period_end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    attributed_from_date: Mapped[date | None] = mapped_column(Date)
+    attributed_to_date: Mapped[date | None] = mapped_column(Date)
     depreciation_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     accumulated_depreciation_after: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     book_value_after: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     method: Mapped[str] = mapped_column(String(32), nullable=False, default='straight_line')
+    reverses_entry_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    reversal_reason: Mapped[str | None] = mapped_column(Text)
+    legal_authorization_item_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    calculation_snapshot: Mapped[dict | None] = mapped_column(JSON)
     posted_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
     posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     notes: Mapped[str | None] = mapped_column(Text)
@@ -2054,10 +2154,15 @@ class AccountingPeriod(Base):
     __tablename__ = 'accounting_periods'
     __table_args__ = (
         UniqueConstraint('company_id', 'id', name='uq_accounting_periods_company_id_id'),
+        UniqueConstraint('company_id', 'book_id', 'id', name='uq_accounting_periods_company_book_id'),
         UniqueConstraint('company_id', 'book_id', 'period', name='uq_accounting_periods_company_book_period'),
         CheckConstraint('start_date <= end_date', name='ck_accounting_periods_date_range'),
-        CheckConstraint("status IN ('open', 'closed')", name='ck_accounting_periods_status'),
+        CheckConstraint("status IN ('open', 'closed', 'hard_locked')", name='ck_accounting_periods_status'),
         CheckConstraint("period_type IN ('monthly', 'stub', 'custom')", name='ck_accounting_periods_type'),
+        CheckConstraint(
+            'hard_lock_approved_by_id IS NULL OR hard_lock_approved_by_id != hard_lock_requested_by_id',
+            name='ck_accounting_periods_hard_lock_sod',
+        ),
         ForeignKeyConstraint(
             ['company_id', 'book_id'],
             ['asset_books.company_id', 'asset_books.id'],
@@ -2083,6 +2188,11 @@ class AccountingPeriod(Base):
     reopened_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
     reopened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reopen_reason: Mapped[str | None] = mapped_column(Text)
+    hard_lock_requested_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    hard_lock_approved_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    hard_locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    hard_lock_reason: Mapped[str | None] = mapped_column(Text)
+    audit_issue_reference: Mapped[str | None] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
@@ -2174,6 +2284,344 @@ class AssetCategoryFinancialPolicy(Base):
     change_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class DepreciationRun(Base):
+    __tablename__ = 'depreciation_runs'
+    __table_args__ = (
+        UniqueConstraint('company_id', 'book_id', 'id', name='uq_depreciation_runs_company_book_id'),
+        UniqueConstraint('company_id', 'book_id', 'run_number', name='uq_depreciation_runs_company_book_run_number'),
+        CheckConstraint(
+            "status IN ('draft', 'validated', 'approved', 'posted', 'failed', 'cancelled')",
+            name='ck_depreciation_runs_status',
+        ),
+        CheckConstraint(
+            'approved_by_id IS NULL OR approved_by_id != created_by_id',
+            name='ck_depreciation_runs_sod',
+        ),
+        CheckConstraint(
+            "status != 'approved' OR (approved_by_id IS NOT NULL AND approved_at IS NOT NULL)",
+            name='ck_depreciation_runs_approved_fields',
+        ),
+        CheckConstraint(
+            "status != 'posted' OR (posted_by_id IS NOT NULL AND posted_at IS NOT NULL)",
+            name='ck_depreciation_runs_posted_fields',
+        ),
+        CheckConstraint(
+            'total_assets_evaluated >= 0 AND eligible_count >= 0 AND posted_count >= 0 AND '
+            'skipped_count >= 0 AND error_count >= 0 AND total_depreciation_amount >= 0',
+            name='ck_depreciation_runs_non_negative',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id'],
+            ['asset_books.company_id', 'asset_books.id'],
+            ondelete='RESTRICT',
+            name='fk_depreciation_runs_company_book',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'accounting_period_id'],
+            ['accounting_periods.company_id', 'accounting_periods.book_id', 'accounting_periods.id'],
+            ondelete='RESTRICT',
+            name='fk_depreciation_runs_period',
+        ),
+        Index('ix_depreciation_runs_company_book_period_status', 'company_id', 'book_id', 'period', 'status'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    accounting_period_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    period: Mapped[str] = mapped_column(String(16), nullable=False)
+    run_number: Mapped[str] = mapped_column(String(40), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default='draft', server_default='draft')
+    site_scope_ids: Mapped[list | None] = mapped_column(JSON)
+    currency: Mapped[str] = mapped_column(
+        String(3), ForeignKey('currency_registry.code', ondelete='RESTRICT', name='fk_depreciation_runs_currency'), nullable=False
+    )
+    total_assets_evaluated: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    eligible_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    posted_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    error_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    total_depreciation_amount: Mapped[Decimal] = mapped_column(
+        Numeric(18, 4), nullable=False, default=Decimal('0.00'), server_default='0'
+    )
+    created_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
+    approved_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    posted_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    exception_acknowledged_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    exception_acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    exception_acknowledgement_reason: Mapped[str | None] = mapped_column(Text)
+    failure_reason: Mapped[str | None] = mapped_column(Text)
+    notes: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class DepreciationRunItem(Base):
+    __tablename__ = 'depreciation_run_items'
+    __table_args__ = (
+        UniqueConstraint('run_id', 'asset_id', name='uq_depreciation_run_items_run_asset'),
+        CheckConstraint("status IN ('eligible', 'posted', 'skipped', 'error')", name='ck_depreciation_run_items_status'),
+        CheckConstraint('depreciation_amount >= 0', name='ck_depreciation_run_items_amount'),
+        CheckConstraint('catch_up_amount >= 0', name='ck_depreciation_run_items_catch_up_amount'),
+        CheckConstraint(
+            'closing_book_value = opening_book_value - depreciation_amount - catch_up_amount',
+            name='ck_depreciation_run_items_closing_eq',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'run_id'],
+            ['depreciation_runs.company_id', 'depreciation_runs.book_id', 'depreciation_runs.id'],
+            ondelete='RESTRICT',
+            name='fk_depreciation_run_items_run',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'asset_id'],
+            ['assets.company_id', 'assets.id'],
+            ondelete='RESTRICT',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'asset_financial_id'],
+            ['asset_financials.company_id', 'asset_financials.book_id', 'asset_financials.id'],
+            ondelete='RESTRICT',
+            name='fk_depreciation_run_items_financial',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'posted_entry_id'],
+            ['asset_depreciation_entries.company_id', 'asset_depreciation_entries.book_id', 'asset_depreciation_entries.id'],
+            ondelete='RESTRICT',
+            name='fk_depreciation_run_items_posted_entry',
+            use_alter=True,
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'catch_up_entry_id'],
+            ['asset_depreciation_entries.company_id', 'asset_depreciation_entries.book_id', 'asset_depreciation_entries.id'],
+            ondelete='RESTRICT',
+            name='fk_depreciation_run_items_catch_up_entry',
+            use_alter=True,
+        ),
+        Index('ix_depreciation_run_items_company_book_run_status', 'company_id', 'book_id', 'run_id', 'status'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    run_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    asset_financial_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    skip_or_error_reason: Mapped[str | None] = mapped_column(String(120))
+    depreciation_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    opening_book_value: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    depreciation_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    catch_up_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal('0.00'), server_default='0')
+    accumulated_depreciation_after: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    closing_book_value: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    active_days: Mapped[int | None] = mapped_column(Integer)
+    denominator_days: Mapped[int | None] = mapped_column(Integer)
+    terminal_true_up_review_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
+    calculation_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False)
+    posted_entry_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    catch_up_entry_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class FinanceIdempotencyKey(Base):
+    __tablename__ = 'finance_idempotency_keys'
+    __table_args__ = (
+        UniqueConstraint(
+            'company_id', 'book_id', 'operation', 'idempotency_key',
+            name='uq_finance_idempotency_keys_scope_op_key',
+        ),
+        CheckConstraint(
+            "operation IN ('run.create', 'run.post', 'entry.reverse', 'legal_recast.execute', 'basis_correction.execute')",
+            name='ck_finance_idempotency_keys_operation',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id'],
+            ['asset_books.company_id', 'asset_books.id'],
+            ondelete='RESTRICT',
+            name='fk_finance_idempotency_keys_company_book',
+        ),
+        Index('ix_finance_idempotency_keys_company_book_created', 'company_id', 'book_id', 'created_at'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    operation: Mapped[str] = mapped_column(String(32), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    resource_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    response_status: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class LegalReopeningAuthorization(Base):
+    __tablename__ = 'legal_reopening_authorizations'
+    __table_args__ = (
+        UniqueConstraint('company_id', 'book_id', 'id', name='uq_legal_reopening_auth_company_book_id'),
+        CheckConstraint(
+            "statutory_section IN ('companies_act_sec_130', 'companies_act_sec_131')",
+            name='ck_legal_reopening_auth_section',
+        ),
+        CheckConstraint(
+            "(statutory_section = 'companies_act_sec_130' AND lookback_fy_count >= 1 AND lookback_fy_count <= 8) OR "
+            "(statutory_section = 'companies_act_sec_131' AND lookback_fy_count >= 1 AND lookback_fy_count <= 3)",
+            name='ck_legal_reopening_auth_lookback',
+        ),
+        CheckConstraint(
+            "status IN ('pending_approval', 'approved', 'executed', 'expired', 'revoked')",
+            name='ck_legal_reopening_auth_status',
+        ),
+        CheckConstraint(
+            "status != 'approved' OR expires_at IS NOT NULL",
+            name='ck_legal_reopening_auth_expires',
+        ),
+        CheckConstraint(
+            'approved_by_id IS NULL OR approved_by_id != requested_by_id',
+            name='ck_legal_reopening_auth_sod',
+        ),
+        CheckConstraint(
+            "(status = 'executed' AND consumed_at IS NOT NULL) OR (status != 'executed' AND consumed_at IS NULL)",
+            name='ck_legal_reopening_auth_consumed',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id'],
+            ['asset_books.company_id', 'asset_books.id'],
+            ondelete='RESTRICT',
+            name='fk_legal_reopening_auth_company_book',
+        ),
+        Index('ix_legal_reopening_auth_company_book_status', 'company_id', 'book_id', 'status'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    statutory_section: Mapped[str] = mapped_column(String(32), nullable=False)
+    tribunal_or_court_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    order_reference_number: Mapped[str] = mapped_column(String(128), nullable=False)
+    order_date: Mapped[date] = mapped_column(Date, nullable=False)
+    board_resolution_reference: Mapped[str] = mapped_column(String(128), nullable=False)
+    statutory_auditor_acknowledgement_ref: Mapped[str] = mapped_column(String(128), nullable=False)
+    lookback_fy_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    requested_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    approved_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default='pending_approval', server_default='pending_approval')
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LegalReopeningAuthorizationItem(Base):
+    __tablename__ = 'legal_reopening_authorization_items'
+    __table_args__ = (
+        UniqueConstraint('company_id', 'book_id', 'id', name='uq_legal_reopening_items_company_book_id'),
+        UniqueConstraint(
+            'authorization_id', 'asset_id', 'accounting_period_id',
+            name='uq_legal_reopening_items_auth_asset_period',
+        ),
+        CheckConstraint('delta_amount != 0', name='ck_legal_reopening_items_delta_nonzero'),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'authorization_id'],
+            ['legal_reopening_authorizations.company_id', 'legal_reopening_authorizations.book_id', 'legal_reopening_authorizations.id'],
+            ondelete='RESTRICT',
+            name='fk_legal_reopening_items_auth',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'asset_id'],
+            ['assets.company_id', 'assets.id'],
+            ondelete='RESTRICT',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'accounting_period_id'],
+            ['accounting_periods.company_id', 'accounting_periods.book_id', 'accounting_periods.id'],
+            ondelete='RESTRICT',
+            name='fk_legal_reopening_items_period',
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    authorization_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    accounting_period_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    delta_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AssetFinancialBasisCorrectionApproval(Base):
+    __tablename__ = 'asset_financial_basis_correction_approvals'
+    __table_args__ = (
+        UniqueConstraint('company_id', 'book_id', 'id', name='uq_basis_corr_approvals_company_book_id'),
+        CheckConstraint(
+            "status IN ('pending_approval', 'approved', 'consumed', 'rejected', 'expired', 'invalidated')",
+            name='ck_basis_corr_approvals_status',
+        ),
+        CheckConstraint(
+            'LENGTH(TRIM(correction_reason)) > 0',
+            name='ck_basis_corr_approvals_reason_nonblank',
+        ),
+        CheckConstraint(
+            "status != 'approved' OR expires_at IS NOT NULL",
+            name='ck_basis_corr_approvals_expires',
+        ),
+        CheckConstraint(
+            'approved_by_id IS NULL OR approved_by_id != requested_by_id',
+            name='ck_basis_corr_approvals_sod',
+        ),
+        CheckConstraint(
+            "(status = 'consumed' AND consumed_at IS NOT NULL) OR (status != 'consumed' AND consumed_at IS NULL)",
+            name='ck_basis_corr_approvals_consumed',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id'],
+            ['asset_books.company_id', 'asset_books.id'],
+            ondelete='RESTRICT',
+            name='fk_basis_corr_approvals_company_book',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'asset_id'],
+            ['assets.company_id', 'assets.id'],
+            ondelete='RESTRICT',
+        ),
+        ForeignKeyConstraint(
+            ['company_id', 'book_id', 'asset_financial_id'],
+            ['asset_financials.company_id', 'asset_financials.book_id', 'asset_financials.id'],
+            ondelete='RESTRICT',
+            name='fk_basis_corr_approvals_financial',
+        ),
+        Index('ix_basis_corr_approvals_scope_status', 'company_id', 'book_id', 'asset_financial_id', 'status'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='RESTRICT'), nullable=False)
+    book_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    asset_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    asset_financial_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    requested_by_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    approved_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='RESTRICT'))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    correction_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    target_capitalised_cost: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    target_residual_value: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    target_useful_life_months: Mapped[int] = mapped_column(Integer, nullable=False)
+    target_depreciation_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_available_for_use_date: Mapped[date | None] = mapped_column(Date)
+    target_wdv_annual_rate: Mapped[Decimal | None] = mapped_column(Numeric(7, 4))
+    target_transaction_currency: Mapped[str | None] = mapped_column(String(3))
+    target_transaction_cost: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    target_historical_fx_rate: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
+    target_fx_rate_date: Mapped[date | None] = mapped_column(Date)
+    target_fx_rate_source: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default='pending_approval', server_default='pending_approval')
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AssetAlert(Base):
