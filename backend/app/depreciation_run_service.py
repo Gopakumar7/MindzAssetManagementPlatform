@@ -165,8 +165,10 @@ def _active_entries_for_book(
     db: Session,
     company_id: UUID,
     book_id: UUID,
+    *,
+    include_legal_recast: bool = False,
 ) -> dict[UUID, list[AssetDepreciationEntry]]:
-    """Return all active (unreversed) normal/catch_up entries grouped by asset_id."""
+    """Return all active (unreversed) normal/catch_up (and optionally legal_recast) entries grouped by asset_id."""
     all_entries = list(
         db.scalars(
             select(AssetDepreciationEntry).where(
@@ -176,11 +178,22 @@ def _active_entries_for_book(
         ).all()
     )
     reversed_ids = {e.reverses_entry_id for e in all_entries if e.reverses_entry_id is not None}
+    allowed_types = ('normal', 'catch_up', 'legal_recast') if include_legal_recast else ('normal', 'catch_up')
     active_by_asset: dict[UUID, list[AssetDepreciationEntry]] = {}
     for entry in all_entries:
-        if entry.entry_type in ('normal', 'catch_up') and entry.id not in reversed_ids:
+        if entry.entry_type in allowed_types and entry.id not in reversed_ids:
             active_by_asset.setdefault(entry.asset_id, []).append(entry)
     return active_by_asset
+
+
+def _entry_active_days(entry: AssetDepreciationEntry) -> int:
+    """Derive actual attributed active_days for an entry (REV-CRIT-02)."""
+    snap = entry.calculation_snapshot or {}
+    if entry.entry_type == 'catch_up':
+        attr_list = snap.get('attributed_periods')
+        if isinstance(attr_list, list) and attr_list:
+            return sum(int(p.get('active_days', 0)) for p in attr_list)
+    return int(snap.get('active_days', 0))
 
 
 def _evaluate_run_items(
@@ -220,7 +233,7 @@ def _evaluate_run_items(
             select(AssetDisposal).where(AssetDisposal.company_id == company.id, AssetDisposal.book_id == book.id)
         ).all()
     }
-    active_by_asset = _active_entries_for_book(db, company.id, book.id)
+    active_by_asset = _active_entries_for_book(db, company.id, book.id, include_legal_recast=True)
 
     items: list[dict[str, Any]] = []
     total_regular = ZERO
@@ -326,7 +339,7 @@ def _evaluate_run_items(
             items.append(_make_non_eligible('error', f"unposted_prior_open_period:{missed_open[0].period}"))
             continue
 
-        # Compute FY-opening NBV for WDV (AD-04 Opt A) — same base across same-FY catch-up & current period
+        # Compute FY-opening NBV for WDV (AD-04 Opt A & REV-HIGH-02: includes legal_recast)
         fy_start, _ = fiscal_year_bounds(period_row.start_date, book.fiscal_year_start_month)
         prior_fy_entries = [e for e in asset_entries if e.period_end_date < fy_start]
         prior_fy_accum = sum((e.depreciation_amount for e in prior_fy_entries), ZERO)
@@ -335,9 +348,14 @@ def _evaluate_run_items(
         same_fy_entries = [e for e in asset_entries if e.period_start_date >= fy_start]
         fy_accum_so_far = sum((e.depreciation_amount for e in same_fy_entries), ZERO)
         fy_active_days_so_far = sum(
-            (int((e.calculation_snapshot or {}).get('active_days', 0)) for e in same_fy_entries),
+            (_entry_active_days(e) for e in same_fy_entries if e.entry_type in ('normal', 'catch_up')),
             0,
         )
+        fy_active_months_so_far = len([e for e in same_fy_entries if e.entry_type == 'normal'])
+        for e in same_fy_entries:
+            if e.entry_type == 'catch_up':
+                attr_list = (e.calculation_snapshot or {}).get('attributed_periods', [])
+                fy_active_months_so_far += len(attr_list) if attr_list else 1
 
         # Count distinct covered months/periods for full_month SL remaining life
         posted_months_count = len([e for e in asset_entries if e.entry_type == 'normal'])
@@ -349,11 +367,11 @@ def _evaluate_run_items(
         # Prior period charge for AD-07 day-normalized 2x check
         prior_charge: Decimal | None = None
         prior_days: int | None = None
-        if asset_entries:
-            latest_e = sorted(asset_entries, key=lambda x: (x.period_start_date, x.ledger_sequence))[-1]
+        regular_entries = [e for e in asset_entries if e.entry_type in ('normal', 'catch_up')]
+        if regular_entries:
+            latest_e = sorted(regular_entries, key=lambda x: (x.period_start_date, x.ledger_sequence))[-1]
             prior_charge = latest_e.depreciation_amount
-            snap_days = (latest_e.calculation_snapshot or {}).get('active_days')
-            prior_days = int(snap_days) if snap_days is not None else None
+            prior_days = _entry_active_days(latest_e) if (latest_e.calculation_snapshot or {}).get('active_days') is not None else None
 
         running_accum = fin.accumulated_depreciation
         catch_up_total = ZERO
@@ -397,6 +415,7 @@ def _evaluate_run_items(
                 running_accum = mp_res.accumulated_depreciation_after
                 fy_accum_so_far += mp_res.depreciation_amount
                 fy_active_days_so_far += mp_res.active_days
+                fy_active_months_so_far += 1
                 posted_months_count += 1
                 prior_charge = mp_res.depreciation_amount
                 prior_days = mp_res.active_days
@@ -437,6 +456,7 @@ def _evaluate_run_items(
             fy_opening_nbv=fy_opening_nbv,
             fy_accumulated_so_far=fy_accum_so_far,
             fy_active_days_so_far=fy_active_days_so_far,
+            fy_active_months_so_far=fy_active_months_so_far,
             posted_months_count=posted_months_count,
             prior_period_charge=prior_charge,
             prior_period_active_days=prior_days,
@@ -852,8 +872,14 @@ def post_depreciation_run(
     asset_ids = sorted({ri.asset_id for ri in eligible_items})
     if asset_ids:
         # Tier 2: assets ORDER BY id ASC FOR NO KEY UPDATE
+        asset_stmt = (
+            select(Asset)
+            .where(Asset.company_id == company_id, Asset.id.in_(asset_ids))
+            .order_by(Asset.id.asc())
+        )
         if is_pg:
-            db.scalars(select(Asset).where(Asset.company_id == company_id, Asset.id.in_(asset_ids)).order_by(Asset.id.asc()).with_for_update(key_share=True)).all()
+            asset_stmt = asset_stmt.with_for_update(key_share=True)
+        assets_by_id = {a.id: a for a in db.scalars(asset_stmt).all()}
         # Tier 3: asset_financials ORDER BY book_id, asset_id FOR UPDATE
         fin_stmt = (
             select(AssetFinancial)
@@ -867,17 +893,49 @@ def post_depreciation_run(
         if is_pg:
             fin_stmt = fin_stmt.with_for_update()
         fins_by_asset = {f.asset_id: f for f in db.scalars(fin_stmt).all()}
+        disposal_asset_ids = set(
+            db.scalars(
+                select(AssetDisposal.asset_id).where(
+                    AssetDisposal.company_id == company_id,
+                    AssetDisposal.book_id == book.id,
+                    AssetDisposal.asset_id.in_(asset_ids),
+                )
+            ).all()
+        )
     else:
+        assets_by_id = {}
         fins_by_asset = {}
+        disposal_asset_ids = set()
 
-    # Stale preview verification
+    # REV-HIGH-04: Full stale preview revalidation (reversed asset, pending disposal, residual, method/rate, NBV bounds)
     for ri in eligible_items:
+        asset = assets_by_id.get(ri.asset_id)
         fin = fins_by_asset.get(ri.asset_id)
-        if fin is None or fin.financial_status != 'active' or fin.hfs_depreciation_suspended:
+        if (
+            asset is None
+            or asset.status in ('reversed', 'disposed')
+            or fin is None
+            or fin.financial_status != 'active'
+            or fin.hfs_depreciation_suspended
+            or ri.asset_id in disposal_asset_ids
+        ):
             raise HTTPException(status_code=409, detail='RUN_PREVIEW_STALE: asset state changed since validation')
         live_opening = fin.capitalised_cost - fin.accumulated_depreciation
         if live_opening != ri.opening_book_value:
             raise HTTPException(status_code=409, detail='RUN_PREVIEW_STALE: asset financial balance changed since validation')
+        snap = ri.calculation_snapshot or {}
+        if snap.get('residual_value') is not None and Decimal(str(snap['residual_value'])) != fin.residual_value:
+            raise HTTPException(status_code=409, detail='RUN_PREVIEW_STALE: asset residual value changed since validation')
+        if snap.get('method') is not None and snap['method'] != fin.depreciation_method:
+            raise HTTPException(status_code=409, detail='RUN_PREVIEW_STALE: asset depreciation method changed since validation')
+        if snap.get('useful_life_months') is not None and int(snap['useful_life_months']) != fin.useful_life_months:
+            raise HTTPException(status_code=409, detail='RUN_PREVIEW_STALE: asset useful life changed since validation')
+        snap_wdv = Decimal(str(snap['wdv_annual_rate'])) if snap.get('wdv_annual_rate') is not None else None
+        if snap.get('method') == 'wdv' and snap_wdv != fin.wdv_annual_rate:
+            raise HTTPException(status_code=409, detail='RUN_PREVIEW_STALE: asset WDV rate changed since validation')
+        projected_closing = live_opening - ri.catch_up_amount - ri.depreciation_amount
+        if projected_closing < fin.residual_value:
+            raise HTTPException(status_code=409, detail='RUN_PREVIEW_STALE: projected closing NBV breaches residual value')
 
     # Set-based O(1) pre-fetch of MAX(ledger_sequence) per asset under Tier 3 lock (eliminates N+1)
     max_seq_by_asset: dict[UUID, int] = {}
@@ -915,6 +973,17 @@ def post_depreciation_run(
             running_accum = running_accum + ri.catch_up_amount
             attr_from_s = snap.get('attributed_from_date')
             attr_to_s = snap.get('attributed_to_date')
+            attr_periods = snap.get('attributed_periods') or []
+            catch_up_active_days = sum(int(p.get('active_days', 0)) for p in attr_periods)
+            # REV-CRIT-02: Dedicated catch_up snapshot with actual attributed active_days
+            catch_up_snap = {
+                **snap,
+                'entry_type': 'catch_up',
+                'active_days': catch_up_active_days,
+                'depreciation_amount': str(ri.catch_up_amount),
+                'accumulated_depreciation_after': str(running_accum),
+                'closing_book_value': str(fin.capitalised_cost - running_accum),
+            }
             cu_id = uuid4()
             new_entries.append(
                 AssetDepreciationEntry(
@@ -935,7 +1004,7 @@ def post_depreciation_run(
                     accumulated_depreciation_after=running_accum,
                     book_value_after=fin.capitalised_cost - running_accum,
                     method=ri.depreciation_method,
-                    calculation_snapshot=snap,
+                    calculation_snapshot=catch_up_snap,
                     posted_by_id=actor_id,
                     notes=f'Catch-up via {run.run_number}',
                 )
@@ -947,6 +1016,11 @@ def post_depreciation_run(
             next_seq += 1
             running_accum = running_accum + ri.depreciation_amount
             norm_id = uuid4()
+            normal_snap = {
+                k: v
+                for k, v in snap.items()
+                if k not in ('attributed_periods', 'catch_up_amount', 'attributed_from_date', 'attributed_to_date')
+            }
             new_entries.append(
                 AssetDepreciationEntry(
                     id=norm_id,
@@ -964,7 +1038,7 @@ def post_depreciation_run(
                     accumulated_depreciation_after=running_accum,
                     book_value_after=fin.capitalised_cost - running_accum,
                     method=ri.depreciation_method,
-                    calculation_snapshot=snap,
+                    calculation_snapshot=normal_snap,
                     posted_by_id=actor_id,
                     notes=f'Posted via {run.run_number}',
                 )
@@ -1209,23 +1283,32 @@ def suspend_asset_hfs(
         raise HTTPException(status_code=422, detail='Non-blank HFS reason / disposal-plan reference is required')
 
     book = resolve_company_book(db, company_id, book_id, require_active=True)
-    # Locate accounting period covering hfs_classification_date
-    period_row = db.scalar(
-        select(AccountingPeriod).where(
-            AccountingPeriod.company_id == company_id,
-            AccountingPeriod.book_id == book.id,
-            AccountingPeriod.start_date <= hfs_classification_date,
-            AccountingPeriod.end_date >= hfs_classification_date,
-        )
+    is_pg = db.bind is not None and db.bind.dialect.name == 'postgresql'
+    # Tier 1: AccountingPeriod FOR SHARE (REV-MED-02)
+    period_stmt = select(AccountingPeriod).where(
+        AccountingPeriod.company_id == company_id,
+        AccountingPeriod.book_id == book.id,
+        AccountingPeriod.start_date <= hfs_classification_date,
+        AccountingPeriod.end_date >= hfs_classification_date,
     )
+    if is_pg:
+        period_stmt = period_stmt.with_for_update(read=True)
+    period_row = db.scalar(period_stmt)
     if period_row is None:
         raise HTTPException(status_code=409, detail='No accounting period covers hfs_classification_date')
     if period_row.status != 'open':
         raise HTTPException(status_code=409, detail=f"Cannot backdate HFS into '{period_row.status}' period {period_row.period}")
 
-    is_pg = db.bind is not None and db.bind.dialect.name == 'postgresql'
+    # Tier 2: Asset FOR NO KEY UPDATE
+    asset_stmt = select(Asset).where(Asset.company_id == company_id, Asset.id == asset_id)
     if is_pg:
-        db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == asset_id).with_for_update(key_share=True))
+        asset_stmt = asset_stmt.with_for_update(key_share=True)
+    asset = db.scalar(asset_stmt)
+    if asset is None:
+        raise HTTPException(status_code=404, detail='Asset not found')
+    if asset.status in ('reversed', 'disposed'):
+        raise HTTPException(status_code=409, detail=f'Cannot suspend HFS on a {asset.status} asset')
+
     fin_stmt = select(AssetFinancial).where(
         AssetFinancial.company_id == company_id,
         AssetFinancial.book_id == book.id,
@@ -1241,15 +1324,57 @@ def suspend_asset_hfs(
     if fin.hfs_depreciation_suspended:
         return {'asset_financial_id': str(fin.id), 'hfs_depreciation_suspended': True, 'partial_entry_id': None}
 
+    has_disposal = db.scalar(
+        select(AssetDisposal.id).where(
+            AssetDisposal.company_id == company_id,
+            AssetDisposal.book_id == book.id,
+            AssetDisposal.asset_id == asset_id,
+        )
+    )
+    if has_disposal is not None:
+        raise HTTPException(status_code=409, detail='Cannot suspend HFS on an asset with an existing or pending disposal')
+
     afu_date = fin.available_for_use_date or fin.depreciation_start_date
     if hfs_classification_date < afu_date:
         raise HTTPException(status_code=409, detail='hfs_classification_date cannot precede available_for_use_date')
 
-    # Check if already posted in target period
-    active_by_asset = _active_entries_for_book(db, company_id, book.id)
+    # Check if already posted in target period or if prior periods are unposted (AD-12 / REV-MED-02)
+    active_by_asset = _active_entries_for_book(db, company_id, book.id, include_legal_recast=True)
     asset_entries = active_by_asset.get(asset_id, [])
     if any(e.period == period_row.period and e.entry_type == 'normal' for e in asset_entries):
         raise HTTPException(status_code=409, detail=f'Period {period_row.period} already has posted depreciation for this asset')
+
+    earlier_periods = list(
+        db.scalars(
+            select(AccountingPeriod)
+            .where(
+                AccountingPeriod.company_id == company_id,
+                AccountingPeriod.book_id == book.id,
+                AccountingPeriod.end_date < period_row.start_date,
+                AccountingPeriod.end_date >= afu_date,
+            )
+            .order_by(AccountingPeriod.start_date.asc())
+        ).all()
+    )
+    covered_periods = {e.period for e in asset_entries if e.entry_type == 'normal'}
+    catch_up_ranges = [
+        (e.attributed_from_date, e.attributed_to_date)
+        for e in asset_entries
+        if e.entry_type == 'catch_up' and e.attributed_from_date and e.attributed_to_date
+    ]
+    for ep in earlier_periods:
+        if ep.status != 'open':
+            continue
+        is_cov = ep.period in covered_periods or any(
+            (c_from <= ep.start_date and c_to >= ep.end_date)
+            or (ep.start_date <= c_from <= ep.end_date and c_to >= ep.end_date)
+            for c_from, c_to in catch_up_ranges
+        )
+        if not is_cov:
+            raise HTTPException(
+                status_code=409,
+                detail=f'Cannot suspend HFS in {period_row.period}: prior open period {ep.period} has unposted depreciation (AD-12)',
+            )
 
     partial_entry_id: UUID | None = None
     partial_amount = ZERO
@@ -1303,6 +1428,8 @@ def suspend_asset_hfs(
             partial_entry_id = entry.id
             fin.accumulated_depreciation = res.accumulated_depreciation_after
             fin.current_book_value = res.closing_book_value
+            if fin.current_book_value <= fin.residual_value:
+                fin.financial_status = 'fully_depreciated'
 
     fin.hfs_depreciation_suspended = True
     fin.hfs_classification_date = hfs_classification_date
@@ -1524,6 +1651,10 @@ def request_legal_recast(
     db.add(auth)
     db.flush()
 
+    company = db.get(Company, company_id)
+    fy_start_month = company.fiscal_year_start_month if company is not None else 4
+    curr_fy_start, _ = fiscal_year_bounds(order_date, fy_start_month)
+
     for item in items:
         period_row = db.scalar(
             select(AccountingPeriod).where(
@@ -1534,6 +1665,25 @@ def request_legal_recast(
         )
         if period_row is None or period_row.status != 'hard_locked':
             raise HTTPException(status_code=409, detail='Legal recast items must target hard_locked periods only')
+        # REV-HIGH-03: Enforce statutory lookback_fy_count against target period FY
+        target_fy_start, _ = fiscal_year_bounds(period_row.start_date, fy_start_month)
+        fy_distance = curr_fy_start.year - target_fy_start.year
+        if fy_distance < 0 or fy_distance > lookback_fy_count:
+            raise HTTPException(
+                status_code=422,
+                detail=f'Target period {period_row.period} (FY distance={fy_distance}) exceeds lookback_fy_count={lookback_fy_count}',
+            )
+        fin = db.scalar(
+            select(AssetFinancial).where(
+                AssetFinancial.company_id == company_id,
+                AssetFinancial.book_id == book.id,
+                AssetFinancial.asset_id == item['asset_id'],
+            )
+        )
+        if fin is None:
+            raise HTTPException(status_code=404, detail=f"Asset financial profile not found for {item['asset_id']}")
+        if fin.financial_status == 'disposed':
+            raise HTTPException(status_code=409, detail='Cannot request legal recast for a disposed asset')
         delta = Decimal(str(item['delta_amount']))
         if delta == ZERO:
             raise HTTPException(status_code=422, detail='Legal recast delta_amount must be non-zero')
@@ -1640,13 +1790,62 @@ def execute_legal_recast(
         if auth is not None:
             return auth, True
 
-    auth = db.scalar(
-        select(LegalReopeningAuthorization).where(
-            LegalReopeningAuthorization.company_id == company_id,
-            LegalReopeningAuthorization.book_id == book.id,
-            LegalReopeningAuthorization.id == authorization_id,
-        )
+    is_pg = db.bind is not None and db.bind.dialect.name == 'postgresql'
+    items = list(
+        db.scalars(
+            select(LegalReopeningAuthorizationItem)
+            .where(LegalReopeningAuthorizationItem.authorization_id == authorization_id)
+            .order_by(LegalReopeningAuthorizationItem.asset_id.asc(), LegalReopeningAuthorizationItem.id.asc())
+        ).all()
     )
+
+    # REV-HIGH-03: Canonical lock order (Tier 1 periods -> Tier 2 assets -> Tier 3 asset_financials -> Tier 3.5 auth)
+    period_ids = sorted({i.accounting_period_id for i in items})
+    asset_ids = sorted({i.asset_id for i in items})
+    periods_by_id: dict[UUID, AccountingPeriod] = {}
+    if period_ids:
+        p_stmt = (
+            select(AccountingPeriod)
+            .where(
+                AccountingPeriod.company_id == company_id,
+                AccountingPeriod.book_id == book.id,
+                AccountingPeriod.id.in_(period_ids),
+            )
+            .order_by(AccountingPeriod.id.asc())
+        )
+        if is_pg:
+            p_stmt = p_stmt.with_for_update(read=True)
+        periods_by_id = {p.id: p for p in db.scalars(p_stmt).all()}
+
+    assets_by_id: dict[UUID, Asset] = {}
+    fins_by_asset: dict[UUID, AssetFinancial] = {}
+    if asset_ids:
+        a_stmt = select(Asset).where(Asset.company_id == company_id, Asset.id.in_(asset_ids)).order_by(Asset.id.asc())
+        if is_pg:
+            a_stmt = a_stmt.with_for_update(key_share=True)
+        assets_by_id = {a.id: a for a in db.scalars(a_stmt).all()}
+
+        f_stmt = (
+            select(AssetFinancial)
+            .where(
+                AssetFinancial.company_id == company_id,
+                AssetFinancial.book_id == book.id,
+                AssetFinancial.asset_id.in_(asset_ids),
+            )
+            .order_by(AssetFinancial.book_id.asc(), AssetFinancial.asset_id.asc())
+        )
+        if is_pg:
+            f_stmt = f_stmt.with_for_update()
+        fins_by_asset = {f.asset_id: f for f in db.scalars(f_stmt).all()}
+
+    auth_stmt = select(LegalReopeningAuthorization).where(
+        LegalReopeningAuthorization.company_id == company_id,
+        LegalReopeningAuthorization.book_id == book.id,
+        LegalReopeningAuthorization.id == authorization_id,
+    )
+    if is_pg:
+        auth_stmt = auth_stmt.with_for_update()
+    auth = db.scalar(auth_stmt)
     if auth is None:
         raise HTTPException(status_code=404, detail='Legal recast authorization not found')
     now = _utc_now()
@@ -1659,26 +1858,29 @@ def execute_legal_recast(
         if expires_at <= now:
             raise HTTPException(status_code=409, detail='Legal recast authorization has expired')
 
-    items = list(
-        db.scalars(
-            select(LegalReopeningAuthorizationItem)
-            .where(LegalReopeningAuthorizationItem.authorization_id == auth.id)
-            .order_by(LegalReopeningAuthorizationItem.asset_id.asc(), LegalReopeningAuthorizationItem.id.asc())
-        ).all()
-    )
+    company = db.get(Company, company_id)
+    fy_start_month = company.fiscal_year_start_month if company is not None else 4
+    order_fy_start, _ = fiscal_year_bounds(auth.order_date, fy_start_month)
+
     for item in items:
-        period_row = db.get(AccountingPeriod, item.accounting_period_id)
+        period_row = periods_by_id.get(item.accounting_period_id)
         if period_row is None or period_row.status != 'hard_locked':
             raise HTTPException(status_code=409, detail='All legal recast items must reference hard_locked periods')
-        fin = db.scalar(
-            select(AssetFinancial).where(
-                AssetFinancial.company_id == company_id,
-                AssetFinancial.book_id == book.id,
-                AssetFinancial.asset_id == item.asset_id,
+        target_fy_start, _ = fiscal_year_bounds(period_row.start_date, fy_start_month)
+        fy_distance = order_fy_start.year - target_fy_start.year
+        if fy_distance < 0 or fy_distance > auth.lookback_fy_count:
+            raise HTTPException(
+                status_code=422,
+                detail=f'Target period {period_row.period} exceeds authorized lookback_fy_count={auth.lookback_fy_count}',
             )
-        )
+        asset = assets_by_id.get(item.asset_id)
+        if asset is None or asset.status in ('reversed', 'disposed'):
+            raise HTTPException(status_code=409, detail=f'Cannot execute legal recast on reversed or disposed asset {item.asset_id}')
+        fin = fins_by_asset.get(item.asset_id)
         if fin is None:
             raise HTTPException(status_code=404, detail=f'Asset financial profile not found for {item.asset_id}')
+        if fin.financial_status == 'disposed':
+            raise HTTPException(status_code=409, detail=f'Cannot execute legal recast on disposed asset {item.asset_id}')
         new_accum = fin.accumulated_depreciation + item.delta_amount
         new_bv = fin.capitalised_cost - new_accum
         if new_accum < ZERO or new_bv < fin.residual_value:
@@ -1712,10 +1914,10 @@ def execute_legal_recast(
         db.flush()
         fin.accumulated_depreciation = new_accum
         fin.current_book_value = new_bv
+        # REV-HIGH-02: Synchronize financial_status when negative/positive recast crosses residual threshold
+        fin.financial_status = 'fully_depreciated' if new_bv <= fin.residual_value else 'active'
         item.consumed_at = now
 
-    company = db.get(Company, company_id)
-    fy_start_month = company.fiscal_year_start_month if company is not None else 4
     fy_start_d, fy_end_d = fiscal_year_bounds(now.date(), fy_start_month)
     exec_fy = (
         f'FY{fy_start_d.year}'
@@ -1755,9 +1957,18 @@ def execute_legal_recast(
         db.commit()
     except IntegrityError as exc:
         db.rollback()
+        orig = getattr(exc, 'orig', None)
+        diag = getattr(orig, 'diag', None)
+        constraint_name = getattr(diag, 'constraint_name', '') or ''
+        err_text = f'{constraint_name} {orig}'.lower()
+        if 'uq_legal_reopening_auth_sec131_company_fy' in err_text:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f'Companies Act Sec 131(1) allows at most one executed voluntary revision per company per financial year ({exec_fy})',
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f'Companies Act Sec 131(1) allows at most one executed voluntary revision per company per financial year ({exec_fy})',
+            detail=f'Legal recast conflict ({constraint_name or "integrity constraint"}); refresh and retry',
         ) from exc
     db.refresh(auth)
     return auth, False
@@ -1778,6 +1989,11 @@ def request_basis_correction(
     if not clean_reason:
         raise HTTPException(status_code=422, detail='Non-blank correction_reason is required')
     book = resolve_company_book(db, company_id, book_id, require_active=True)
+    asset = db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == asset_id))
+    if asset is None:
+        raise HTTPException(status_code=404, detail='Asset not found')
+    if asset.status in ('reversed', 'disposed'):
+        raise HTTPException(status_code=409, detail=f'Cannot request basis correction on a {asset.status} asset')
     fin = db.scalar(
         select(AssetFinancial).where(
             AssetFinancial.company_id == company_id,
@@ -1787,6 +2003,35 @@ def request_basis_correction(
     )
     if fin is None:
         raise HTTPException(status_code=404, detail='Asset financial profile not found')
+    if fin.financial_status == 'disposed':
+        raise HTTPException(status_code=409, detail='Cannot request basis correction on a disposed asset')
+    if fin.hfs_depreciation_suspended:
+        raise HTTPException(status_code=409, detail='Cannot request basis correction on an HFS-suspended asset')
+
+    # REV-MED-03: Validate all target domain constraints before persisting approval request
+    target_cost = Decimal(str(target_fields.get('capitalised_cost', fin.capitalised_cost)))
+    target_residual = Decimal(str(target_fields.get('residual_value', fin.residual_value)))
+    target_life = int(target_fields.get('useful_life_months', fin.useful_life_months))
+    target_method = str(target_fields.get('depreciation_method', fin.depreciation_method))
+    if 'wdv_annual_rate' in target_fields and target_fields['wdv_annual_rate'] is not None:
+        target_wdv_rate: Decimal | None = Decimal(str(target_fields['wdv_annual_rate']))
+    elif target_method == 'straight_line':
+        target_wdv_rate = None
+    else:
+        target_wdv_rate = fin.wdv_annual_rate
+
+    if target_cost <= ZERO:
+        raise HTTPException(status_code=422, detail='target capitalised_cost must be positive')
+    if target_residual < ZERO or target_residual > target_cost:
+        raise HTTPException(status_code=422, detail='target residual_value must be in [0, capitalised_cost]')
+    if target_life < 1 or target_life > 1200:
+        raise HTTPException(status_code=422, detail='target useful_life_months must be between 1 and 1200')
+    if target_method not in ('straight_line', 'wdv'):
+        raise HTTPException(status_code=422, detail=f'Unsupported depreciation_method: {target_method}')
+    if target_method == 'wdv' and (target_wdv_rate is None or target_wdv_rate <= ZERO or target_wdv_rate > Decimal('100')):
+        raise HTTPException(status_code=422, detail='wdv method requires wdv_annual_rate in (0, 100]')
+    if target_method == 'straight_line' and target_wdv_rate is not None:
+        raise HTTPException(status_code=422, detail='straight_line method cannot specify wdv_annual_rate')
 
     approval = AssetFinancialBasisCorrectionApproval(
         id=uuid4(),
@@ -1796,16 +2041,12 @@ def request_basis_correction(
         asset_financial_id=fin.id,
         requested_by_id=actor_id,
         correction_reason=clean_reason,
-        target_capitalised_cost=Decimal(str(target_fields.get('capitalised_cost', fin.capitalised_cost))),
-        target_residual_value=Decimal(str(target_fields.get('residual_value', fin.residual_value))),
-        target_useful_life_months=int(target_fields.get('useful_life_months', fin.useful_life_months)),
-        target_depreciation_method=str(target_fields.get('depreciation_method', fin.depreciation_method)),
+        target_capitalised_cost=target_cost,
+        target_residual_value=target_residual,
+        target_useful_life_months=target_life,
+        target_depreciation_method=target_method,
         target_available_for_use_date=target_fields.get('available_for_use_date', fin.available_for_use_date),
-        target_wdv_annual_rate=(
-            Decimal(str(target_fields['wdv_annual_rate']))
-            if target_fields.get('wdv_annual_rate') is not None
-            else fin.wdv_annual_rate
-        ),
+        target_wdv_annual_rate=target_wdv_rate,
         target_transaction_currency=target_fields.get('transaction_currency', fin.transaction_currency),
         target_transaction_cost=(
             Decimal(str(target_fields['transaction_cost']))
@@ -1925,8 +2166,14 @@ def execute_basis_correction(
 
     is_pg = db.bind is not None and db.bind.dialect.name == 'postgresql'
     # Canonical Lock Order: Tier 0 (book) -> Tier 1 (periods) -> Tier 2 (asset) -> Tier 3 (asset_financial) -> Tier 3.5 (approval)
+    asset_stmt = select(Asset).where(Asset.company_id == company_id, Asset.id == asset_id)
     if is_pg:
-        db.scalar(select(Asset).where(Asset.company_id == company_id, Asset.id == asset_id).with_for_update(key_share=True))
+        asset_stmt = asset_stmt.with_for_update(key_share=True)
+    asset = db.scalar(asset_stmt)
+    if asset is None:
+        raise HTTPException(status_code=404, detail='Asset not found')
+    if asset.status in ('reversed', 'disposed'):
+        raise HTTPException(status_code=409, detail=f'Cannot execute basis correction on a {asset.status} asset')
     fin_stmt = select(AssetFinancial).where(
         AssetFinancial.company_id == company_id,
         AssetFinancial.book_id == book.id,
@@ -1937,6 +2184,8 @@ def execute_basis_correction(
     fin = db.scalar(fin_stmt)
     if fin is None:
         raise HTTPException(status_code=404, detail='Asset financial profile not found')
+    if fin.financial_status == 'disposed' or fin.hfs_depreciation_suspended:
+        raise HTTPException(status_code=409, detail='Cannot execute basis correction on a disposed or HFS-suspended asset')
 
     appr_stmt = select(AssetFinancialBasisCorrectionApproval).where(
         AssetFinancialBasisCorrectionApproval.company_id == company_id,
@@ -2013,6 +2262,7 @@ def execute_basis_correction(
     fin.fx_rate_date = approval.target_fx_rate_date
     fin.fx_rate_source = approval.target_fx_rate_source
     fin.current_book_value = fin.capitalised_cost  # accum == 0.00
+    fin.financial_status = 'fully_depreciated' if fin.current_book_value <= fin.residual_value else 'active'
     db.flush()
 
     approval.status = 'consumed'

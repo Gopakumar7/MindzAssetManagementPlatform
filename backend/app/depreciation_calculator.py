@@ -178,9 +178,11 @@ def calculate_period_depreciation(
     fy_opening_nbv: Decimal | None = None,
     fy_accumulated_so_far: Decimal = ZERO,
     fy_active_days_so_far: int = 0,
+    fy_active_months_so_far: int | None = None,
     posted_months_count: int = 0,
     remaining_months_override: int | None = None,
     fixed_sl_period_rate: Decimal | None = None,
+    prospective_revision: bool = False,
     prior_period_charge: Decimal | None = None,
     prior_period_active_days: int | None = None,
     wdv_terminal_review_multiplier: Decimal = Decimal('2.00'),
@@ -268,10 +270,29 @@ def calculate_period_depreciation(
                 raw_amount = remaining_depreciable
             else:
                 depreciable_base = capitalised_cost - residual_value
-                raw_amount = quantize_amount(
-                    depreciable_base * Decimal(act_days) / Decimal(total_life_days),
-                    currency_scale,
+                eff_period_start = max(period_spec.start_date, available_for_use_date)
+                elapsed_days = max(0, (eff_period_start - available_for_use_date).days)
+                expected_unrevised_accum = (
+                    quantize_amount(depreciable_base * Decimal(elapsed_days) / Decimal(total_life_days), currency_scale)
+                    if elapsed_days > 0
+                    else ZERO
                 )
+                # REV-MED-04: Spread remaining depreciable base over remaining life when prospectively revised
+                if elapsed_days > 0 and (
+                    prospective_revision
+                    or abs(accumulated_depreciation - expected_unrevised_accum) > Decimal('1.00')
+                ):
+                    remaining_life_days = max(1, (life_end - eff_period_start).days + 1)
+                    denom_days = remaining_life_days
+                    raw_amount = quantize_amount(
+                        remaining_depreciable * Decimal(act_days) / Decimal(remaining_life_days),
+                        currency_scale,
+                    )
+                else:
+                    raw_amount = quantize_amount(
+                        depreciable_base * Decimal(act_days) / Decimal(total_life_days),
+                        currency_scale,
+                    )
         else:
             denom_days = 12
             if is_terminal:
@@ -284,10 +305,23 @@ def calculate_period_depreciation(
                     if remaining_months_override is not None
                     else max(1, useful_life_months - posted_months_count)
                 )
-                raw_amount = quantize_amount(
+                unrevised_rate = quantize_amount(
                     (capitalised_cost - residual_value) / Decimal(useful_life_months),
                     currency_scale,
                 )
+                quantum = Decimal('1') if currency_scale == 0 else Decimal('1').scaleb(-currency_scale)
+                # REV-MED-04: Spread remaining depreciable base over remaining months when prospectively revised
+                if posted_months_count > 0 and (
+                    prospective_revision
+                    or abs(accumulated_depreciation - (unrevised_rate * Decimal(posted_months_count)))
+                    > (quantum * Decimal(posted_months_count))
+                ):
+                    raw_amount = quantize_amount(
+                        remaining_depreciable / Decimal(rem_months),
+                        currency_scale,
+                    )
+                else:
+                    raw_amount = unrevised_rate
     elif method == 'wdv':
         if wdv_annual_rate is None or wdv_annual_rate <= ZERO or wdv_annual_rate > HUNDRED:
             raise ValueError('wdv_annual_rate must be in (0, 100] for WDV method')
@@ -318,8 +352,24 @@ def calculate_period_depreciation(
             if is_terminal:
                 raw_amount = remaining_depreciable
             elif period_spec.is_fy_final_period and cutoff_date is None:
-                # AD-04 Opt A FY-end rounding true-up for full_month
-                fy_target = quantize_amount(annual_wdv_full, currency_scale)
+                # REV-CRIT-01: Prorate FY-end WDV true-up by actual eligible active months in the FY
+                if fy_active_months_so_far is not None:
+                    total_fy_months = max(1, min(12, fy_active_months_so_far + 1))
+                else:
+                    fy_start_d, fy_end_d = fiscal_year_bounds(period_spec.start_date, fy_start_month)
+                    if available_for_use_date <= fy_start_d:
+                        total_fy_months = 12
+                    else:
+                        eff_months = (
+                            (fy_end_d.year - available_for_use_date.year) * 12
+                            + (fy_end_d.month - available_for_use_date.month)
+                            + 1
+                        )
+                        total_fy_months = max(1, min(12, eff_months))
+                fy_target = quantize_amount(
+                    annual_wdv_full * Decimal(total_fy_months) / Decimal(12),
+                    currency_scale,
+                )
                 raw_amount = fy_target - fy_accumulated_so_far
                 if raw_amount < ZERO:
                     raw_amount = ZERO
