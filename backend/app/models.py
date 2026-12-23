@@ -2488,11 +2488,23 @@ class LegalReopeningAuthorization(Base):
             "(status = 'executed' AND consumed_at IS NOT NULL) OR (status != 'executed' AND consumed_at IS NULL)",
             name='ck_legal_reopening_auth_consumed',
         ),
+        CheckConstraint(
+            "(status = 'executed' AND execution_fy IS NOT NULL) OR (status != 'executed' AND execution_fy IS NULL)",
+            name='ck_legal_reopening_auth_execution_fy',
+        ),
         ForeignKeyConstraint(
             ['company_id', 'book_id'],
             ['asset_books.company_id', 'asset_books.id'],
             ondelete='RESTRICT',
             name='fk_legal_reopening_auth_company_book',
+        ),
+        Index(
+            'uq_legal_reopening_auth_sec131_company_fy',
+            'company_id',
+            'execution_fy',
+            unique=True,
+            postgresql_where=text("statutory_section = 'companies_act_sec_131' AND status = 'executed'"),
+            sqlite_where=text("statutory_section = 'companies_act_sec_131' AND status = 'executed'"),
         ),
         Index('ix_legal_reopening_auth_company_book_status', 'company_id', 'book_id', 'status'),
     )
@@ -2514,6 +2526,7 @@ class LegalReopeningAuthorization(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(24), nullable=False, default='pending_approval', server_default='pending_approval')
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    execution_fy: Mapped[str | None] = mapped_column(String(16))
 
 
 class LegalReopeningAuthorizationItem(Base):

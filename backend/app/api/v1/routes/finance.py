@@ -811,6 +811,62 @@ def resolve_policy_as_of(
     )
 
 
+@router.get('/books/{book_id}/assets')
+def list_book_financial_assets(
+    company_id: UUID,
+    book_id: UUID,
+    hfs_suspended: bool | None = Query(default=None),
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('finance.read')),
+):
+    """IRA-MED-02: Book-scoped financial asset listing with strict hfs_suspended filter & tenant/book isolation."""
+    get_company(db, company_id)
+    book = resolve_company_book(db, company_id, book_id, require_active=False)
+    assert_book_in_scope(db, actor.user.id, company_id, book.id, entity_type='AssetFinancial')
+    stmt = (
+        select(AssetFinancial, Asset)
+        .join(Asset, (Asset.company_id == AssetFinancial.company_id) & (Asset.id == AssetFinancial.asset_id))
+        .where(
+            AssetFinancial.company_id == company_id,
+            AssetFinancial.book_id == book.id,
+        )
+        .order_by(Asset.asset_number.asc())
+    )
+    if hfs_suspended is True:
+        stmt = stmt.where(
+            AssetFinancial.hfs_depreciation_suspended.is_(True),
+            AssetFinancial.financial_status != 'disposed',
+            Asset.status != 'reversed',
+        )
+    elif hfs_suspended is False:
+        stmt = stmt.where(AssetFinancial.hfs_depreciation_suspended.is_(False))
+
+    disclaimer = (
+        'Ind AS 105.15/25/27/38: Measure at lower of carrying amount and FVLCTS; present separately.'
+        if book.accounting_framework == 'IND_AS'
+        else 'AS 10(R) paras 57, 73: State at lower of carrying amount and NRV.'
+    )
+    rows = db.execute(stmt).all()
+    return [
+        {
+            'asset_id': str(asset.id),
+            'asset_number': asset.asset_number,
+            'asset_financial_id': str(fin.id),
+            'book_id': str(book.id),
+            'financial_status': fin.financial_status,
+            'depreciation_method': fin.depreciation_method,
+            'capitalised_cost': str(fin.capitalised_cost),
+            'accumulated_depreciation': str(fin.accumulated_depreciation),
+            'current_book_value': str(fin.current_book_value),
+            'hfs_depreciation_suspended': fin.hfs_depreciation_suspended,
+            'hfs_classification_date': fin.hfs_classification_date.isoformat() if fin.hfs_classification_date else None,
+            'hfs_reason': fin.hfs_reason,
+            'framework_disclaimer': disclaimer if fin.hfs_depreciation_suspended else None,
+        }
+        for fin, asset in rows
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Stage 2A Book-Scoped Depreciation Runs, Reversals, HFS, Hard-Lock, Recast & AD-15
 # ---------------------------------------------------------------------------

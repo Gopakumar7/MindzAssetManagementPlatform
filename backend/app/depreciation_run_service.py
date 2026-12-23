@@ -24,6 +24,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.audit import record_security_event
@@ -860,76 +861,99 @@ def post_depreciation_run(
         if live_opening != ri.opening_book_value:
             raise HTTPException(status_code=409, detail='RUN_PREVIEW_STALE: asset financial balance changed since validation')
 
+    # Set-based O(1) pre-fetch of MAX(ledger_sequence) per asset under Tier 3 lock (eliminates N+1)
+    max_seq_by_asset: dict[UUID, int] = {}
+    if asset_ids:
+        seq_rows = db.execute(
+            select(
+                AssetDepreciationEntry.asset_id,
+                func.coalesce(func.max(AssetDepreciationEntry.ledger_sequence), 0),
+            )
+            .where(
+                AssetDepreciationEntry.company_id == company_id,
+                AssetDepreciationEntry.book_id == book.id,
+                AssetDepreciationEntry.asset_id.in_(asset_ids),
+            )
+            .group_by(AssetDepreciationEntry.asset_id)
+        ).all()
+        max_seq_by_asset = {aid: int(mseq) for aid, mseq in seq_rows}
+
     posted_count = 0
     catch_up_item_count = 0
     total_catch_up = ZERO
+    new_entries: list[AssetDepreciationEntry] = []
 
     for ri in eligible_items:
         fin = fins_by_asset[ri.asset_id]
         running_accum = fin.accumulated_depreciation
         snap = ri.calculation_snapshot or {}
+        next_seq = max_seq_by_asset.get(ri.asset_id, 0)
 
         # 1. Insert catch_up entry first (ledger_sequence = k) if catch_up_amount > 0
         if ri.catch_up_amount > ZERO:
             catch_up_item_count += 1
             total_catch_up += ri.catch_up_amount
-            seq_cu = allocate_next_ledger_sequence(db, company_id, book.id, ri.asset_id)
+            next_seq += 1
             running_accum = running_accum + ri.catch_up_amount
             attr_from_s = snap.get('attributed_from_date')
             attr_to_s = snap.get('attributed_to_date')
-            cu_entry = AssetDepreciationEntry(
-                id=uuid4(),
-                company_id=company_id,
-                book_id=book.id,
-                asset_id=ri.asset_id,
-                accounting_period_id=period_row.id,
-                run_id=run.id,
-                ledger_sequence=seq_cu,
-                entry_type='catch_up',
-                period=period_row.period,
-                period_start_date=period_row.start_date,
-                period_end_date=period_row.end_date,
-                attributed_from_date=date.fromisoformat(attr_from_s) if attr_from_s else period_row.start_date,
-                attributed_to_date=date.fromisoformat(attr_to_s) if attr_to_s else period_row.end_date,
-                depreciation_amount=ri.catch_up_amount,
-                accumulated_depreciation_after=running_accum,
-                book_value_after=fin.capitalised_cost - running_accum,
-                method=ri.depreciation_method,
-                calculation_snapshot=snap,
-                posted_by_id=actor_id,
-                notes=f'Catch-up via {run.run_number}',
+            cu_id = uuid4()
+            new_entries.append(
+                AssetDepreciationEntry(
+                    id=cu_id,
+                    company_id=company_id,
+                    book_id=book.id,
+                    asset_id=ri.asset_id,
+                    accounting_period_id=period_row.id,
+                    run_id=run.id,
+                    ledger_sequence=next_seq,
+                    entry_type='catch_up',
+                    period=period_row.period,
+                    period_start_date=period_row.start_date,
+                    period_end_date=period_row.end_date,
+                    attributed_from_date=date.fromisoformat(attr_from_s) if attr_from_s else period_row.start_date,
+                    attributed_to_date=date.fromisoformat(attr_to_s) if attr_to_s else period_row.end_date,
+                    depreciation_amount=ri.catch_up_amount,
+                    accumulated_depreciation_after=running_accum,
+                    book_value_after=fin.capitalised_cost - running_accum,
+                    method=ri.depreciation_method,
+                    calculation_snapshot=snap,
+                    posted_by_id=actor_id,
+                    notes=f'Catch-up via {run.run_number}',
+                )
             )
-            db.add(cu_entry)
-            db.flush()
-            ri.catch_up_entry_id = cu_entry.id
+            ri.catch_up_entry_id = cu_id
 
         # 2. Insert normal entry (ledger_sequence = k + 1)
         if ri.depreciation_amount > ZERO or ri.catch_up_amount == ZERO:
-            seq_norm = allocate_next_ledger_sequence(db, company_id, book.id, ri.asset_id)
+            next_seq += 1
             running_accum = running_accum + ri.depreciation_amount
-            norm_entry = AssetDepreciationEntry(
-                id=uuid4(),
-                company_id=company_id,
-                book_id=book.id,
-                asset_id=ri.asset_id,
-                accounting_period_id=period_row.id,
-                run_id=run.id,
-                ledger_sequence=seq_norm,
-                entry_type='normal',
-                period=period_row.period,
-                period_start_date=period_row.start_date,
-                period_end_date=period_row.end_date,
-                depreciation_amount=ri.depreciation_amount,
-                accumulated_depreciation_after=running_accum,
-                book_value_after=fin.capitalised_cost - running_accum,
-                method=ri.depreciation_method,
-                calculation_snapshot=snap,
-                posted_by_id=actor_id,
-                notes=f'Posted via {run.run_number}',
+            norm_id = uuid4()
+            new_entries.append(
+                AssetDepreciationEntry(
+                    id=norm_id,
+                    company_id=company_id,
+                    book_id=book.id,
+                    asset_id=ri.asset_id,
+                    accounting_period_id=period_row.id,
+                    run_id=run.id,
+                    ledger_sequence=next_seq,
+                    entry_type='normal',
+                    period=period_row.period,
+                    period_start_date=period_row.start_date,
+                    period_end_date=period_row.end_date,
+                    depreciation_amount=ri.depreciation_amount,
+                    accumulated_depreciation_after=running_accum,
+                    book_value_after=fin.capitalised_cost - running_accum,
+                    method=ri.depreciation_method,
+                    calculation_snapshot=snap,
+                    posted_by_id=actor_id,
+                    notes=f'Posted via {run.run_number}',
+                )
             )
-            db.add(norm_entry)
-            db.flush()
-            ri.posted_entry_id = norm_entry.id
+            ri.posted_entry_id = norm_id
+
+        max_seq_by_asset[ri.asset_id] = next_seq
 
         # 3. Update AssetFinancial (reconciled at COMMIT by deferred PG trigger)
         fin.accumulated_depreciation = running_accum
@@ -939,7 +963,9 @@ def post_depreciation_run(
         ri.status = 'posted'
         posted_count += 1
 
-    # Flush child DepreciationRunItem updates BEFORE flipping parent DepreciationRun.status = 'posted'
+    if new_entries:
+        db.add_all(new_entries)
+    # Flush entries and child DepreciationRunItem updates BEFORE flipping parent DepreciationRun.status = 'posted'
     # so trg_no_mutate_depreciation_run_items sees parent still in 'approved'/'validated' state.
     db.flush()
 
@@ -1668,8 +1694,18 @@ def execute_legal_recast(
         fin.current_book_value = new_bv
         item.consumed_at = now
 
+    company = db.get(Company, company_id)
+    fy_start_month = company.fiscal_year_start_month if company is not None else 4
+    fy_start_d, fy_end_d = fiscal_year_bounds(now.date(), fy_start_month)
+    exec_fy = (
+        f'FY{fy_start_d.year}'
+        if fy_start_d.year == fy_end_d.year
+        else f'FY{fy_start_d.year}-{str(fy_end_d.year)[-2:]}'
+    )
+
     auth.status = 'executed'
     auth.consumed_at = now
+    auth.execution_fy = exec_fy
     _record_idempotency(
         db,
         company_id=company_id,
@@ -1688,9 +1724,21 @@ def execute_legal_recast(
         entity_id=str(auth.id),
         actor_id=actor_id,
         company_id=company_id,
-        changes={'book_id': str(book.id), 'order_reference_number': auth.order_reference_number, 'item_count': len(items)},
+        changes={
+            'book_id': str(book.id),
+            'order_reference_number': auth.order_reference_number,
+            'execution_fy': exec_fy,
+            'item_count': len(items),
+        },
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Companies Act Sec 131(1) allows at most one executed voluntary revision per company per financial year ({exec_fy})',
+        ) from exc
     db.refresh(auth)
     return auth, False
 

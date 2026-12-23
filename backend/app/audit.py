@@ -240,7 +240,7 @@ _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
         'company_id', 'book_id', 'statutory_section', 'tribunal_or_court_name',
         'order_reference_number', 'order_date', 'board_resolution_reference',
         'statutory_auditor_acknowledgement_ref', 'lookback_fy_count',
-        'requested_by_id', 'approved_by_id', 'approved_at', 'expires_at', 'status', 'consumed_at',
+        'requested_by_id', 'approved_by_id', 'approved_at', 'expires_at', 'status', 'consumed_at', 'execution_fy',
     ),
     LegalReopeningAuthorizationItem: (
         'authorization_id', 'company_id', 'book_id', 'asset_id', 'accounting_period_id',

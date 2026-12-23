@@ -1462,6 +1462,15 @@ export class RegistryService {
     return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/assets/${assetId}/hfs-suspend`, payload);
   }
 
+  listBookFinancialAssets(companyId: string, bookId: string, filters: { hfs_suspended?: boolean } = {}): Observable<any[]> {
+    const bid = this.requireExplicitBookId(bookId);
+    let params = new HttpParams();
+    if (filters.hfs_suspended !== undefined) {
+      params = params.set('hfs_suspended', String(filters.hfs_suspended));
+    }
+    return this.http.get<any[]>(`${this.base}/companies/${companyId}/books/${bid}/assets`, { params });
+  }
+
   requestPeriodHardLock(companyId: string, bookId: string, periodId: string, payload: { reason: string; audit_issue_reference: string }): Observable<any> {
     const bid = this.requireExplicitBookId(bookId);
     return this.http.post<any>(`${this.base}/companies/${companyId}/books/${bid}/periods/${periodId}/hard-lock/request`, payload);
