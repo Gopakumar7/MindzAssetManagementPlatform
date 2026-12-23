@@ -1,0 +1,23 @@
+# MindZen ALCM — Pinned Fluent Bit WORM Audit Shipper Deployment (Self-Managed PG16 Only)
+# Control Reference: IRA-CRIT-04 / RGR-P1-04
+# Pins Fluent Bit to verified version 3.1.10 (supports S3 Object Lock Content-MD5 with use_put_object On).
+
+services:
+  pgaudit-worm-shipper:
+    image: cr.fluentbit.io/fluent/fluent-bit:3.1.10
+    container_name: mindzen-pgaudit-worm-shipper
+    restart: unless-stopped
+    read_only: true
+    environment:
+      MINDZEN_ENV: ${MINDZEN_ENV:-staging}
+      MINDZEN_WORM_AUDIT_BUCKET: ${MINDZEN_WORM_AUDIT_BUCKET:?Set MINDZEN_WORM_AUDIT_BUCKET}
+      AWS_REGION: ${AWS_REGION:-ap-south-1}
+    volumes:
+      - ./fluent-bit-worm-shipper.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - ./parsers.conf:/fluent-bit/etc/parsers.conf:ro
+      - ${PG_AUDIT_LOG_DIR:-/var/log/postgresql/audit}:/var/log/postgresql/audit:ro
+      - fluentbit_buffer:/var/lib/fluent-bit
+    command: ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/fluent-bit.conf"]
+
+volumes:
+  fluentbit_buffer:

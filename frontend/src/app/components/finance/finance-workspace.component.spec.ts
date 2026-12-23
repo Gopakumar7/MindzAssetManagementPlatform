@@ -568,4 +568,42 @@ describe('FinanceWorkspaceComponent (S2-CP5 Finance Workspace UI)', () => {
     comp.legalRecasts = [{ ...comp.legalRecasts[0], requested_by_id: 'other-user' }];
     expect(comp.canApproveLegalRecast()).toBeTrue();
   });
+
+  it('drops stale mutation callbacks and errors after book switch and refreshes allBookPeriods under active filter (RGR-P1-02, RGR-P2-01)', () => {
+    const fixture = TestBed.createComponent(FinanceWorkspaceComponent);
+    bootstrapAndSelectBook(fixture);
+    const comp = fixture.componentInstance;
+
+    // 1. Trigger postRun mutation, switch book before response returns -> stale response must NOT overwrite selectedRun or trigger old-book reloads
+    const runTarget = comp.depreciationRuns[0];
+    comp.promptPostRun(runTarget);
+    comp.confirmDialog!.acknowledged = true;
+    comp.confirmDialogAction();
+    const postReq = httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/depreciation-runs/${runTarget.id}/post`);
+    comp.selectBook('');
+    expect(comp.confirmDialog).toBeNull();
+    expect(comp.submitting).toBeFalse();
+    postReq.flush({ ...runTarget, status: 'posted', posted_count: 1 });
+    expect(comp.selectedRun).toBeNull();
+    httpMock.verify();
+
+    // 2. Re-select book, filter periods to status='open', close period -> unfiltered allBookPeriods refreshes so Reverse hides!
+    comp.selectBook(bookId);
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/dashboard/financial`).flush({ total_capitalised_cost: '150000', total_accumulated_depreciation: '0', total_net_book_value: '150000', approaching_eol_count: 0, fully_depreciated_active_count: 0, disposed_count: 0, total_disposal_proceeds: '0', total_disposal_gain_loss: '0' });
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/assets`).flush([]);
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/reports/asset-depreciation`).flush([]);
+    const pOpen = { id: 'p-apr', company_id: companyId, book_id: bookId, fiscal_year_label: 'FY2026-27', period: '2026-04', period_type: 'monthly', start_date: '2026-04-01', end_date: '2026-04-30', status: 'open', closed_by_id: null, closed_at: null, reopened_by_id: null, reopened_at: null, reopen_reason: null, hard_lock_requested_by_id: null, hard_lock_approved_by_id: null, hard_locked_at: null, hard_lock_reason: null, audit_issue_reference: null, created_at: '', updated_at: '' };
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods`).flush([pOpen]);
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/depreciation-runs`).flush([]);
+
+    comp.periodStatusFilter = 'open';
+    comp.promptClosePeriod(pOpen);
+    comp.confirmDialogAction();
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods/p-apr/close`).flush({ ...pOpen, status: 'closed' });
+    // Both filtered AND unfiltered period refresh requests fire!
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods?status=open`).flush([]);
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods`).flush([{ ...pOpen, status: 'closed' }]);
+    expect(comp.allBookPeriods[0].status).toBe('closed');
+    expect(comp.openPeriods.length).toBe(0);
+  });
 });

@@ -38,6 +38,53 @@
       }
     ]
   },
+  "firehose_delivery_role_policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "AllowFirehoseS3ObjectLockDelivery",
+        "Effect": "Allow",
+        "Action": [
+          "s3:AbortMultipartUpload",
+          "s3:GetBucketLocation",
+          "s3:GetObject",
+          "s3:ListBucket",
+          "s3:ListBucketMultipartUploads",
+          "s3:PutObject",
+          "s3:PutObjectRetention"
+        ],
+        "Resource": [
+          "arn:aws:s3:::<WORM_BUCKET>",
+          "arn:aws:s3:::<WORM_BUCKET>/pgaudit/*"
+        ]
+      },
+      {
+        "Sid": "AllowFirehoseKmsForAuditBucket",
+        "Effect": "Allow",
+        "Action": [
+          "kms:Decrypt",
+          "kms:GenerateDataKey",
+          "kms:Encrypt"
+        ],
+        "Resource": "<KMS_KEY_ARN>"
+      },
+      {
+        "Sid": "ExplicitDenyDeleteOrBypassForFirehose",
+        "Effect": "Deny",
+        "Action": [
+          "s3:DeleteObject",
+          "s3:DeleteObjectVersion",
+          "s3:BypassGovernanceRetention",
+          "s3:PutBucketPolicy",
+          "s3:PutObjectLockConfiguration"
+        ],
+        "Resource": [
+          "arn:aws:s3:::<WORM_BUCKET>",
+          "arn:aws:s3:::<WORM_BUCKET>/*"
+        ]
+      }
+    ]
+  },
   "dba_and_app_explicit_deny_policy": {
     "Version": "2012-10-17",
     "Statement": [

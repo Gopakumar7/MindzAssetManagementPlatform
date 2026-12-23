@@ -113,8 +113,33 @@ try {
     'AST-E2E-001 (SL), AST-E2E-002 (WDV), and AST-E2E-003 (SL disposal target) visible'
   );
 
-  // 3. Depreciation Dry-Run Preview (2026-04)
+  // 3. Depreciation Dry-Run Preview (2026-04) + 3b. Multi-Book Switching During Pending Preview (RGR-P1-02)
   await mPage.click('#tab-runs');
+  await mPage.fill('#run-period-input', '2026-04');
+  // Intercept preview once with a 350ms delay so we can switch books mid-flight and prove zero cross-book contamination
+  let delayedPreview = false;
+  await mPage.route('**/depreciation/preview*', async (route) => {
+    if (!delayedPreview) {
+      delayedPreview = true;
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    await route.continue();
+  });
+  await mPage.click('button:has-text("Preview (Dry Run)")');
+  // Immediately switch to Management IFRS Book while STAT-IN preview is still in flight
+  await mPage.selectOption('#fw-book-select', { label: 'Management IFRS Book (MGMT-IFRS · IFRS · INR)' });
+  await mPage.waitForTimeout(500);
+  const contaminatedPreview = await mPage.locator('.fw-preview-box').count();
+  await mPage.unroute('**/depreciation/preview*');
+  record(
+    '3b. Multi-Book Switch During Pending Request (RGR-P1-02)',
+    contaminatedPreview === 0,
+    `Switched to MGMT-IFRS while STAT-IN preview was in-flight; stale preview boxes rendered=${contaminatedPreview}`
+  );
+  // Switch back to India Statutory Book and run normal dry-run preview
+  await mPage.selectOption('#fw-book-select', { label: 'India Statutory Book (STAT-IN · IND_AS · INR)' });
+  await mPage.click('#tab-runs');
+  await mPage.waitForSelector('#run-period-input', { timeout: 15000 });
   await mPage.fill('#run-period-input', '2026-04');
   await mPage.click('button:has-text("Preview (Dry Run)")');
   await mPage.waitForSelector('.fw-preview-box', { timeout: 15000 });
@@ -203,24 +228,47 @@ try {
   await cPage.waitForSelector('section[aria-label="Asset Financial Detail"] tr:has-text("2026-04") button:has-text("Reverse")', { timeout: 15000 });
   record('7. Actual LIFO Reversal (Multi-Period)', true, 'Reversed 2026-05 via modal; compensating entry posted and 2026-04 promoted to LIFO-top');
 
-  // 8 & 9. Period Close + Hard-Lock Request (Maker) + Requester SoD + Checker Hard-Lock Approval (`hard_locked`) on 2026-04
+  // 8 & 8b. Period Close under Active Status Filter + Stale-State Regression Check (RGR-P2-01)
   await mPage.click('#tab-periods');
+  await mPage.waitForSelector('#panel-periods tr:has-text("2026-04")', { timeout: 15000 });
+  // Activate the "Open" filter BEFORE closing 2026-04 (reproduces Wave 4 RGR-P2-01!)
+  await mPage.selectOption('#period-status-filter', 'open');
+  await mPage.click('#panel-periods button:has-text("Apply Filter")');
   await mPage.waitForSelector('#panel-periods tr:has-text("2026-04")', { timeout: 15000 });
   const mAprRow = mPage.locator('#panel-periods tr:has-text("2026-04")');
   await mAprRow.locator('button:has-text("Close")').click();
   await mPage.waitForSelector('#fw-confirm-dialog', { timeout: 10000 });
   await mPage.click('#fw-confirm-dialog button:has-text("Close Period")');
-  await mPage.waitForSelector('#panel-periods tr:has-text("2026-04") button:has-text("Request Hard Lock")', { timeout: 15000 });
-  record('8. Period Close', true, 'Period 2026-04 closed by Maker');
+  await mPage.waitForFunction(
+    () => !(document.querySelector('#panel-periods tbody')?.innerText ?? '').includes('2026-04'),
+    { timeout: 15000 }
+  );
+  // Immediately verify in Register -> AST-E2E-001 Ledger that 2026-04 Reverse button is GONE (allBookPeriods refreshed unfiltered!)
+  await mPage.click('#tab-register');
+  await mPage.waitForSelector('tr:has-text("AST-E2E-001") button:has-text("Inspect Ledger")', { timeout: 15000 });
+  await mPage.click('tr:has-text("AST-E2E-001") button:has-text("Inspect Ledger")');
+  await mPage.waitForSelector('section[aria-label="Asset Financial Detail"] table.fw-table', { timeout: 15000 });
+  const staleRevBtns = await mPage.locator('section[aria-label="Asset Financial Detail"] tr:has-text("2026-04") button:has-text("Reverse")').count();
+  record(
+    '8. Period Close & Filtered Stale-State Regression (RGR-P2-01)',
+    staleRevBtns === 0,
+    `Closed 2026-04 while status='open' filter was active; stale Reverse buttons on 2026-04 in Register=${staleRevBtns}`
+  );
 
-  await mAprRow.locator('button:has-text("Request Hard Lock")').click();
+  // Switch back to Periods with All filter to request Hard Lock on 2026-04
+  await mPage.click('#tab-periods');
+  await mPage.selectOption('#period-status-filter', '');
+  await mPage.click('#panel-periods button:has-text("Apply Filter")');
+  await mPage.waitForSelector('#panel-periods tr:has-text("2026-04") button:has-text("Request Hard Lock")', { timeout: 15000 });
+  const mAprRowAll = mPage.locator('#panel-periods tr:has-text("2026-04")');
+  await mAprRowAll.locator('button:has-text("Request Hard Lock")').click();
   await mPage.waitForSelector('#fw-confirm-dialog', { timeout: 10000 });
   await mPage.fill('#fw-confirm-reason', 'Statutory FY26 Q1 audit');
   await mPage.fill('#fw-confirm-audit-ref', 'AUD-E2E-04');
   await mPage.check('#fw-confirm-dialog input[type="checkbox"]');
   await mPage.click('#fw-confirm-dialog .modal-footer button:last-child');
   await mPage.waitForSelector('#panel-periods tr:has-text("2026-04") button:has-text("Approve Hard Lock")', { timeout: 15000 });
-  const makerHlDisabled = await mAprRow.locator('button:has-text("Approve Hard Lock")').isDisabled();
+  const makerHlDisabled = await mAprRowAll.locator('button:has-text("Approve Hard Lock")').isDisabled();
 
   // Checker approves Hard Lock on 2026-04 -> transitions to hard_locked!
   await cPage.click('#tab-periods');
@@ -300,6 +348,13 @@ try {
   if (preEntries.status !== 200 || preEntries.data.length !== 0) {
     throw new Error(`Expected 0 entries before disposal approval, got ${JSON.stringify(preEntries.data)}`);
   }
+  await cPage.click('#tab-register');
+  await cPage.waitForSelector('tr:has-text("AST-E2E-003") button:has-text("Inspect Ledger")', { timeout: 15000 });
+  await cPage.click('tr:has-text("AST-E2E-003") button:has-text("Inspect Ledger")');
+  await cPage.waitForFunction(
+    () => (document.querySelector('section[aria-label="Asset Financial Detail"]')?.innerText ?? '').includes('No depreciation ledger entries posted'),
+    { timeout: 15000 }
+  );
 
   // Maker self-approval MUST be rejected 403 (use Playwright APIRequestContext so expected 403 doesn't pollute browser console)
   const makerCookies = await makerSession.ctx.cookies();

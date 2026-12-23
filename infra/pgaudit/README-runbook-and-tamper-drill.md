@@ -27,12 +27,12 @@ AWS RDS does not expose local filesystem log directories to sidecar tailers. Use
    - Run `CREATE EXTENSION IF NOT EXISTS pgaudit;` in the application database.
 2. **Enable RDS CloudWatch Logs Export:** Export `postgresql` logs to `/aws/rds/instance/<db-id>/postgresql`.
 3. **Out-of-Band WORM Shipping:** Attach a CloudWatch Logs Subscription Filter (`""` or `"AUDIT:"`) forwarding to **Amazon Data Firehose** (`BufferingHints: IntervalInSeconds = 60, SizeInMBs = 5`, GZIP compression, SSE-KMS) delivering to a dedicated Security/Audit-account **S3 Object Lock bucket (`COMPLIANCE` mode, 2,922 days)**.
-4. **IAM Separation (`iam-worm-policies.json`):** Attach `shipper_role_policy` to the Firehose delivery role, `dba_and_app_explicit_deny_policy` to all DBA/app roles, and `auditor_readonly_policy` to the Statutory Auditor role.
+4. **IAM Separation (`iam-worm-policies.json`):** Attach `firehose_delivery_role_policy` to the Amazon Data Firehose delivery role (grants required multipart/list/get/put/retention & KMS decrypt/encrypt permissions while explicitly denying delete/bypass), `dba_and_app_explicit_deny_policy` to all DBA/app roles, and `auditor_readonly_policy` to the Statutory Auditor role.
 
 ## 3. Deployment Architecture B — Self-Managed PG16 (EC2 / Container)
 
 1. Apply Sections A & B of `postgresql-pgaudit.conf`.
-2. Mount `/var/log/postgresql/audit` read-only into Fluent Bit (`>= 3.1`) running `fluent-bit-worm-shipper.conf` + `parsers.conf` (`upload_timeout 30s`).
+2. Deploy the pinned Fluent Bit `3.1.10` sidecar using `docker-compose.pgaudit-shipper.yml` (mounts `/var/log/postgresql/audit` read-only with `fluent-bit-worm-shipper.conf` + `parsers.conf`, `upload_timeout 30s`, and attaches `shipper_role_policy`).
 3. Configure `logrotate` on `/var/log/postgresql/audit/*.json` (`daily`, `rotate 7`, `compress`, `delaycompress`, `missingok`, `notifempty`) so shipped local logs do not exhaust disk space.
 
 ## 4. Mandatory SIEM Alerts & Tamper-Evidence Drill (Pre-Production Sign-Off)

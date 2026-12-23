@@ -24,6 +24,7 @@ import argparse
 import os
 import statistics
 import sys
+import threading
 import time
 from datetime import date
 from decimal import Decimal
@@ -198,15 +199,40 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
                 nonlocal sql_count
                 sql_count += 1
 
+            # Wave 5 (RGR-P1-05): sample pg_locks WHERE NOT granted concurrently DURING post_depreciation_run()
+            stop_sampler = threading.Event()
+            live_peak_waits = 0
+            live_samples = 0
+
+            def _sample_locks() -> None:
+                nonlocal live_peak_waits, live_samples
+                with engine.connect() as monitor_conn:
+                    while not stop_sampler.is_set():
+                        cnt = int(
+                            monitor_conn.execute(text('SELECT COUNT(*) FROM pg_locks WHERE NOT granted')).scalar_one()
+                        )
+                        live_samples += 1
+                        if cnt > live_peak_waits:
+                            live_peak_waits = cnt
+                        stop_sampler.wait(0.01)
+
+            sampler_thread = threading.Thread(target=_sample_locks, daemon=True)
+            sampler_thread.start()
+
             event.listen(engine, 'before_cursor_execute', _count_sql)
             t_p0 = time.perf_counter()
-            posted_run, _ = post_depreciation_run(
-                db, company.id, book.id, run.id, maker.id, f'bench-post-{idx}'
-            )
-            t_p = time.perf_counter() - t_p0
-            event.remove(engine, 'before_cursor_execute', _count_sql)
+            try:
+                posted_run, _ = post_depreciation_run(
+                    db, company.id, book.id, run.id, maker.id, f'bench-post-{idx}'
+                )
+            finally:
+                t_p = time.perf_counter() - t_p0
+                event.remove(engine, 'before_cursor_execute', _count_sql)
+                stop_sampler.set()
+                sampler_thread.join(timeout=2.0)
+
             audit_after = db.scalar(select(func.count(models.AuditEvent.id))) or 0
-            ungranted_locks = db.execute(text('SELECT COUNT(*) FROM pg_locks WHERE NOT granted')).scalar_one()
+            ungranted_locks = live_peak_waits
 
             assert posted_run.status == 'posted'
             assert posted_run.posted_count == expected_eligible
@@ -220,7 +246,8 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
             print(
                 f'ITER={idx} PERIOD={period_label} ELIGIBLE={expected_eligible} CREATE_S={t_c:.4f} '
                 f'APPROVE_S={t_a:.4f} POST_S={t_p:.4f} POST_SQL={sql_count} '
-                f'POST_AUDIT_EVENTS={audit_after - audit_before} LOCK_WAITS={ungranted_locks}'
+                f'POST_AUDIT_EVENTS={audit_after - audit_before} LIVE_PEAK_LOCK_WAITS={ungranted_locks} '
+                f'LIVE_LOCK_SAMPLES={live_samples}'
             )
 
         db.execute(text('ANALYZE asset_depreciation_entries, asset_financials'))
@@ -267,7 +294,7 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description='PG16 1,000-asset mixed-workload batch depreciation benchmark (RSK-11).')
     parser.add_argument('--assets', type=int, default=1000)
-    parser.add_argument('--runs', type=int, default=3)
+    parser.add_argument('--runs', type=int, default=5)
     args = parser.parse_args()
     db_url = os.environ.get('TEST_DATABASE_URL', '')
     run_benchmark(db_url, args.assets, args.runs)

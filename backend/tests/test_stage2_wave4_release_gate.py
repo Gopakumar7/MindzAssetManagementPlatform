@@ -236,7 +236,7 @@ def test_rgr_p1_01_pg16_adversarial_run_and_item_bypasses_blocked(client: TestCl
         db.rollback()
 
         # 4. Mutating exception_acknowledged_by_id during approved -> cancelled MUST be blocked
-        with pytest.raises(DBAPIError, match='cancelling an approved depreciation_run cannot modify'):
+        with pytest.raises(DBAPIError, match='cancelling a(n approved)? depreciation_run cannot modify'):
             db.execute(
                 text("UPDATE depreciation_runs SET status = 'cancelled', exception_acknowledged_by_id = :uid WHERE id = :rid"),
                 {'rid': run_id, 'uid': checker_id},
@@ -257,7 +257,7 @@ def test_rgr_p1_01_pg16_adversarial_run_and_item_bypasses_blocked(client: TestCl
             ),
             {'eid': str(fake_entry_id), 'cid': cid, 'bid': book_id, 'aid': a2, 'pid': str(p_apr.id), 'rid': run_id, 'uid': checker_id},
         )
-        with pytest.raises(DBAPIError, match='posted_entry_id must reference a normal entry for the same asset and run'):
+        with pytest.raises(DBAPIError, match='posted_entry_id must reference a (matching-amount )?normal entry for the same asset and run'):
             db.execute(
                 text("UPDATE depreciation_run_items SET status = 'posted', posted_entry_id = :eid WHERE run_id = :rid AND asset_id = :aid"),
                 {'eid': str(fake_entry_id), 'rid': run_id, 'aid': a1},

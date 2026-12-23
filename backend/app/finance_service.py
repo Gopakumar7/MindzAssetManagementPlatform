@@ -251,7 +251,7 @@ def assert_period_open(
             )
             .with_for_update(read=True)
         )
-    if period_row is None:
+    else:
         period_row = db.scalar(
             select(AccountingPeriod)
             .where(
@@ -2327,8 +2327,9 @@ def adjust_financial_profile(
     # Tier 0: AssetBook (FOR KEY SHARE)
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
 
-    # Tier 1: AccountingPeriod (block prospective estimate adjustments when current UTC period is closed)
-    assert_period_open(db, company_id, datetime.now(timezone.utc).date().strftime('%Y-%m'), book_id=book.id)
+    # Tier 1: AccountingPeriod (block prospective estimate adjustments when current UTC date's period is non-open)
+    today_utc = datetime.now(timezone.utc).date()
+    assert_period_open(db, company_id, today_utc.strftime('%Y-%m'), book_id=book.id, target_date=today_utc)
 
     # Tier 2: Asset (FOR NO KEY UPDATE) before Tier 3: AssetFinancial (FOR UPDATE)
     asset = db.scalar(

@@ -88,7 +88,21 @@ def main() -> None:
             is_primary=True,
             status='active',
         )
-        db.add(book)
+        book_mgmt = models.AssetBook(
+            company_id=comp.id,
+            book_code='MGMT-IFRS',
+            name='Management IFRS Book',
+            book_type='group_reporting',
+            accounting_framework='IFRS',
+            currency='INR',
+            fiscal_year_start_month=4,
+            proration_mode='pro_rata_daily',
+            disposal_day_convention='inclusive',
+            effective_from=date(2026, 4, 1),
+            is_primary=False,
+            status='active',
+        )
+        db.add_all([book, book_mgmt])
         db.flush()
 
         cat = models.AssetCategory(company_id=comp.id, name='Servers & Compute', code='SRV')
@@ -96,6 +110,7 @@ def main() -> None:
         db.flush()
 
         generate_fiscal_year_periods(db, comp.id, 2026, maker.id, book_id=book.id)
+        generate_fiscal_year_periods(db, comp.id, 2026, maker.id, book_id=book_mgmt.id)
 
         a1 = models.Asset(
             id=uuid4(),
@@ -188,6 +203,7 @@ def main() -> None:
                 {
                     'company_id': str(comp.id),
                     'book_id': str(book.id),
+                    'secondary_book_id': str(book_mgmt.id),
                     'asset_disposal_id': str(a3.id),
                 }
             )

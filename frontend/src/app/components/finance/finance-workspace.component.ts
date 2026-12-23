@@ -127,6 +127,7 @@ export class FinanceWorkspaceComponent implements OnInit {
   private inspectRunReqSeq = 0;
   private previewRunReqSeq = 0;
   private periodsReqSeq = 0;
+  private allPeriodsReqSeq = 0;
   private recastsReqSeq = 0;
   private auditReqSeq = 0;
   private lastFocusedElement: HTMLElement | null = null;
@@ -447,7 +448,7 @@ export class FinanceWorkspaceComponent implements OnInit {
   }
 
   get openPeriods(): AccountingPeriod[] {
-    return this.periods.filter((p) => p.status === 'open');
+    return this.allBookPeriods.filter((p) => p.status === 'open');
   }
 
   get filteredAuditEvents(): AuditEventItem[] {
@@ -553,6 +554,7 @@ export class FinanceWorkspaceComponent implements OnInit {
 
   private resetBookScopedState(): void {
     this.contextSeq++;
+    this._confirmDialog = null;
     // RGR-P1-02: Reset submitting and all 7 book-scoped loading flags so superseded in-flight calls never deadlock the UI
     this.submitting = false;
     this.registerLoading = false;
@@ -788,6 +790,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: false,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         const reason = this.confirmDialog?.reason.trim() ?? '';
         const key = this.financeApi.generateIdempotencyKey('rev');
         this.submitting = true;
@@ -795,6 +798,7 @@ export class FinanceWorkspaceComponent implements OnInit {
           .reverseDepreciationEntry(this.companyId, bookId, entry.id, reason, key)
           .subscribe({
             next: (res) => {
+              if (ctx !== this.contextSeq) return;
               this.submitting = false;
               this.closeConfirmDialog();
               this.successMessage = `Reversal entry posted for ${res.period} (amount ${res.depreciation_amount}, seq #${res.ledger_sequence}).`;
@@ -803,6 +807,7 @@ export class FinanceWorkspaceComponent implements OnInit {
               this.loadOverviewData(bookId);
             },
             error: (err) => {
+              if (ctx !== this.contextSeq) return;
               this.submitting = false;
               this.closeConfirmDialog();
               this.errorMessage = this.extractError(err, 'Failed to reverse depreciation entry.');
@@ -837,6 +842,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: false,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         this.submitting = true;
         this.financeApi
           .suspendAssetHfs(this.companyId, bookId, asset.asset_id, {
@@ -845,6 +851,7 @@ export class FinanceWorkspaceComponent implements OnInit {
           })
           .subscribe({
             next: () => {
+              if (ctx !== this.contextSeq) return;
               this.submitting = false;
               this.closeConfirmDialog();
               this.hfsSuspendReason = '';
@@ -853,6 +860,7 @@ export class FinanceWorkspaceComponent implements OnInit {
               this.openAssetDetail({ ...asset, hfs_depreciation_suspended: true, hfs_classification_date: this.hfsSuspendDate, hfs_reason: reason });
             },
             error: (err) => {
+              if (ctx !== this.contextSeq) return;
               this.submitting = false;
               this.closeConfirmDialog();
               this.errorMessage = this.extractError(err, 'Failed to suspend asset as Held-for-Sale.');
@@ -884,6 +892,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       this.errorMessage = 'Change reason is required for WDV rate revision.';
       return;
     }
+    const ctx = this.contextSeq;
     this.clearMessages();
     this.submitting = true;
     this.financeApi
@@ -895,6 +904,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       })
       .subscribe({
         next: (res) => {
+          if (ctx !== this.contextSeq) return;
           this.submitting = false;
           this.lastWdvRevisionResult = res;
           this.wdvChangeReason = '';
@@ -902,6 +912,7 @@ export class FinanceWorkspaceComponent implements OnInit {
           if (this.selectedAsset) this.openAssetDetail(this.selectedAsset);
         },
         error: (err) => {
+          if (ctx !== this.contextSeq) return;
           this.submitting = false;
           this.errorMessage = this.extractError(err, 'Failed to revise WDV annual rate.');
         },
@@ -930,6 +941,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       this.errorMessage = 'Useful life months must be a positive integer.';
       return;
     }
+    const ctx = this.contextSeq;
     this.clearMessages();
     this.submitting = true;
     this.financeApi
@@ -942,6 +954,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       })
       .subscribe({
         next: (res) => {
+          if (ctx !== this.contextSeq) return;
           this.submitting = false;
           this.lastBasisCorrectionResult = res;
           this.basisApprovalIdInput = res.id;
@@ -950,6 +963,7 @@ export class FinanceWorkspaceComponent implements OnInit {
           if (this.selectedAsset) this.openAssetDetail(this.selectedAsset);
         },
         error: (err) => {
+          if (ctx !== this.contextSeq) return;
           this.submitting = false;
           this.errorMessage = this.extractError(err, 'Failed to request AD-15 basis correction.');
         },
@@ -963,17 +977,20 @@ export class FinanceWorkspaceComponent implements OnInit {
       this.errorMessage = 'Enter a valid Basis Correction Approval ID.';
       return;
     }
+    const ctx = this.contextSeq;
     this.clearMessages();
     this.submitting = true;
     this.financeApi
       .approveBasisCorrection(this.companyId, bookId, this.selectedAsset.asset_id, approvalId)
       .subscribe({
         next: (res) => {
+          if (ctx !== this.contextSeq) return;
           this.submitting = false;
           this.lastBasisCorrectionResult = res;
           this.successMessage = `Basis correction ${res.id} approved (status: ${res.status}).`;
         },
         error: (err) => {
+          if (ctx !== this.contextSeq) return;
           this.submitting = false;
           this.errorMessage = this.extractError(err, 'Failed to approve basis correction.');
         },
@@ -1004,12 +1021,14 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: false,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         const key = this.financeApi.generateIdempotencyKey('basis');
         this.submitting = true;
         this.financeApi
           .executeBasisCorrection(this.companyId, bookId, asset.asset_id, approvalId, key)
           .subscribe({
             next: (res) => {
+              if (ctx !== this.contextSeq) return;
               this.submitting = false;
               this.closeConfirmDialog();
               this.lastBasisCorrectionResult = res;
@@ -1018,6 +1037,7 @@ export class FinanceWorkspaceComponent implements OnInit {
               this.loadRegisterData(bookId);
             },
             error: (err) => {
+              if (ctx !== this.contextSeq) return;
               this.submitting = false;
               this.closeConfirmDialog();
               this.errorMessage = this.extractError(err, 'Failed to execute basis correction.');
@@ -1158,10 +1178,12 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: false,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         const reason = this.confirmDialog?.reason.trim() ?? '';
         this.submitting = true;
         this.financeApi.acknowledgeRunExceptions(this.companyId, bookId, run.id, reason).subscribe({
           next: (updated) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.selectedRun = updated;
@@ -1169,6 +1191,7 @@ export class FinanceWorkspaceComponent implements OnInit {
             this.loadRunsData(bookId);
           },
           error: (err) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.errorMessage = this.extractError(err, 'Failed to acknowledge run exceptions.');
@@ -1219,10 +1242,12 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: false,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         const key = this.financeApi.generateIdempotencyKey('run-post');
         this.submitting = true;
         this.financeApi.postDepreciationRun(this.companyId, bookId, run.id, key).subscribe({
           next: (updated) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.selectedRun = updated;
@@ -1232,6 +1257,7 @@ export class FinanceWorkspaceComponent implements OnInit {
             this.loadOverviewData(bookId);
           },
           error: (err) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.errorMessage = this.extractError(err, 'Failed to post depreciation run.');
@@ -1259,9 +1285,11 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: false,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         this.submitting = true;
         this.financeApi.cancelDepreciationRun(this.companyId, bookId, run.id).subscribe({
           next: (updated) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.selectedRun = updated;
@@ -1269,6 +1297,7 @@ export class FinanceWorkspaceComponent implements OnInit {
             this.loadRunsData(bookId);
           },
           error: (err) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.errorMessage = this.extractError(err, 'Failed to cancel depreciation run.');
@@ -1311,18 +1340,43 @@ export class FinanceWorkspaceComponent implements OnInit {
       });
   }
 
+  private refreshAllBookPeriods(bookId: string): void {
+    const ctx = this.contextSeq;
+    const req = ++this.allPeriodsReqSeq;
+    this.financeApi.listAccountingPeriods(this.companyId, bookId, {}).subscribe({
+      next: (periods) => {
+        if (ctx !== this.contextSeq || req !== this.allPeriodsReqSeq) return;
+        this.allBookPeriods = periods;
+      },
+      error: () => {
+        // Keep fail-closed state on error; never overwrite with stale data
+      },
+    });
+  }
+
+  private refreshPeriodsAfterMutation(bookId: string): void {
+    const isFiltered = Boolean(this.periodFyFilter.trim() || this.periodStatusFilter);
+    this.loadPeriodsData(bookId);
+    if (isFiltered) {
+      this.refreshAllBookPeriods(bookId);
+    }
+  }
+
   generateFiscalYear(): void {
     const bookId = this.bookContext.resolveExplicitBookId(this.companyId);
     if (!bookId || !this.generateFyYear) return;
+    const ctx = this.contextSeq;
     this.clearMessages();
     this.submitting = true;
     this.financeApi.generateFiscalYearPeriods(this.companyId, bookId, Number(this.generateFyYear)).subscribe({
       next: (created) => {
+        if (ctx !== this.contextSeq) return;
         this.submitting = false;
         this.successMessage = `Generated ${created.length} accounting periods for FY starting ${this.generateFyYear}.`;
-        this.loadPeriodsData(bookId);
+        this.refreshPeriodsAfterMutation(bookId);
       },
       error: (err) => {
+        if (ctx !== this.contextSeq) return;
         this.submitting = false;
         this.errorMessage = this.extractError(err, 'Unable to generate fiscal year periods.');
       },
@@ -1348,15 +1402,18 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: false,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         this.submitting = true;
         this.financeApi.closeAccountingPeriod(this.companyId, bookId, period.id).subscribe({
           next: () => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.successMessage = `Accounting period ${period.period} closed.`;
-            this.loadPeriodsData(bookId);
+            this.refreshPeriodsAfterMutation(bookId);
           },
           error: (err) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.errorMessage = this.extractError(err, 'Failed to close accounting period.');
@@ -1384,16 +1441,19 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: false,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         const reason = this.confirmDialog?.reason.trim() ?? '';
         this.submitting = true;
         this.financeApi.reopenAccountingPeriod(this.companyId, bookId, period.id, reason).subscribe({
           next: () => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.successMessage = `Accounting period ${period.period} reopened.`;
-            this.loadPeriodsData(bookId);
+            this.refreshPeriodsAfterMutation(bookId);
           },
           error: (err) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.errorMessage = this.extractError(err, 'Failed to reopen accounting period.');
@@ -1422,6 +1482,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: true,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         const reason = this.confirmDialog?.reason.trim() ?? '';
         const auditRef = this.confirmDialog?.auditRef.trim() ?? '';
         this.submitting = true;
@@ -1432,12 +1493,14 @@ export class FinanceWorkspaceComponent implements OnInit {
           })
           .subscribe({
             next: () => {
+              if (ctx !== this.contextSeq) return;
               this.submitting = false;
               this.closeConfirmDialog();
               this.successMessage = `Hard-lock requested for period ${period.period}. Awaiting independent checker approval.`;
-              this.loadPeriodsData(bookId);
+              this.refreshPeriodsAfterMutation(bookId);
             },
             error: (err) => {
+              if (ctx !== this.contextSeq) return;
               this.submitting = false;
               this.closeConfirmDialog();
               this.errorMessage = this.extractError(err, 'Failed to request period hard lock.');
@@ -1466,15 +1529,18 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: false,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         this.submitting = true;
         this.financeApi.approvePeriodHardLock(this.companyId, bookId, period.id).subscribe({
           next: () => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.successMessage = `Accounting period ${period.period} is now permanently hard-locked.`;
-            this.loadPeriodsData(bookId);
+            this.refreshPeriodsAfterMutation(bookId);
           },
           error: (err) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.errorMessage = this.extractError(err, 'Failed to approve period hard lock.');
@@ -1529,6 +1595,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       this.errorMessage = 'Lookback financial years must be an integer between 1 and 8.';
       return;
     }
+    const ctx = this.contextSeq;
     this.clearMessages();
     this.submitting = true;
     this.financeApi
@@ -1550,6 +1617,7 @@ export class FinanceWorkspaceComponent implements OnInit {
       })
       .subscribe({
         next: (res) => {
+          if (ctx !== this.contextSeq) return;
           this.submitting = false;
           this.lastLegalRecastResult = res;
           this.recastAuthIdInput = res.id;
@@ -1557,6 +1625,7 @@ export class FinanceWorkspaceComponent implements OnInit {
           this.loadLegalRecastsData(bookId);
         },
         error: (err) => {
+          if (ctx !== this.contextSeq) return;
           this.submitting = false;
           this.errorMessage = this.extractError(err, 'Failed to request legal recast authorization.');
         },
@@ -1570,15 +1639,18 @@ export class FinanceWorkspaceComponent implements OnInit {
       this.errorMessage = 'Enter a Legal Recast Authorization ID.';
       return;
     }
+    const ctx = this.contextSeq;
     this.clearMessages();
     this.submitting = true;
     this.financeApi.approveLegalRecast(this.companyId, bookId, authId).subscribe({
       next: (res) => {
+        if (ctx !== this.contextSeq) return;
         this.submitting = false;
         this.lastLegalRecastResult = res;
         this.successMessage = `Legal recast ${res.id} approved (expires: ${res.expires_at ?? 'N/A'}).`;
       },
       error: (err) => {
+        if (ctx !== this.contextSeq) return;
         this.submitting = false;
         this.errorMessage = this.extractError(err, 'Failed to approve legal recast authorization.');
       },
@@ -1608,10 +1680,12 @@ export class FinanceWorkspaceComponent implements OnInit {
       requireAuditRef: false,
       auditRef: '',
       action: () => {
+        const ctx = this.contextSeq;
         const key = this.financeApi.generateIdempotencyKey('recast');
         this.submitting = true;
         this.financeApi.executeLegalRecast(this.companyId, bookId, authId, key).subscribe({
           next: (res) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.lastLegalRecastResult = res;
@@ -1620,6 +1694,7 @@ export class FinanceWorkspaceComponent implements OnInit {
             this.loadOverviewData(bookId);
           },
           error: (err) => {
+            if (ctx !== this.contextSeq) return;
             this.submitting = false;
             this.closeConfirmDialog();
             this.errorMessage = this.extractError(err, 'Failed to execute legal recast.');
