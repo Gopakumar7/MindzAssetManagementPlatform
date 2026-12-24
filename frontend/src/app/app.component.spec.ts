@@ -49,10 +49,28 @@ describe('AppComponent', () => {
       status: 'ready',
       database: { available: true, message: 'database connection is healthy' }
     });
+
+    const profileRequest = httpTestingController.expectOne('/api/v1/security/profile');
+    expect(profileRequest.request.method).toBe('GET');
+    profileRequest.flush({
+      profile: 'base',
+      deployment_tier: 'free_oss',
+      mandatory_controls: { company_tenant_isolation: true },
+      capabilities: { local_authentication: true },
+      audit_policy: {
+        retention_days: 365,
+        forwarding_mode: 'none',
+        storage_assurance: 'local_append_only_not_worm',
+        db_persistence_policy: 'atomic_fail_closed',
+        external_forwarding_failure_policy: 'retry_then_log_and_metric_non_silent'
+      },
+      profile_change_policy: 'deployment_configuration_only'
+    });
     fixture.detectChanges();
 
     expect(fixture.nativeElement.querySelector('h1')?.textContent).toContain('System status');
     expect(fixture.nativeElement.textContent).toContain('Database readiness');
     expect(fixture.nativeElement.textContent).toContain('ready');
+    expect(fixture.nativeElement.textContent).toContain('Base — Free OSS');
   });
 });

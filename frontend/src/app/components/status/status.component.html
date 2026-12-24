@@ -33,4 +33,88 @@
       </div>
     </div>
   }
+
+  <section class="security-section" aria-labelledby="security-profile-heading">
+    <div class="section-header">
+      <p class="eyebrow">Deployment Security</p>
+      <h2 id="security-profile-heading">Security Profile &amp; Capabilities</h2>
+    </div>
+
+    @if (securityProfileLoading) {
+      <div class="state state-loading" role="status" aria-live="polite">
+        <span class="spinner" aria-hidden="true"></span>
+        <p>Loading active security profile…</p>
+      </div>
+    } @else if (securityProfileAuthRequired) {
+      <div class="state state-info" role="note">
+        <p>Sign in to view the active deployment security profile and enabled capabilities.</p>
+      </div>
+    } @else if (securityProfileError) {
+      <div class="state state-error" role="alert">
+        <p>{{ securityProfileError }}</p>
+      </div>
+    } @else if (securityProfile) {
+      <div class="status-grid">
+        <div class="status-panel profile-summary">
+          <p class="label">Active Security Profile</p>
+          <h3 data-testid="active-security-profile">{{ activeProfileDisplayName }}</h3>
+          <p class="meta">Read-only. Profile changes require a deployment configuration update.</p>
+        </div>
+
+        <div
+          class="status-panel"
+          [ngClass]="'assurance-' + auditStorageAssurance.tone"
+          data-testid="audit-storage-assurance"
+        >
+          <p class="label">Audit Storage Assurance</p>
+          <div class="inline-heading">
+            <h3>{{ auditStorageAssurance.title }}</h3>
+            <span class="badge" [ngClass]="'badge-' + auditStorageAssurance.tone">
+              {{ auditStorageAssurance.badge }}
+            </span>
+          </div>
+          <p class="meta">{{ auditStorageAssurance.description }}</p>
+        </div>
+      </div>
+
+      <section class="subsection" aria-labelledby="mandatory-controls-heading">
+        <h3 id="mandatory-controls-heading">Mandatory Security Controls</h3>
+        <p class="meta" data-testid="mandatory-controls-notice">
+          These controls are mandatory across all security profiles and cannot be disabled through profile configuration.
+        </p>
+        <ul class="mandatory-list" data-testid="mandatory-controls-list">
+          @for (control of mandatoryControlEntries; track control.key) {
+            <li class="mandatory-item">
+              <span>{{ control.label }}</span>
+              <span class="badge badge-enabled">{{ control.enabled ? 'Enabled' : 'Disabled' }}</span>
+            </li>
+          }
+        </ul>
+      </section>
+
+      <section class="subsection" aria-labelledby="capabilities-heading">
+        <h3 id="capabilities-heading">Enabled Capabilities</h3>
+        <div class="capability-grid" data-testid="capability-categories">
+          @for (category of capabilityCategories; track category.id) {
+            <article class="capability-card" [attr.data-category]="category.id">
+              <h4>{{ category.title }}</h4>
+              <ul class="capability-list">
+                @for (item of category.items; track item.key) {
+                  <li class="capability-row">
+                    <div>
+                      <span class="cap-label">{{ item.label }}</span>
+                      @if (item.detail) {
+                        <p class="cap-detail">{{ item.detail }}</p>
+                      }
+                    </div>
+                    <span class="badge" [ngClass]="'badge-' + item.tone">{{ item.status }}</span>
+                  </li>
+                }
+              </ul>
+            </article>
+          }
+        </div>
+      </section>
+    }
+  </section>
 </section>

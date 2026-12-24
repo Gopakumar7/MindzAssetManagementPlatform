@@ -1,105 +1,29 @@
-:host {
-  display: block;
-  width: 100%;
-}
-
-.status-card {
-  max-width: 900px;
-  margin: 2rem auto;
-  padding: 2rem;
-  border-radius: 20px;
-  background: #ffffff;
-  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.08);
-  border: 1px solid #e2e8f0;
-}
-
-.eyebrow {
-  margin: 0;
-  letter-spacing: 0.12em;
-  font-size: 0.72rem;
-  text-transform: uppercase;
-  color: #475569;
-}
-
-h1 {
-  margin-top: 0.4rem;
-  font-size: clamp(2rem, 4vw, 2.8rem);
-  color: #0f172a;
-}
-
-.status-grid {
-  display: grid;
-  gap: 1rem;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  margin-top: 1.5rem;
-}
-
-.status-panel {
-  padding: 1.25rem;
-  border-radius: 16px;
-  background: #f8fafc;
-  border: 1px solid #dfe7f1;
-}
-
-.status-panel.success {
-  border-color: #bbf7d0;
-  background: #f0fdf4;
-}
-
-.status-panel.warning {
-  border-color: #fed7aa;
-  background: #fff7ed;
-}
-
-.label {
-  margin: 0 0 0.5rem;
-  font-size: 0.8rem;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: #475569;
-}
-
-h2 {
-  margin: 0 0 0.5rem;
-}
-
-.state {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  margin-top: 1.5rem;
-  padding: 1rem 1.25rem;
-  border-radius: 12px;
-  background: #f8fafc;
-}
-
-.state-loading {
-  color: #334155;
-}
-
-.state-error {
-  background: #fef2f2;
-  color: #991b1b;
-}
-
-.spinner {
-  width: 1rem;
-  height: 1rem;
-  border: 2px solid rgba(15, 23, 42, 0.15);
-  border-top-color: #2563eb;
-  border-radius: 50%;
-  animation: spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@media (max-width: 640px) {
-  .status-card {
-    margin: 1rem;
-    padding: 1rem;
-  }
-}
+:host { display: block; width: 100%; }
+.status-card { max-width: 960px; margin: 2rem auto; padding: 2rem; border-radius: 20px; background: #fff; box-shadow: 0 12px 30px rgba(15, 23, 42, 0.08); border: 1px solid #e2e8f0; }
+.eyebrow, .label { margin: 0 0 0.4rem; letter-spacing: 0.1em; font-size: 0.74rem; text-transform: uppercase; color: #475569; }
+h1 { margin-top: 0.4rem; font-size: clamp(2rem, 4vw, 2.8rem); color: #0f172a; }
+h2, h3, h4 { margin: 0 0 0.45rem; color: #0f172a; }
+h3 { font-size: 1.05rem; }
+h4 { font-size: 0.92rem; }
+.status-grid, .capability-grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin-top: 1.25rem; }
+.status-panel, .capability-card { padding: 1.15rem; border-radius: 14px; background: #f8fafc; border: 1px solid #dfe7f1; }
+.status-panel.success, .assurance-verified { border-color: #bbf7d0; background: #f0fdf4; }
+.status-panel.warning, .assurance-caution { border-color: #fed7aa; background: #fff7ed; }
+.meta, .cap-detail { margin: 0.25rem 0 0; font-size: 0.85rem; color: #475569; }
+.security-section { margin-top: 2rem; padding-top: 1.5rem; border-top: 1px solid #e2e8f0; }
+.subsection { margin-top: 1.5rem; }
+.inline-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.mandatory-list, .capability-list { list-style: none; margin: 0.75rem 0 0; padding: 0; display: grid; gap: 0.5rem; }
+.mandatory-list { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.mandatory-item, .capability-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; padding: 0.5rem 0.75rem; border-radius: 10px; background: #fff; border: 1px solid #e2e8f0; font-size: 0.88rem; }
+.cap-label { font-weight: 500; color: #0f172a; }
+.badge { flex-shrink: 0; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.74rem; font-weight: 600; }
+.badge-enabled, .badge-verified { background: #dcfce7; color: #166534; }
+.badge-caution { background: #ffedd5; color: #9a3412; }
+.badge-neutral { background: #e2e8f0; color: #334155; }
+.badge-muted { background: #f1f5f9; color: #64748b; }
+.state { display: flex; align-items: center; gap: 0.75rem; margin-top: 1rem; padding: 1rem 1.25rem; border-radius: 12px; background: #f8fafc; color: #334155; }
+.state-error { background: #fef2f2; color: #991b1b; }
+.spinner { width: 1rem; height: 1rem; border: 2px solid rgba(15, 23, 42, 0.15); border-top-color: #2563eb; border-radius: 50%; animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (max-width: 640px) { .status-card { margin: 1rem; padding: 1rem; } }
