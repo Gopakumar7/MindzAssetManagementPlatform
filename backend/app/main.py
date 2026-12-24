@@ -6,11 +6,13 @@ from uuid import UUID, uuid4
 from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.api.v1.router import router as api_router
 from app.core.config import settings
 from app.core.logging_config import configure_logging
+from app.core.security_metrics import security_metrics
+from app.core.security_profile import security_profile_service
 from app.database import engine
 from app.scheduler import run_scheduler_loop
 
@@ -20,6 +22,13 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logger.info(
+        'Starting MindZen ALCM with security profile=%s (forwarding=%s, metrics=%s, retention_days=%d)',
+        security_profile_service.profile.value,
+        security_profile_service.effective_audit_forwarding_mode,
+        security_profile_service.metrics_enabled,
+        security_profile_service.audit_retention_days,
+    )
     stop_event = asyncio.Event()
     scheduler_task = None
     if settings.alert_schedule_enabled:
@@ -64,6 +73,7 @@ async def add_request_id(request: Request, call_next):
     request.state.request_id = request_id
     response = await call_next(request)
     response.headers['X-Request-ID'] = request_id
+    security_metrics.record_http_request(request.method, response.status_code)
     return response
 
 
@@ -84,3 +94,13 @@ app.include_router(api_router, prefix=settings.api_prefix)
 @app.get('/')
 async def root() -> dict[str, str]:
     return {'service': settings.app_title, 'status': 'running'}
+
+
+@app.get('/metrics', include_in_schema=False)
+async def prometheus_metrics() -> PlainTextResponse:
+    if not security_profile_service.metrics_enabled:
+        raise HTTPException(status_code=404, detail='Metrics endpoint is not enabled for this security profile')
+    return PlainTextResponse(
+        content=security_metrics.render_prometheus(security_profile_service.profile.value),
+        media_type='text/plain; version=0.0.4; charset=utf-8',
+    )

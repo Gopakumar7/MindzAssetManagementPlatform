@@ -3,10 +3,35 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
+import json
+import logging
+import time
+from typing import Any
 from uuid import UUID
 
+import httpx
 from sqlalchemy import event, inspect
 from sqlalchemy.orm import Session
+
+from app.core.config import Settings, settings
+from app.core.security_metrics import security_metrics
+
+logger = logging.getLogger(__name__)
+audit_stream_logger = logging.getLogger('mindzen.audit')
+
+_SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
+    'password',
+    'passwd',
+    'secret',
+    'token',
+    'csrf',
+    'cookie',
+    'authorization',
+    'api_key',
+    'apikey',
+    'private_key',
+    'access_key',
+)
 
 from app.models import (
     Asset,
@@ -262,6 +287,27 @@ _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
 }
 
 
+def _is_sensitive_key(key: str) -> bool:
+    normalized = key.strip().casefold()
+    return any(token in normalized for token in _SENSITIVE_KEY_TOKENS)
+
+
+def redact_sensitive(value: Any) -> Any:
+    """Recursively scrub sensitive fields from audit payloads before DB storage or forwarding."""
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for key, item in value.items():
+            key_str = str(key)
+            if _is_sensitive_key(key_str):
+                sanitized[key_str] = '[REDACTED]'
+            else:
+                sanitized[key_str] = redact_sensitive(item)
+        return sanitized
+    if isinstance(value, (list, tuple)):
+        return [redact_sensitive(item) for item in value]
+    return value
+
+
 def _json_value(value):
     if isinstance(value, (UUID, date, datetime, Decimal, Enum)):
         return str(value.value if isinstance(value, Enum) else value)
@@ -270,6 +316,127 @@ def _json_value(value):
     if isinstance(value, (list, tuple)):
         return [_json_value(item) for item in value]
     return value
+
+
+def _serialize_audit_event(event_row: AuditEvent) -> dict[str, Any]:
+    return {
+        'id': str(event_row.id) if event_row.id is not None else None,
+        'occurred_at': event_row.occurred_at.isoformat() if event_row.occurred_at else None,
+        'actor_id': str(event_row.actor_id) if event_row.actor_id is not None else None,
+        'company_id': str(event_row.company_id) if event_row.company_id is not None else None,
+        'action': event_row.action,
+        'entity_type': event_row.entity_type,
+        'entity_id': event_row.entity_id,
+        'outcome': event_row.outcome,
+        'request_id': event_row.request_id,
+        'changes': redact_sensitive(_json_value(event_row.changes)) if event_row.changes is not None else None,
+    }
+
+
+class AuditForwarder:
+    """Resilient, observable, retry-capable external audit event forwarder.
+
+    Database audit persistence remains atomic with the business transaction.
+    External forwarding executes post-commit and never silently swallows errors:
+    every retry and terminal failure is logged and counted in Prometheus metrics.
+    """
+
+    def __init__(self, cfg: Settings | None = None, http_client: httpx.Client | None = None) -> None:
+        self._cfg = cfg
+        self._http_client = http_client
+
+    @property
+    def cfg(self) -> Settings:
+        return self._cfg or settings
+
+    def forward_batch(self, events: list[dict[str, Any]]) -> bool:
+        if not events:
+            return True
+        mode = self.cfg.effective_audit_forwarding_mode
+        if mode == 'none':
+            for _ in events:
+                security_metrics.record_audit_forward('none', 'skipped')
+            return True
+
+        all_ok = True
+        for payload in events:
+            if not self._forward_single(mode, payload):
+                all_ok = False
+        return all_ok
+
+    def _forward_single(self, mode: str, payload: dict[str, Any]) -> bool:
+        sanitized_payload = redact_sensitive(payload)
+        if mode == 'stdout_json':
+            try:
+                audit_stream_logger.info(
+                    json.dumps(sanitized_payload, default=str, separators=(',', ':')),
+                    extra={'audit_event': sanitized_payload},
+                )
+                security_metrics.record_audit_forward('stdout_json', 'success')
+                return True
+            except Exception as exc:
+                err_msg = f'stdout_json audit forwarding failed: {exc}'
+                security_metrics.record_audit_forward('stdout_json', 'failure', err_msg)
+                logger.error(err_msg)
+                return False
+
+        if mode == 'webhook':
+            return self._forward_webhook(sanitized_payload)
+
+        err_msg = f'Unsupported audit forwarding mode: {mode}'
+        security_metrics.record_audit_forward(mode, 'failure', err_msg)
+        logger.error(err_msg)
+        return False
+
+    def _forward_webhook(self, payload: dict[str, Any]) -> bool:
+        url = (self.cfg.audit_forwarding_webhook_url or '').strip()
+        if not url:
+            err_msg = 'Webhook audit forwarding failed: AUDIT_FORWARDING_WEBHOOK_URL is not configured'
+            security_metrics.record_audit_forward('webhook', 'failure', err_msg)
+            logger.error(err_msg)
+            return False
+
+        headers = {'Content-Type': 'application/json'}
+        if self.cfg.audit_forwarding_webhook_token:
+            headers['Authorization'] = f'Bearer {self.cfg.audit_forwarding_webhook_token}'
+
+        max_retries = self.cfg.audit_forwarding_max_retries
+        backoff = self.cfg.audit_forwarding_retry_backoff_seconds
+        timeout = self.cfg.audit_forwarding_timeout_seconds
+        last_error = 'unknown_error'
+
+        for attempt in range(max_retries + 1):
+            try:
+                if self._http_client is not None:
+                    response = self._http_client.post(url, json=payload, headers=headers, timeout=timeout)
+                else:
+                    with httpx.Client(timeout=timeout) as client:
+                        response = client.post(url, json=payload, headers=headers)
+                if 200 <= response.status_code < 300:
+                    security_metrics.record_audit_forward('webhook', 'success')
+                    return True
+                last_error = f'HTTP {response.status_code}'
+            except Exception as exc:
+                last_error = f'{type(exc).__name__}: {exc}'
+
+            if attempt < max_retries:
+                security_metrics.record_audit_forward_retry('webhook')
+                logger.warning(
+                    'Audit webhook forwarding attempt %d/%d failed (%s); retrying',
+                    attempt + 1,
+                    max_retries + 1,
+                    last_error,
+                )
+                if backoff > 0:
+                    time.sleep(backoff * (2 ** attempt))
+
+        err_msg = f'Audit webhook forwarding exhausted {max_retries + 1} attempts: {last_error}'
+        security_metrics.record_audit_forward('webhook', 'failure', err_msg)
+        logger.error(err_msg)
+        return False
+
+
+_default_audit_forwarder = AuditForwarder()
 
 
 def record_security_event(
@@ -283,19 +450,35 @@ def record_security_event(
     outcome: str = 'success',
     changes: dict | None = None,
 ) -> None:
-    db.add(
-        AuditEvent(
-            occurred_at=datetime.now(timezone.utc),
-            actor_id=actor_id if actor_id is not None else db.info.get('audit_actor_id'),
-            company_id=company_id,
-            action=action,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            outcome=outcome,
-            request_id=db.info.get('audit_request_id'),
-            changes=changes,
-        )
+    sanitized_changes = redact_sensitive(_json_value(changes)) if changes is not None else None
+    occurred_at = datetime.now(timezone.utc)
+    resolved_actor_id = actor_id if actor_id is not None else db.info.get('audit_actor_id')
+    resolved_request_id = db.info.get('audit_request_id')
+    event_row = AuditEvent(
+        occurred_at=occurred_at,
+        actor_id=resolved_actor_id,
+        company_id=company_id,
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        outcome=outcome,
+        request_id=resolved_request_id,
+        changes=sanitized_changes,
     )
+    db.add(event_row)
+    pending: list[dict[str, Any]] = db.info.setdefault('_pending_audit_forward', [])
+    pending.append({
+        'occurred_at': occurred_at.isoformat(),
+        'actor_id': str(resolved_actor_id) if resolved_actor_id is not None else None,
+        'company_id': str(company_id) if company_id is not None else None,
+        'action': action,
+        'entity_type': entity_type,
+        'entity_id': entity_id,
+        'outcome': outcome,
+        'request_id': resolved_request_id,
+        'changes': sanitized_changes,
+    })
+    security_metrics.record_security_event(action, outcome)
 
 
 def _company_id(entity) -> UUID | None:
@@ -359,8 +542,29 @@ def audit_unit_of_work(db: Session) -> None:
                 company_id=_company_id(entity),
                 changes=changes,
             )
+    except Exception:
+        security_metrics.record_audit_db_write('failure')
+        logger.error('Atomic audit persistence failed before commit; aborting transaction', exc_info=True)
+        raise
     finally:
         db.info.pop('audit_in_progress', None)
+
+
+@event.listens_for(Session, 'after_commit')
+def forward_committed_audit_events(db: Session) -> None:
+    pending_payloads: list[dict[str, Any]] = db.info.pop('_pending_audit_forward', [])
+    if not pending_payloads:
+        return
+    for _ in pending_payloads:
+        security_metrics.record_audit_db_write('success')
+    _default_audit_forwarder.forward_batch(pending_payloads)
+
+
+@event.listens_for(Session, 'after_rollback')
+def clear_pending_audit_forward(db: Session) -> None:
+    pending_payloads: list[dict[str, Any]] = db.info.pop('_pending_audit_forward', [])
+    if pending_payloads:
+        security_metrics.record_audit_db_write('rollback')
 
 
 @event.listens_for(Session, 'before_flush')

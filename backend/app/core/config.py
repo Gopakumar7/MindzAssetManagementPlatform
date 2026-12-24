@@ -1,10 +1,14 @@
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+
+VALID_SECURITY_PROFILES = frozenset({'base', 'enhanced', 'enterprise'})
+VALID_AUDIT_FORWARDING_MODES = frozenset({'auto', 'none', 'stdout_json', 'webhook'})
 
 
 class Settings(BaseSettings):
@@ -16,6 +20,28 @@ class Settings(BaseSettings):
     cors_origins: str = Field(default='http://localhost:4200,http://127.0.0.1:4200', alias='CORS_ORIGINS')
     log_level: str = Field(default='INFO', alias='LOG_LEVEL')
     cookie_secure_setting: bool | None = Field(default=None, alias='COOKIE_SECURE')
+
+    # Configurable Security Profile (base | enhanced | enterprise)
+    security_profile: str = Field(default='base', alias='MINDZEN_SECURITY_PROFILE')
+    structured_logging_setting: bool | None = Field(default=None, alias='STRUCTURED_LOGGING_ENABLED')
+    metrics_enabled_setting: bool | None = Field(default=None, alias='METRICS_ENABLED')
+
+    # Audit Retention & External Forwarding
+    audit_retention_days: int = Field(default=365, alias='AUDIT_RETENTION_DAYS')
+    audit_forwarding_mode: str = Field(default='auto', alias='AUDIT_FORWARDING_MODE')
+    audit_forwarding_webhook_url: str | None = Field(default=None, alias='AUDIT_FORWARDING_WEBHOOK_URL')
+    audit_forwarding_webhook_token: str | None = Field(default=None, alias='AUDIT_FORWARDING_WEBHOOK_TOKEN')
+    audit_forwarding_timeout_seconds: float = Field(default=3.0, alias='AUDIT_FORWARDING_TIMEOUT_SECONDS')
+    audit_forwarding_max_retries: int = Field(default=3, alias='AUDIT_FORWARDING_MAX_RETRIES')
+    audit_forwarding_retry_backoff_seconds: float = Field(default=0.25, alias='AUDIT_FORWARDING_RETRY_BACKOFF_SECONDS')
+
+    # Optional Enterprise Integrations (all disabled by default; never required to run)
+    enterprise_sso_enabled: bool = Field(default=False, alias='ENTERPRISE_SSO_ENABLED')
+    enterprise_sso_issuer_url: str | None = Field(default=None, alias='ENTERPRISE_SSO_ISSUER_URL')
+    enterprise_siem_enabled: bool = Field(default=False, alias='ENTERPRISE_SIEM_ENABLED')
+    enterprise_s3_worm_enabled: bool = Field(default=False, alias='ENTERPRISE_S3_WORM_ENABLED')
+    enterprise_s3_worm_bucket: str | None = Field(default=None, alias='ENTERPRISE_S3_WORM_BUCKET')
+    enterprise_s3_worm_region: str | None = Field(default=None, alias='ENTERPRISE_S3_WORM_REGION')
 
     # Alert Schedule and Automation
     alert_schedule_enabled: bool = Field(default=True, alias='ALERT_SCHEDULE_ENABLED')
@@ -38,12 +64,107 @@ class Settings(BaseSettings):
     def normalized_app_env(self) -> str:
         return self.app_env.strip().casefold()
 
+    @property
+    def normalized_security_profile(self) -> str:
+        return self.security_profile.strip().casefold()
+
+    @property
+    def effective_audit_forwarding_mode(self) -> str:
+        mode = self.audit_forwarding_mode.strip().casefold()
+        if mode == 'auto':
+            return 'none' if self.normalized_security_profile == 'base' else 'stdout_json'
+        return mode
+
+    @property
+    def structured_logging_enabled(self) -> bool:
+        if self.structured_logging_setting is not None:
+            return self.structured_logging_setting
+        return self.normalized_security_profile in {'enhanced', 'enterprise'}
+
+    @property
+    def metrics_enabled(self) -> bool:
+        if self.metrics_enabled_setting is not None:
+            return self.metrics_enabled_setting
+        return self.normalized_security_profile in {'enhanced', 'enterprise'}
+
+    @model_validator(mode='after')
+    def validate_security_profile_configuration(self) -> 'Settings':
+        profile = self.normalized_security_profile
+        if profile not in VALID_SECURITY_PROFILES:
+            allowed = ', '.join(sorted(VALID_SECURITY_PROFILES))
+            raise ValueError(
+                f"Invalid MINDZEN_SECURITY_PROFILE '{self.security_profile}'. "
+                f'Supported values are: {allowed}.'
+            )
+
+        if not (30 <= self.audit_retention_days <= 3650):
+            raise ValueError(
+                'AUDIT_RETENTION_DAYS must be between 30 and 3650 days.'
+            )
+
+        mode = self.audit_forwarding_mode.strip().casefold()
+        if mode not in VALID_AUDIT_FORWARDING_MODES:
+            allowed_modes = ', '.join(sorted(VALID_AUDIT_FORWARDING_MODES))
+            raise ValueError(
+                f"Invalid AUDIT_FORWARDING_MODE '{self.audit_forwarding_mode}'. "
+                f'Supported values are: {allowed_modes}.'
+            )
+
+        if profile == 'base' and mode == 'webhook':
+            raise ValueError(
+                "AUDIT_FORWARDING_MODE='webhook' requires MINDZEN_SECURITY_PROFILE='enhanced' or 'enterprise'."
+            )
+
+        if not (0.1 <= self.audit_forwarding_timeout_seconds <= 30.0):
+            raise ValueError('AUDIT_FORWARDING_TIMEOUT_SECONDS must be between 0.1 and 30.0.')
+
+        if not (0 <= self.audit_forwarding_max_retries <= 5):
+            raise ValueError('AUDIT_FORWARDING_MAX_RETRIES must be between 0 and 5.')
+
+        if not (0.0 <= self.audit_forwarding_retry_backoff_seconds <= 5.0):
+            raise ValueError('AUDIT_FORWARDING_RETRY_BACKOFF_SECONDS must be between 0.0 and 5.0.')
+
+        if mode == 'webhook':
+            url = (self.audit_forwarding_webhook_url or '').strip()
+            parsed_webhook = urlparse(url)
+            if parsed_webhook.scheme not in {'http', 'https'} or not parsed_webhook.netloc:
+                raise ValueError(
+                    "AUDIT_FORWARDING_WEBHOOK_URL must be a valid http(s) URL when AUDIT_FORWARDING_MODE='webhook'."
+                )
+            if self.normalized_app_env in {'production', 'prod'} and parsed_webhook.scheme != 'https':
+                raise ValueError(
+                    'Production configuration error: AUDIT_FORWARDING_WEBHOOK_URL must use https:// in production.'
+                )
+
+        if profile != 'enterprise':
+            if self.enterprise_sso_enabled or self.enterprise_siem_enabled or self.enterprise_s3_worm_enabled:
+                raise ValueError(
+                    'Enterprise integrations (ENTERPRISE_SSO_ENABLED, ENTERPRISE_SIEM_ENABLED, '
+                    'ENTERPRISE_S3_WORM_ENABLED) require MINDZEN_SECURITY_PROFILE=enterprise.'
+                )
+
+        if self.enterprise_sso_enabled:
+            issuer = (self.enterprise_sso_issuer_url or '').strip()
+            parsed_issuer = urlparse(issuer)
+            if parsed_issuer.scheme != 'https' or not parsed_issuer.netloc:
+                raise ValueError(
+                    'ENTERPRISE_SSO_ISSUER_URL must be a valid https:// URL when ENTERPRISE_SSO_ENABLED=true.'
+                )
+
+        if self.enterprise_s3_worm_enabled:
+            if not (self.enterprise_s3_worm_bucket or '').strip() or not (self.enterprise_s3_worm_region or '').strip():
+                raise ValueError(
+                    'ENTERPRISE_S3_WORM_BUCKET and ENTERPRISE_S3_WORM_REGION are required '
+                    'when ENTERPRISE_S3_WORM_ENABLED=true.'
+                )
+
+        return self
+
     @model_validator(mode='after')
     def validate_production_configuration(self) -> 'Settings':
         is_production = self.normalized_app_env in {'production', 'prod'}
         if is_production:
             insecure_defaults = {'change_me', 'password', 'admin', 'root', '123456'}
-            from urllib.parse import urlparse
             try:
                 parsed = urlparse(self.database_url)
                 if parsed.password and parsed.password.casefold() in insecure_defaults:

@@ -29,6 +29,7 @@ from app.models import (
     UserInvitation,
     role_permissions,
 )
+from app.core.security_profile import security_profile_service
 from app.schemas import (
     AuditEventRead,
     InvitationCreateRequest,
@@ -39,6 +40,7 @@ from app.schemas import (
     MembershipUpdateRequest,
     RolePermissionsUpdateRequest,
     RoleRead,
+    SecurityProfileRead,
 )
 from app.security import (
     CurrentActor,
@@ -54,6 +56,18 @@ from app.security import (
 )
 
 router = APIRouter(prefix='/security', tags=['security administration'])
+
+
+@router.get('/profile', response_model=SecurityProfileRead)
+def read_security_profile(
+    actor: CurrentActor = Depends(current_actor),
+):
+    """Return the active, deployment-configured security profile and enabled capabilities.
+
+    Read-only: profile changes require an explicit deployment/configuration change.
+    """
+    _ = actor
+    return security_profile_service.to_descriptor()
 
 
 @router.get('/companies/{company_id}/roles', response_model=list[RoleRead])

@@ -24,6 +24,23 @@ class ReadinessResponse(BaseModel):
     database: DatabaseHealthResponse
 
 
+class SecurityProfileAuditPolicyRead(BaseModel):
+    retention_days: int
+    forwarding_mode: str
+    storage_assurance: str
+    db_persistence_policy: str
+    external_forwarding_failure_policy: str
+
+
+class SecurityProfileRead(BaseModel):
+    profile: str
+    deployment_tier: str
+    mandatory_controls: dict[str, bool]
+    capabilities: dict[str, bool]
+    audit_policy: SecurityProfileAuditPolicyRead
+    profile_change_policy: str
+
+
 class Record(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
