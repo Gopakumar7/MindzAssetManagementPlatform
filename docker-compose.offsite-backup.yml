@@ -1,0 +1,56 @@
+# MindZen ALCM — Optional Encrypted Off-site Backup Replication Overlay (Free OSS)
+#
+# Opt-in only. Does not start in default Base or Enhanced Compose deployments.
+# Publishes zero ports, mounts zero Docker socket, runs non-root with read-only rootfs.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.offsite-backup.yml \
+#     --profile offsite-backup run --rm offsite-backup \
+#     python -m app.cli.backup_dr offsite-upload /backups/<archive>.dump
+#
+# Required environment variables (set in .env, never commit secrets):
+#   BACKUP_REMOTE_ENDPOINT
+#   BACKUP_REMOTE_BUCKET
+#   BACKUP_REMOTE_ACCESS_KEY
+#   BACKUP_REMOTE_SECRET_KEY
+#   BACKUP_ENCRYPTION_KEY
+
+services:
+  offsite-backup:
+    image: ${BACKEND_IMAGE:-mindzassetmanagementplatform-backend}:${IMAGE_TAG:-latest}
+    build:
+      context: ./backend
+      args:
+        GIT_SHA: ${GIT_SHA:-local}
+    profiles:
+      - offsite-backup
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,noexec,nosuid,nodev
+    mem_limit: 512m
+    cpus: '0.5'
+    environment:
+      BACKUP_REMOTE_ENABLED: "true"
+      BACKUP_REMOTE_PROVIDER: ${BACKUP_REMOTE_PROVIDER:-s3_compatible}
+      BACKUP_REMOTE_ENDPOINT: ${BACKUP_REMOTE_ENDPOINT:?Set BACKUP_REMOTE_ENDPOINT in .env}
+      BACKUP_REMOTE_BUCKET: ${BACKUP_REMOTE_BUCKET:?Set BACKUP_REMOTE_BUCKET in .env}
+      BACKUP_REMOTE_PREFIX: ${BACKUP_REMOTE_PREFIX:-mindzen-backups}
+      BACKUP_REMOTE_ACCESS_KEY: ${BACKUP_REMOTE_ACCESS_KEY:?Set BACKUP_REMOTE_ACCESS_KEY in .env}
+      BACKUP_REMOTE_SECRET_KEY: ${BACKUP_REMOTE_SECRET_KEY:?Set BACKUP_REMOTE_SECRET_KEY in .env}
+      BACKUP_REMOTE_REGION: ${BACKUP_REMOTE_REGION:-us-east-1}
+      BACKUP_REMOTE_TIMEOUT_SECONDS: ${BACKUP_REMOTE_TIMEOUT_SECONDS:-30}
+      BACKUP_REMOTE_RETENTION_COUNT: ${BACKUP_REMOTE_RETENTION_COUNT:-30}
+      BACKUP_REMOTE_RETENTION_DAYS: ${BACKUP_REMOTE_RETENTION_DAYS:-90}
+      BACKUP_REMOTE_DELETE_ENABLED: ${BACKUP_REMOTE_DELETE_ENABLED:-false}
+      BACKUP_ENCRYPTION_ENABLED: "true"
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:?Set BACKUP_ENCRYPTION_KEY in .env}
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://mindzen:change_me@postgres:5432/mindzen}
+    volumes:
+      - ${BACKUP_HOST_DIR:-./backups}:/backups:ro
+    command: ["python", "-m", "app.cli.backup_dr", "offsite-retention", "--dry-run"]

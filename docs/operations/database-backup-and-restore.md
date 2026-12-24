@@ -209,6 +209,76 @@ python -m app.cli.backup_dr retention --backup-dir backups --dry-run
 | **RPO (Recovery Point Objective)** | **24 hours** (daily scheduled logical backup) | Configurable via external scheduler/cron frequency; logical `pg_dump` alone does not provide continuous WAL PITR. |
 | **RTO (Recovery Time Objective)** | **1–4 hours** (manual operator cutover) | Depends on database size, operator response time, and storage throughput; not a benchmarked SLA guarantee. |
 
+---
+
+## 12. Encrypted Off-site Backup Replication & Remote Recovery (Stage 3C)
+
+Off-site replication is **optional** and disabled by default (`BACKUP_REMOTE_ENABLED=false`). Base and Enhanced profiles operate normally without any remote storage provider.
+
+### 12.1 Six Distinct Operational States
+
+Never equate an upload with proven remote recoverability:
+
+| # | State | Meaning |
+|---|---|---|
+| 1 | `backup_created` | Local `pg_dump -Fc` archive written atomically to a timestamped filename. |
+| 2 | `backup_integrity_checked` | Local archive passed non-zero size, SHA-256, and `pg_restore --list` TOC verification. |
+| 3 | `backup_encrypted` | Archive encrypted client-side with AES-256-GCM (fresh 96-bit CSPRNG nonce + authenticated AAD). |
+| 4 | `backup_uploaded` | Encrypted object uploaded to a unique remote key without overwriting existing objects. |
+| 5 | `remote_integrity_verified` | Remote object existence, size, and metadata confirmed, then **downloaded into an isolated temp workspace, decrypted, SHA-256 verified, and `pg_restore --list` verified**. |
+| 6 | `remote_restore_verified` | Downloaded and decrypted remote backup restored into a **clean disposable PostgreSQL 16 instance** and passed all Stage 3B schema, migration, constraint, trigger, sequence, tenant (active + inactive), and ORM query checks. |
+
+### 12.2 Supported Remote Storage Architecture
+
+- Provider-neutral `RemoteBackupStore` interface with an S3-compatible implementation (`S3CompatibleBackupStore`, AWS SigV4 over `httpx`).
+- Compatible with self-hosted **MinIO** (free OSS) and other S3-compatible object stores.
+- Unique object keys (`<BACKUP_REMOTE_PREFIX>/<archive>.dump.enc`); overwrites are rejected (`RemoteObjectExistsError`).
+
+### 12.3 Client-Side Encryption & Key Management
+
+- **Algorithm:** AES-256-GCM via PyCA `cryptography` (`AESGCM`) with a fresh 96-bit CSPRNG nonce (`os.urandom(12)`) per backup and authenticated AAD binding envelope version, algorithm, archive filename, and plaintext SHA-256.
+- **Key Storage Rules:**
+  - Generate a 256-bit key: `python -c "import secrets, base64; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"`.
+  - Supply `BACKUP_ENCRYPTION_KEY` via secret manager or protected `.env` (never committed to Git, never stored beside backups, never written to metadata or logs).
+- **Key Rotation:** Assign a non-sensitive `--key-id` label when uploading with a new key, retain prior keys in your secret manager until all backups encrypted under the old key age out, and test decryption of old archives before retiring an old key.
+- **Key-Loss Implication:** **Loss of `BACKUP_ENCRYPTION_KEY` renders all encrypted off-site backups permanently unrecoverable.** Store recovery copies in a separate, access-controlled vault (e.g., offline HSM/vault or split-custody secret manager).
+- **Provider Encryption-at-Rest:** Client-side encryption protects payload confidentiality before upload; do not claim server-side provider encryption-at-rest unless independently configured and verified on the storage provider.
+
+### 12.4 Off-site Commands & Optional Compose Overlay
+
+```bash
+# Encrypt, upload, download-back, decrypt, and verify remote integrity
+python -m app.cli.backup_dr offsite-upload backups/<archive>.dump
+
+# Download, decrypt, restore into a clean disposable PG16 instance, and verify
+python -m app.cli.backup_dr offsite-verify-restore mindzen-backups/<archive>.dump.enc
+
+# Download and decrypt to an explicit local path for controlled DR recovery
+python -m app.cli.backup_dr offsite-download mindzen-backups/<archive>.dump.enc --output /tmp/recovered.dump
+
+# Evaluate remote retention safely (deletion is disabled by default)
+python -m app.cli.backup_dr offsite-retention --dry-run
+
+# Optional Docker Compose off-site overlay (opt-in profile, no Docker socket, no ports)
+docker compose -f docker-compose.yml -f docker-compose.offsite-backup.yml \
+  --profile offsite-backup run --rm offsite-backup \
+  python -m app.cli.backup_dr offsite-upload /backups/<archive>.dump
+```
+
+### 12.5 Versioning vs. Retention vs. Object Lock vs. Immutability
+
+These controls are **not interchangeable**:
+
+- **Versioning:** Keeps previous object versions on overwrite/delete, but a privileged credential with `DeleteObjectVersion` can still permanently erase versions.
+- **Retention (Lifecycle / App Pruning):** Automated expiration rules that *delete* old objects after a count/age threshold; provides storage hygiene, not tamper-proofing. Remote deletion in MindZen is **disabled by default** (`BACKUP_REMOTE_DELETE_ENABLED=false`), separate from local retention, and always preserves at least the newest remote backup.
+- **Object Lock:** Storage-engine feature (supported on MinIO with Object Lock enabled at bucket creation, or AWS S3 Object Lock) that prevents object version deletion until a retention date.
+- **Immutability (WORM):** Verified enforcement (e.g., Object Lock in `COMPLIANCE` mode) where even privileged operators cannot shorten retention or delete objects. **MindZen does not claim immutable off-site backups unless Object Lock / WORM is independently configured and verified on the target bucket.**
+
+### 12.6 Known Limitations
+
+- Off-site logical replication is **not** equivalent to continuous WAL Point-in-Time Recovery (PITR).
+- Actual remote download, decryption, and restore times (RTO) depend on archive size and WAN bandwidth and must be measured operationally.
+
 - Store `.dump` files in `backups/` (gitignored) with restricted host filesystem permissions; never commit backups to Git.
 - Never embed database passwords in runbooks, commit messages, logs, or screenshots. Pass credentials strictly via environment variables or `.env` files excluded from version control.
 - Encrypt backups at rest when copying to off-host or cloud storage.

@@ -52,6 +52,22 @@ class Settings(BaseSettings):
     backup_min_free_space_mb: int = Field(default=256, alias='BACKUP_MIN_FREE_SPACE_MB')
     backup_schedule_cron: str | None = Field(default=None, alias='BACKUP_SCHEDULE_CRON')
 
+    # Optional Encrypted Off-site Backup Replication (disabled by default)
+    backup_remote_enabled: bool = Field(default=False, alias='BACKUP_REMOTE_ENABLED')
+    backup_remote_provider: str = Field(default='s3_compatible', alias='BACKUP_REMOTE_PROVIDER')
+    backup_remote_endpoint: str | None = Field(default=None, alias='BACKUP_REMOTE_ENDPOINT')
+    backup_remote_bucket: str | None = Field(default=None, alias='BACKUP_REMOTE_BUCKET')
+    backup_remote_prefix: str = Field(default='mindzen-backups', alias='BACKUP_REMOTE_PREFIX')
+    backup_remote_access_key: str | None = Field(default=None, alias='BACKUP_REMOTE_ACCESS_KEY')
+    backup_remote_secret_key: str | None = Field(default=None, alias='BACKUP_REMOTE_SECRET_KEY')
+    backup_remote_region: str = Field(default='us-east-1', alias='BACKUP_REMOTE_REGION')
+    backup_remote_timeout_seconds: float = Field(default=30.0, alias='BACKUP_REMOTE_TIMEOUT_SECONDS')
+    backup_remote_retention_count: int = Field(default=30, alias='BACKUP_REMOTE_RETENTION_COUNT')
+    backup_remote_retention_days: int = Field(default=90, alias='BACKUP_REMOTE_RETENTION_DAYS')
+    backup_remote_delete_enabled: bool = Field(default=False, alias='BACKUP_REMOTE_DELETE_ENABLED')
+    backup_encryption_enabled: bool = Field(default=False, alias='BACKUP_ENCRYPTION_ENABLED')
+    backup_encryption_key: str | None = Field(default=None, alias='BACKUP_ENCRYPTION_KEY')
+
     # Alert Schedule and Automation
     alert_schedule_enabled: bool = Field(default=True, alias='ALERT_SCHEDULE_ENABLED')
     alert_schedule_interval_seconds: int = Field(default=3600, alias='ALERT_SCHEDULE_INTERVAL_SECONDS')
@@ -182,6 +198,59 @@ class Settings(BaseSettings):
             if len(parts) != 5:
                 raise ValueError(
                     'BACKUP_SCHEDULE_CRON must be a standard 5-field cron expression (e.g. "0 2 * * *").'
+                )
+
+        if not (1.0 <= self.backup_remote_timeout_seconds <= 300.0):
+            raise ValueError('BACKUP_REMOTE_TIMEOUT_SECONDS must be between 1.0 and 300.0.')
+        if not (1 <= self.backup_remote_retention_count <= 3650):
+            raise ValueError('BACKUP_REMOTE_RETENTION_COUNT must be between 1 and 3650.')
+        if not (1 <= self.backup_remote_retention_days <= 3650):
+            raise ValueError('BACKUP_REMOTE_RETENTION_DAYS must be between 1 and 3650.')
+
+        if self.backup_remote_enabled:
+            provider = (self.backup_remote_provider or '').strip().casefold()
+            if provider != 's3_compatible':
+                raise ValueError(
+                    f"Unsupported BACKUP_REMOTE_PROVIDER '{self.backup_remote_provider}'. Supported: s3_compatible."
+                )
+            endpoint = (self.backup_remote_endpoint or '').strip()
+            parsed_ep = urlparse(endpoint)
+            if parsed_ep.scheme not in {'http', 'https'} or not parsed_ep.netloc:
+                raise ValueError('BACKUP_REMOTE_ENDPOINT must be a valid http(s):// URL when BACKUP_REMOTE_ENABLED=true.')
+            if self.normalized_app_env in {'production', 'prod'} and parsed_ep.scheme != 'https':
+                raise ValueError('Production configuration error: BACKUP_REMOTE_ENDPOINT must use https:// in production.')
+            if not (self.backup_remote_bucket or '').strip():
+                raise ValueError('BACKUP_REMOTE_BUCKET is required when BACKUP_REMOTE_ENABLED=true.')
+            if not (self.backup_remote_access_key or '').strip() or not (self.backup_remote_secret_key or '').strip():
+                raise ValueError(
+                    'BACKUP_REMOTE_ACCESS_KEY and BACKUP_REMOTE_SECRET_KEY are required when BACKUP_REMOTE_ENABLED=true.'
+                )
+            if not self.backup_encryption_enabled:
+                raise ValueError(
+                    'BACKUP_ENCRYPTION_ENABLED=true is mandatory when BACKUP_REMOTE_ENABLED=true.'
+                )
+
+        if self.backup_encryption_enabled:
+            raw_key = (self.backup_encryption_key or '').strip()
+            if not raw_key:
+                raise ValueError('BACKUP_ENCRYPTION_KEY is required when BACKUP_ENCRYPTION_ENABLED=true.')
+            import base64
+            key_ok = False
+            if len(raw_key) == 64:
+                try:
+                    key_ok = len(bytes.fromhex(raw_key)) == 32
+                except ValueError:
+                    key_ok = False
+            if not key_ok:
+                try:
+                    padded = raw_key + '=' * (-len(raw_key) % 4)
+                    decoded = base64.urlsafe_b64decode(padded.encode('ascii'))
+                    key_ok = len(decoded) == 32
+                except Exception:
+                    key_ok = False
+            if not key_ok:
+                raise ValueError(
+                    'BACKUP_ENCRYPTION_KEY must decode to exactly 32 bytes (256-bit key in base64/base64url or 64-char hex).'
                 )
 
         return self
