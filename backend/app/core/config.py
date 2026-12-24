@@ -43,6 +43,15 @@ class Settings(BaseSettings):
     enterprise_s3_worm_bucket: str | None = Field(default=None, alias='ENTERPRISE_S3_WORM_BUCKET')
     enterprise_s3_worm_region: str | None = Field(default=None, alias='ENTERPRISE_S3_WORM_REGION')
 
+    # Backup & Disaster Recovery Configuration (free OSS / PostgreSQL-native)
+    backup_enabled: bool = Field(default=False, alias='BACKUP_ENABLED')
+    backup_dir: str = Field(default='backups', alias='BACKUP_DIR')
+    backup_retention_count: int = Field(default=14, alias='BACKUP_RETENTION_COUNT')
+    backup_retention_days: int = Field(default=30, alias='BACKUP_RETENTION_DAYS')
+    backup_max_storage_mb: int = Field(default=2048, alias='BACKUP_MAX_STORAGE_MB')
+    backup_min_free_space_mb: int = Field(default=256, alias='BACKUP_MIN_FREE_SPACE_MB')
+    backup_schedule_cron: str | None = Field(default=None, alias='BACKUP_SCHEDULE_CRON')
+
     # Alert Schedule and Automation
     alert_schedule_enabled: bool = Field(default=True, alias='ALERT_SCHEDULE_ENABLED')
     alert_schedule_interval_seconds: int = Field(default=3600, alias='ALERT_SCHEDULE_INTERVAL_SECONDS')
@@ -156,6 +165,23 @@ class Settings(BaseSettings):
                 raise ValueError(
                     'ENTERPRISE_S3_WORM_BUCKET and ENTERPRISE_S3_WORM_REGION are required '
                     'when ENTERPRISE_S3_WORM_ENABLED=true.'
+                )
+
+        if not (self.backup_dir or '').strip():
+            raise ValueError('BACKUP_DIR must not be empty.')
+        if not (1 <= self.backup_retention_count <= 365):
+            raise ValueError('BACKUP_RETENTION_COUNT must be between 1 and 365.')
+        if not (1 <= self.backup_retention_days <= 3650):
+            raise ValueError('BACKUP_RETENTION_DAYS must be between 1 and 3650.')
+        if self.backup_max_storage_mb < 64:
+            raise ValueError('BACKUP_MAX_STORAGE_MB must be at least 64 MB.')
+        if self.backup_min_free_space_mb < 32:
+            raise ValueError('BACKUP_MIN_FREE_SPACE_MB must be at least 32 MB.')
+        if self.backup_schedule_cron is not None:
+            parts = self.backup_schedule_cron.strip().split()
+            if len(parts) != 5:
+                raise ValueError(
+                    'BACKUP_SCHEDULE_CRON must be a standard 5-field cron expression (e.g. "0 2 * * *").'
                 )
 
         return self

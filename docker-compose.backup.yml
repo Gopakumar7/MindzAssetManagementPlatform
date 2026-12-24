@@ -1,0 +1,62 @@
+# MindZen ALCM — Optional PostgreSQL Backup Service Overlay (Free OSS)
+#
+# Runs independently of the default application runtime and independently of the
+# Enhanced observability stack. Never mounts the Docker socket and publishes zero ports.
+#
+# Usage (on-demand backup):
+#   docker compose -f docker-compose.yml -f docker-compose.backup.yml --profile backup run --rm backup
+#
+# Required environment variables (set in .env, never commit secrets):
+#   BACKUP_DB_USER     (least-privilege read-only PostgreSQL role recommended)
+#   BACKUP_DB_PASSWORD
+
+services:
+  backup:
+    image: postgres:16-alpine
+    profiles:
+      - backup
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    mem_limit: 256m
+    cpus: '0.5'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: ${BACKUP_DB_HOST:-postgres}
+      PGPORT: ${BACKUP_DB_PORT:-5432}
+      PGDATABASE: ${BACKUP_DB_NAME:-mindzen}
+      PGUSER: ${BACKUP_DB_USER:?Set BACKUP_DB_USER in .env}
+      PGPASSWORD: ${BACKUP_DB_PASSWORD:?Set BACKUP_DB_PASSWORD in .env}
+    volumes:
+      - ${BACKUP_HOST_DIR:-./backups}:/backups
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        umask 077
+        TS="$$(date -u +%Y%m%dT%H%M%SZ)"
+        RAND="$$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
+        FNAME="mindzen_$${PGDATABASE}_$${TS}_$${RAND}.dump"
+        TMP="/backups/.$${FNAME}.tmp"
+        FINAL="/backups/$${FNAME}"
+        META="/backups/mindzen_$${PGDATABASE}_$${TS}_$${RAND}.metadata.json"
+        cleanup() { rm -f "$$TMP"; }
+        trap cleanup EXIT INT TERM
+        pg_dump -Fc --no-owner --no-privileges -f "$$TMP"
+        test -s "$$TMP"
+        mv "$$TMP" "$$FINAL"
+        pg_restore --list "$$FINAL" >/dev/null
+        SHA="$$(sha256sum "$$FINAL" | awk '{print $$1}')"
+        SIZE="$$(wc -c < "$$FINAL" | tr -d ' ')"
+        VER="$$(pg_dump --version)"
+        printf '{"state":"backup_integrity_checked","backup_filename":"%s","timestamp_utc":"%s","database_identifier":"%s","backup_format":"postgresql_custom_fc","file_size_bytes":%s,"sha256":"%s","tool_version":"%s","completion_status":"success","storage_assurance":"local_filesystem_not_immutable"}\n' \
+          "$$FNAME" "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$PGDATABASE" "$$SIZE" "$$SHA" "$$VER" > "$$META"
+        echo "BACKUP_VERIFIED filename=$$FNAME size=$$SIZE sha256=$$SHA"

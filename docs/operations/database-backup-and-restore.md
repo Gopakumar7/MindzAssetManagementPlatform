@@ -148,6 +148,67 @@ In the event of a failed migration or data incident requiring rollback:
 
 ## 10. Security Considerations
 
+- **Restrictive permissions:** Backup directories use `0700` and backup archives/metadata use `0600` (POSIX `umask 077`). Never store backups in world-readable paths or commit `backups/` to Git.
+- **Credential safety:** Database passwords are passed via environment variables (`PGPASSWORD`), never embedded in CLI flags, metadata JSON, or logs. Error output is scrubbed of DSN passwords and secrets.
+- **Restore target safety:** Restore is strictly an administrative CLI operation (no HTTP restore endpoint exists). `restore_backup()` and `python -m app.cli.backup_dr restore` require an explicit target database URL and refuse protected targets (`mindzen`, `postgres`, `template0`, `template1`, `mindzen-postgres`) unless explicitly overridden during an approved recovery window.
+- **Least-privilege backup account:** Provision a read-only PostgreSQL role (`pg_read_all_data` or explicit `SELECT` on `public` tables and sequences) for `BACKUP_DB_USER` when running `docker-compose.backup.yml`.
+- **Local storage limitation (NOT WORM):** Local filesystem backups are **not** immutable or tamper-proof. Local backups do **not** protect against ransomware, host disk loss, privileged host compromise, or malicious administrators. Copy verified backups off-server to encrypted, access-separated storage for disaster resilience.
+
+---
+
+## 11. Automated Backup, Restore & DR Verification CLI (Stage 3B)
+
+MindZen ALCM provides a PostgreSQL-native administrative CLI (`backend/app/cli/backup_dr.py`) and an optional Docker Compose overlay (`docker-compose.backup.yml`).
+
+### 11.1 Four Distinct Verification States
+
+Operators must never equate a completed dump with proven recoverability:
+
+| State | Meaning |
+|---|---|
+| `backup_created` | `pg_dump -Fc` finished writing to a temporary file and atomically renamed it to a timestamped archive (never overwriting existing files). |
+| `backup_integrity_checked` | Archive is non-empty, SHA-256 checksum is recorded in `.metadata.json`, and `pg_restore --list` confirms a valid table of contents. |
+| `backup_restored` | Verified archive was restored with `pg_restore --no-owner --no-privileges --exit-on-error` into an explicitly named isolated target database. |
+| `restore_verification_passed` | Restored database passed structural checks (`alembic_version`, tables, indexes, constraints, triggers, sequences), tenant/company preservation checks (including inactive companies), row-count checks, and an application ORM query. |
+
+### 11.2 Configuration Variables
+
+| Variable | Default | Validation |
+|---|---|---|
+| `BACKUP_ENABLED` | `false` | Boolean |
+| `BACKUP_DIR` | `backups` | Non-empty directory path |
+| `BACKUP_RETENTION_COUNT` | `14` | Integer `1–365` |
+| `BACKUP_RETENTION_DAYS` | `30` | Integer `1–3650` |
+| `BACKUP_MAX_STORAGE_MB` | `2048` | Integer `>= 64` |
+| `BACKUP_MIN_FREE_SPACE_MB` | `256` | Integer `>= 32` |
+| `BACKUP_SCHEDULE_CRON` | *(unset)* | Standard 5-field cron expression if set |
+
+### 11.3 Running Automated Backups & Disposable Restore Verification
+
+```bash
+# Optional Docker Compose backup container (independent of Base/Enhanced runtime, no Docker socket)
+docker compose -f docker-compose.yml -f docker-compose.backup.yml --profile backup run --rm backup
+
+# CLI: Create + integrity-check a backup
+python -m app.cli.backup_dr backup --backup-dir backups
+
+# CLI: Verify archive SHA-256 and pg_restore --list TOC
+python -m app.cli.backup_dr verify-integrity backups/<archive>.dump
+
+# CLI: Full automated disposable PostgreSQL 16 restore verification (starts, restores, verifies, tears down)
+python -m app.cli.backup_dr verify-restore backups/<archive>.dump
+
+# CLI: Safe retention pruning (supports --dry-run; always preserves at least 1 newest archive)
+python -m app.cli.backup_dr retention --backup-dir backups --dry-run
+```
+
+### 11.4 Proposed Recovery Objectives (Configurable Targets — Not Measured Guarantees)
+
+| Objective | Proposed SME Target | Notes |
+|---|---|---|
+| **RPO (Recovery Point Objective)** | **24 hours** (daily scheduled logical backup) | Configurable via external scheduler/cron frequency; logical `pg_dump` alone does not provide continuous WAL PITR. |
+| **RTO (Recovery Time Objective)** | **1–4 hours** (manual operator cutover) | Depends on database size, operator response time, and storage throughput; not a benchmarked SLA guarantee. |
+
 - Store `.dump` files in `backups/` (gitignored) with restricted host filesystem permissions; never commit backups to Git.
 - Never embed database passwords in runbooks, commit messages, logs, or screenshots. Pass credentials strictly via environment variables or `.env` files excluded from version control.
 - Encrypt backups at rest when copying to off-host or cloud storage.
