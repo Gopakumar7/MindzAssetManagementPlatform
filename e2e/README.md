@@ -1,12 +1,12 @@
 # MindZen ALCM — Full-Stack Finance Workspace Playwright E2E Suite (`RGR-P1-06`)
 
 ## Overview
-This directory contains the Git-tracked, zero-mock Playwright/Chromium E2E suite verifying all 13 critical Finance Workspace journeys against a live disposable PostgreSQL 16 + FastAPI + Angular 22 production build stack.
+This directory contains the Git-tracked, zero-mock Playwright/Chromium E2E suite verifying all 14 critical Finance Workspace & Registry Disposal journeys against a live disposable PostgreSQL 16 + FastAPI + Angular 22 production build stack.
 
-## Covered Journeys (15/15)
+## Covered Journeys (14/14 assertions)
 1. Maker login & explicit Accounting Book selection gate (never auto-selects).
 2. Fixed Asset Register (`SL`, `WDV`, and disposal-target assets).
-3. Depreciation dry-run preview (`2026-04`) + Multi-book switching during an in-flight preview (`RGR-P1-02`, verifying zero cross-book state contamination).
+3. `3b`: Real Angular mutation race across multi-book switching (`POST **/depreciation-runs` delayed on both success & error paths with mandatory interceptor-match assertion, `W5REV-HIGH-03`) + `3`: Depreciation dry-run preview (`2026-04`).
 4. Validated draft run creation.
 5. Maker/Checker SoD denial (disabled button + visible accessible `#run-sod-notice`).
 6. Checker approval & ledger posting across 2 periods (`2026-04` and `2026-05`).
@@ -15,8 +15,8 @@ This directory contains the Git-tracked, zero-mock Playwright/Chromium E2E suite
 9. Hard-lock request (Maker) + requester SoD disabled + Checker Hard-Lock Approval (`hard_locked`).
 10. Reopen & Re-close (`closed -> hard-lock pending -> open -> closed`) on `2026-05`.
 11. Audit Trail verification.
-12. Two-step disposal request (Maker), maker self-approval `403`, and Checker approval (`200`).
-13. Explicit verification of zero AD-09 depreciation entries before Checker approval (both API AND Finance Workspace UI Ledger Drawer `"No depreciation ledger entries posted"`) and exact AD-09 pro-rata entry (`INR 1,500.00`) in API & UI ledger after Checker approval.
+12. Real Registry Workspace UI two-step disposal request (Maker modal using canonical DB/UI enum values `direct_sale`/`sale`), isolated backend Maker self-approval `403` check, real Registry Workspace UI Checker `Approve Disposal` click, and repeat-approval duplicate guard (`W5REV-HIGH-04`).
+13. Explicit verification of zero AD-09 depreciation entries before Checker approval (Finance Workspace UI Ledger Drawer `"No depreciation ledger entries posted"`) and exact single AD-09 pro-rata entry (`INR 1,500.00`) in UI ledger & API after Checker approval.
 
 ## Reproducible Execution (Disposable Stack)
 1. Start disposable PG16:

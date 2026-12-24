@@ -765,10 +765,12 @@ export class FinanceWorkspaceComponent implements OnInit {
   }
 
   closeAssetDetail(): void {
+    this.detailReqSeq++;
     this.selectedAsset = null;
     this.selectedAssetFinancial = null;
     this.selectedAssetEntries = [];
     this.selectedAssetSchedule = [];
+    this.selectedAssetBasisCorrections = [];
   }
 
   promptReverseEntry(entry: AssetDepreciationEntry): void {
@@ -1313,6 +1315,8 @@ export class FinanceWorkspaceComponent implements OnInit {
     const ctx = this.contextSeq;
     const req = ++this.periodsReqSeq;
     const isUnfiltered = !this.periodFyFilter.trim() && !this.periodStatusFilter;
+    // W5REV-MED-01: coordinate allBookPeriods writes under a single monotonic counter (allPeriodsReqSeq)
+    const allReq = isUnfiltered ? ++this.allPeriodsReqSeq : 0;
     this.periodsLoading = true;
     this.financeApi
       .listAccountingPeriods(this.companyId, bookId, {
@@ -1323,7 +1327,7 @@ export class FinanceWorkspaceComponent implements OnInit {
         next: (periods) => {
           if (ctx !== this.contextSeq || req !== this.periodsReqSeq) return;
           this.periods = periods;
-          if (isUnfiltered) {
+          if (isUnfiltered && allReq === this.allPeriodsReqSeq) {
             this.allBookPeriods = periods;
           }
           this.periodsLoading = false;
@@ -1334,6 +1338,9 @@ export class FinanceWorkspaceComponent implements OnInit {
         },
         error: (err) => {
           if (ctx !== this.contextSeq || req !== this.periodsReqSeq) return;
+          if (isUnfiltered && allReq === this.allPeriodsReqSeq) {
+            this.allBookPeriods = [];
+          }
           this.periodsLoading = false;
           this.errorMessage = this.extractError(err, 'Unable to load accounting periods.');
         },
@@ -1349,7 +1356,9 @@ export class FinanceWorkspaceComponent implements OnInit {
         this.allBookPeriods = periods;
       },
       error: () => {
-        // Keep fail-closed state on error; never overwrite with stale data
+        if (ctx !== this.contextSeq || req !== this.allPeriodsReqSeq) return;
+        // W5REV-MED-01: true fail-closed on refresh error — clear stale cache so closed periods cannot appear open
+        this.allBookPeriods = [];
       },
     });
   }

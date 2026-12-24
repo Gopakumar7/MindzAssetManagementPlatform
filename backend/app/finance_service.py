@@ -11,6 +11,7 @@ import calendar
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
@@ -220,6 +221,30 @@ def update_asset_book(
     return book
 
 
+_COUNTRY_ACCOUNTING_TIMEZONES: dict[str, str] = {
+    'IN': 'Asia/Kolkata',
+    'AE': 'Asia/Dubai',
+    'GB': 'Europe/London',
+    'SG': 'Asia/Singapore',
+    'US': 'America/New_York',
+}
+
+
+def _company_accounting_today(db: Session, company_id: UUID) -> date:
+    """Resolve the authoritative local accounting date for the company's jurisdiction (W5REV-MED-03).
+
+    Avoids UTC-vs-IST midnight boundary drift (e.g., 00:00-05:30 IST on the 1st of a new period
+    resolving to the prior closed UTC date).
+    """
+    country_code = db.scalar(select(Company.country_code).where(Company.id == company_id)) or ''
+    tz_name = _COUNTRY_ACCOUNTING_TIMEZONES.get(country_code.upper(), 'UTC')
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        tz = timezone.utc
+    return datetime.now(tz).date()
+
+
 def assert_period_open(
     db: Session,
     company_id: UUID,
@@ -401,17 +426,18 @@ def create_custom_accounting_period(
     # Tier 0: AssetBook (FOR UPDATE serializes concurrent period creation on the same book)
     book = resolve_company_book(db, company_id, book_id, lock_mode='update')
 
+    clean_period = payload.period.strip()
     existing_key = db.scalar(
         select(AccountingPeriod.id).where(
             AccountingPeriod.company_id == company_id,
             AccountingPeriod.book_id == book.id,
-            AccountingPeriod.period == payload.period,
+            AccountingPeriod.period == clean_period,
         )
     )
     if existing_key is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f'Accounting period {payload.period} already exists in this book',
+            detail=f'Accounting period {clean_period} already exists in this book',
         )
 
     overlapping = db.scalar(
@@ -460,9 +486,18 @@ def create_custom_accounting_period(
         db.commit()
     except IntegrityError as exc:
         db.rollback()
+        err_msg = str(exc.orig) if getattr(exc, 'orig', None) is not None else str(exc)
+        if 'ex_accounting_periods_no_overlap' in err_msg:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f'Period date range [{payload.start_date}, {payload.end_date}] overlaps an existing '
+                    f'accounting period in book {book.book_code}'
+                ),
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f'Accounting period {payload.period} conflicts with an existing period',
+            detail=f'Accounting period {clean_period} conflicts with an existing period',
         ) from exc
     db.refresh(row)
     return row
@@ -1274,24 +1309,30 @@ def post_single_depreciation(
     book_id: UUID,
 ) -> AssetDepreciationEntry:
     """Authoritative service for posting depreciation on a single asset in a specific book."""
-    try:
-        parts = period.split('-')
-        year = int(parts[0])
-        month = int(parts[1])
-        if not (1 <= month <= 12):
-            raise ValueError()
-    except (ValueError, IndexError):
-        raise HTTPException(status_code=422, detail='Period must be formatted as YYYY-MM')
-
-    days_in_month = calendar.monthrange(year, month)[1]
-    period_start = date(year, month, 1)
-    period_end = date(year, month, days_in_month)
+    clean_period = (period or '').strip()
+    if not clean_period:
+        raise HTTPException(status_code=422, detail='Period label is required')
 
     # Tier 0: AssetBook (FOR KEY SHARE)
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
 
-    # Tier 1: AccountingPeriod (FOR SHARE)
-    assert_period_open(db, company_id, period, book_id=book.id)
+    # Tier 1: AccountingPeriod (FOR SHARE) — authoritative start_date / end_date (W5REV-MED-02)
+    period_row = assert_period_open(db, company_id, clean_period, book_id=book.id)
+    if period_row is not None:
+        period_start = period_row.start_date
+        period_end = period_row.end_date
+    else:
+        try:
+            parts = clean_period.split('-')
+            year = int(parts[0])
+            month = int(parts[1])
+            if not (1 <= month <= 12):
+                raise ValueError()
+        except (ValueError, IndexError):
+            raise HTTPException(status_code=422, detail='Period must be formatted as YYYY-MM when no accounting periods are configured')
+        days_in_month = calendar.monthrange(year, month)[1]
+        period_start = date(year, month, 1)
+        period_end = date(year, month, days_in_month)
 
     # Tier 2: Asset (FOR NO KEY UPDATE — compatible with FK FOR KEY SHARE)
     asset = db.scalar(
@@ -1477,24 +1518,30 @@ def post_batch_depreciation(
       Tier 2: Asset (id ASC, FOR NO KEY UPDATE)
       Tier 3: AssetFinancial (book_id ASC, asset_id ASC, FOR UPDATE)
     """
-    try:
-        parts = period.split('-')
-        year = int(parts[0])
-        month = int(parts[1])
-        if not (1 <= month <= 12):
-            raise ValueError()
-    except (ValueError, IndexError):
-        raise HTTPException(status_code=422, detail='Period must be formatted as YYYY-MM')
-
-    days_in_month = calendar.monthrange(year, month)[1]
-    period_start = date(year, month, 1)
-    period_end = date(year, month, days_in_month)
+    clean_period = (period or '').strip()
+    if not clean_period:
+        raise HTTPException(status_code=422, detail='Period label is required')
 
     # Tier 0: AssetBook (FOR KEY SHARE)
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
 
-    # Tier 1: AccountingPeriod (FOR SHARE)
-    assert_period_open(db, company_id, period, book_id=book.id)
+    # Tier 1: AccountingPeriod (FOR SHARE) — authoritative start_date / end_date (W5REV-MED-02)
+    period_row = assert_period_open(db, company_id, clean_period, book_id=book.id)
+    if period_row is not None:
+        period_start = period_row.start_date
+        period_end = period_row.end_date
+    else:
+        try:
+            parts = clean_period.split('-')
+            year = int(parts[0])
+            month = int(parts[1])
+            if not (1 <= month <= 12):
+                raise ValueError()
+        except (ValueError, IndexError):
+            raise HTTPException(status_code=422, detail='Period must be formatted as YYYY-MM when no accounting periods are configured')
+        days_in_month = calendar.monthrange(year, month)[1]
+        period_start = date(year, month, 1)
+        period_end = date(year, month, days_in_month)
 
     # Identify candidate asset IDs in deterministic ascending Asset.id order (respecting site scope)
     asset_id_stmt = (
@@ -2327,9 +2374,9 @@ def adjust_financial_profile(
     # Tier 0: AssetBook (FOR KEY SHARE)
     book = resolve_company_book(db, company_id, book_id, lock_mode='key_share')
 
-    # Tier 1: AccountingPeriod (block prospective estimate adjustments when current UTC date's period is non-open)
-    today_utc = datetime.now(timezone.utc).date()
-    assert_period_open(db, company_id, today_utc.strftime('%Y-%m'), book_id=book.id, target_date=today_utc)
+    # Tier 1: AccountingPeriod (block prospective estimate adjustments when company's local accounting date is non-open)
+    today_local = _company_accounting_today(db, company_id)
+    assert_period_open(db, company_id, today_local.strftime('%Y-%m'), book_id=book.id, target_date=today_local)
 
     # Tier 2: Asset (FOR NO KEY UPDATE) before Tier 3: AssetFinancial (FOR UPDATE)
     asset = db.scalar(

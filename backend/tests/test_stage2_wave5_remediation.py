@@ -267,6 +267,8 @@ def test_rgr_p1_01_pg16_validated_bypass_dual_amount_and_amount_mismatch_blocked
         )
         db.add(dual_item)
         db.flush()
+        dual_run.status = 'validated'
+        db.flush()
         dual_run.status = 'approved'
         dual_run.approved_by_id = UUID(checker_id)
         dual_run.approved_at = datetime.now(timezone.utc)

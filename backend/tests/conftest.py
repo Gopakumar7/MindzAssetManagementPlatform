@@ -456,6 +456,11 @@ def install_postgresql_triggers(engine):
         _w5_mod = importlib.util.module_from_spec(_w5_spec)
         _w5_spec.loader.exec_module(_w5_mod)
         conn.execute(text(_w5_mod._PG_WAVE5_TRIGGERS_DDL))
+        _w6_mig_path = Path(__file__).resolve().parent.parent / 'alembic' / 'versions' / '20270102_s2_wave6_hardening.py'
+        _w6_spec = importlib.util.spec_from_file_location('_s2_wave6_triggers', _w6_mig_path)
+        _w6_mod = importlib.util.module_from_spec(_w6_spec)
+        _w6_spec.loader.exec_module(_w6_mod)
+        conn.execute(text(_w6_mod._WAVE6_TRIGGER_SQL))
 import os
 
 import pytest

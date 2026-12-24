@@ -1829,12 +1829,12 @@ class DepreciationScheduleItem(BaseModel):
 
 
 class DepreciationPostRequest(BaseModel):
-    period: str = Field(pattern=r'^\d{4}-(0[1-9]|1[0-2])$')
+    period: str = Field(min_length=1, max_length=32)
     notes: str | None = None
 
 
 class BatchDepreciationRequest(BaseModel):
-    period: str = Field(pattern=r'^\d{4}-(0[1-9]|1[0-2])$')
+    period: str = Field(min_length=1, max_length=32)
     notes: str | None = None
 
 

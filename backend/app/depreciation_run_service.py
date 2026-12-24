@@ -579,7 +579,7 @@ def create_depreciation_run(
         accounting_period_id=period_row.id,
         period=period_row.period,
         run_number=run_number,
-        status='validated',
+        status='draft',
         site_scope_ids=[str(s) for s in site_scope_ids] if site_scope_ids else None,
         currency=book.currency,
         total_assets_evaluated=eval_res['total_assets_evaluated'],
@@ -617,6 +617,11 @@ def create_depreciation_run(
                 calculation_snapshot=item['calculation_snapshot'],
             )
         )
+
+    db.flush()
+    # Wave 6 (W5REV-CRIT-01 / W5REV-HIGH-01): transition draft -> validated only after all items are persisted
+    run.status = 'validated'
+    db.flush()
 
     _record_idempotency(
         db,

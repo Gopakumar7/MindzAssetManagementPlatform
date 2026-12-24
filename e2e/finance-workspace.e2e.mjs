@@ -25,6 +25,7 @@ const CHROMIUM_PATH = process.env.CHROMIUM_BIN || '/usr/bin/chromium-browser';
 const results = [];
 const consoleErrors = [];
 const http5xx = [];
+let allowInjected409Console = false;
 
 function record(step, ok, detail) {
   results.push({ step, ok, detail });
@@ -36,7 +37,14 @@ async function loginAndSelectBook(browser, email, password) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await ctx.newPage();
   page.on('console', (msg) => {
-    if (msg.type() === 'error') consoleErrors.push(`[${email}] ${msg.text()}`);
+    if (msg.type() === 'error') {
+      const txt = msg.text();
+      const locUrl = msg.location()?.url || '';
+      if (allowInjected409Console && txt.includes('409')) return;
+      // Ignore only expected optional-resource 404 probes in Registry Workspace (/asset-numbering, /disposal before disposal)
+      if (txt.includes('404') && (/\/asset-numbering$/.test(locUrl) || /\/disposal$/.test(locUrl))) return;
+      consoleErrors.push(`[${email}] ${txt} (${locUrl})`);
+    }
   });
   page.on('response', (res) => {
     if (res.status() >= 500) http5xx.push(`[${email}] ${res.status()} ${res.url()}`);
@@ -113,31 +121,66 @@ try {
     'AST-E2E-001 (SL), AST-E2E-002 (WDV), and AST-E2E-003 (SL disposal target) visible'
   );
 
-  // 3. Depreciation Dry-Run Preview (2026-04) + 3b. Multi-Book Switching During Pending Preview (RGR-P1-02)
+  // 3b. Real Angular Mutation Race E2E (W5REV-HIGH-03 / RGR-P1-02):
+  // Intercept REAL POST **/depreciation-runs mutation on period 2026-08 (both success & error callbacks)
+  // while switching books STAT-IN <-> MGMT-IFRS; MUST fail if route interceptor never matches!
   await mPage.click('#tab-runs');
-  await mPage.fill('#run-period-input', '2026-04');
-  // Intercept preview once with a 350ms delay so we can switch books mid-flight and prove zero cross-book contamination
-  let delayedPreview = false;
-  await mPage.route('**/depreciation/preview*', async (route) => {
-    if (!delayedPreview) {
-      delayedPreview = true;
-      await new Promise((r) => setTimeout(r, 350));
+  await mPage.fill('#run-period-input', '2026-08');
+  let mutationSuccessDelayed = false;
+  await mPage.route('**/depreciation-runs', async (route) => {
+    if (route.request().method() === 'POST' && !mutationSuccessDelayed) {
+      mutationSuccessDelayed = true;
+      await new Promise((r) => setTimeout(r, 400));
     }
     await route.continue();
   });
-  await mPage.click('button:has-text("Preview (Dry Run)")');
-  // Immediately switch to Management IFRS Book while STAT-IN preview is still in flight
+  await mPage.click('button:has-text("Create Draft Run")');
+  // Immediately switch to Management IFRS Book while POST /depreciation-runs is in-flight
   await mPage.selectOption('#fw-book-select', { label: 'Management IFRS Book (MGMT-IFRS · IFRS · INR)' });
-  await mPage.waitForTimeout(500);
-  const contaminatedPreview = await mPage.locator('.fw-preview-box').count();
-  await mPage.unroute('**/depreciation/preview*');
-  record(
-    '3b. Multi-Book Switch During Pending Request (RGR-P1-02)',
-    contaminatedPreview === 0,
-    `Switched to MGMT-IFRS while STAT-IN preview was in-flight; stale preview boxes rendered=${contaminatedPreview}`
-  );
-  // Switch back to India Statutory Book and run normal dry-run preview
+  await mPage.waitForTimeout(650);
+  await mPage.unroute('**/depreciation-runs');
+  const staleSelectedRunCount = await mPage.locator('section[aria-label="Selected Depreciation Run"]').count();
+  const staleSuccessCount = await mPage.locator('.fw-banner-success').count();
+  if (!mutationSuccessDelayed) {
+    throw new Error('W5REV-HIGH-03: POST **/depreciation-runs success route interceptor NEVER matched!');
+  }
+
+  // Exercise error callback path on MGMT-IFRS: intercept POST **/depreciation-runs with 350ms delay + 409 Conflict
+  // while immediately switching back to STAT-IN -> stale error must NOT contaminate STAT-IN!
+  await mPage.click('#tab-runs');
+  await mPage.waitForSelector('#run-period-input', { timeout: 15000 });
+  await mPage.fill('#run-period-input', '2026-08');
+  let mutationErrorDelayed = false;
+  allowInjected409Console = true;
+  await mPage.route('**/depreciation-runs', async (route) => {
+    if (route.request().method() === 'POST' && !mutationErrorDelayed) {
+      mutationErrorDelayed = true;
+      await new Promise((r) => setTimeout(r, 350));
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({ detail: 'Simulated stale book conflict' }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await mPage.click('button:has-text("Create Draft Run")');
   await mPage.selectOption('#fw-book-select', { label: 'India Statutory Book (STAT-IN · IND_AS · INR)' });
+  await mPage.waitForTimeout(600);
+  await mPage.unroute('**/depreciation-runs');
+  allowInjected409Console = false;
+  const staleErrorBanner = await mPage.locator('.fw-banner-error:has-text("Simulated stale book conflict")').count();
+  if (!mutationErrorDelayed) {
+    throw new Error('W5REV-HIGH-03: POST **/depreciation-runs error route interceptor NEVER matched!');
+  }
+  record(
+    '3b. Real Mutation Race Across Book Switch (W5REV-HIGH-03 / RGR-P1-02)',
+    mutationSuccessDelayed && mutationErrorDelayed && staleSelectedRunCount === 0 && staleSuccessCount === 0 && staleErrorBanner === 0,
+    `Delayed POST /depreciation-runs success=${mutationSuccessDelayed} & error=${mutationErrorDelayed}; staleRun=${staleSelectedRunCount}, staleSuccess=${staleSuccessCount}, staleError=${staleErrorBanner}`
+  );
+
+  // 3. Depreciation Dry-Run Preview (2026-04)
   await mPage.click('#tab-runs');
   await mPage.waitForSelector('#run-period-input', { timeout: 15000 });
   await mPage.fill('#run-period-input', '2026-04');
@@ -314,40 +357,30 @@ try {
   const auditText = await cPage.locator('#panel-audit').innerText();
   record('11. Audit Trail', auditText.includes('accounting_period_reopened'), 'Financial audit trail displays accounting_period_reopened and run/period events');
 
-  // 12 & 13. Two-Step Disposal Request (Maker) + Zero AD-09 Before Approval + Checker Approval + Exact AD-09 Entry After Approval
-  // Fetch live company/book/asset IDs from authenticated Maker browser session
-  const compsRes = await browserApi(mPage, 'GET', '/api/v1/companies');
-  const compId = compsRes.data.find((c) => c.code === 'E2E-CORP').id;
-  const booksRes = await browserApi(mPage, 'GET', `/api/v1/companies/${compId}/books`);
-  const bookId = booksRes.data.find((b) => b.book_code === 'STAT-IN').id;
-  const bookAssetsRes = await browserApi(mPage, 'GET', `/api/v1/companies/${compId}/books/${bookId}/assets`);
-  const dispAssetId = bookAssetsRes.data.find((a) => a.asset_number === 'AST-E2E-003').asset_id;
+  // 12 & 13. Real Registry Workspace UI Two-Step Disposal Request (Maker) + Zero AD-09 Before Approval
+  // + Maker Self-Approval SoD (403) + Real Registry UI Checker Disposal Approval + No Duplicate on Repeat
+  // + Exact AD-09 Entry (INR 1,500.00) in Finance Workspace UI Ledger (W5REV-HIGH-04)
+  await mPage.goto(`${BASE}/`, { waitUntil: 'networkidle' });
+  await mPage.waitForSelector('#book-choice', { timeout: 15000 });
+  await mPage.selectOption('#book-choice', { label: 'India Statutory Book (STAT-IN · IND_AS)' }).catch(async () => {
+    const statOpt = await mPage.locator('#book-choice option', { hasText: 'India Statutory Book' }).getAttribute('value');
+    if (!statOpt) throw new Error('India Statutory Book option not found in Registry #book-choice');
+    await mPage.selectOption('#book-choice', statOpt);
+  });
+  await mPage.click('button:text-is("Assets")');
+  await mPage.waitForSelector('tr:has-text("AST-E2E-003") button:has-text("Details")', { timeout: 15000 });
+  await mPage.click('tr:has-text("AST-E2E-003") button:has-text("Details")');
+  await mPage.waitForSelector('button:has-text("Dispose Asset")', { timeout: 15000 });
+  await mPage.click('button:has-text("Dispose Asset")');
+  await mPage.waitForSelector('input[name="dispDate"]', { timeout: 10000 });
+  await mPage.fill('input[name="dispDate"]', '2026-06-15');
+  await mPage.selectOption('select[name="dispMethod"]', 'direct_sale');
+  await mPage.selectOption('select[name="dispReason"]', 'sale');
+  await mPage.fill('input[name="dispProceeds"]', '35000');
+  await mPage.click('button:has-text("Confirm Asset Disposal")');
+  await mPage.waitForSelector('.pending-approval-banner', { timeout: 15000 });
 
-  // Maker submits disposal request dated 2026-06-15 (15 days * 100/day = INR 1,500.00 AD-09 pro-rata)
-  const dispReq = await browserApi(
-    mPage,
-    'POST',
-    `/api/v1/companies/${compId}/books/${bookId}/assets/${dispAssetId}/dispose`,
-    {
-      disposal_date: '2026-06-15',
-      disposal_reason: 'sale',
-      disposal_method: 'direct_sale',
-      sale_proceeds: 35000,
-    }
-  );
-  if (dispReq.status !== 201 || dispReq.data.approval_status !== 'pending_approval') {
-    throw new Error(`Disposal request failed: ${JSON.stringify(dispReq)}`);
-  }
-
-  // CRITICAL (Journey 13a): Verify ZERO AD-09 entries exist BEFORE Checker approval (via API AND Finance Workspace UI Ledger)
-  const preEntries = await browserApi(
-    mPage,
-    'GET',
-    `/api/v1/companies/${compId}/books/${bookId}/assets/${dispAssetId}/depreciation-entries`
-  );
-  if (preEntries.status !== 200 || preEntries.data.length !== 0) {
-    throw new Error(`Expected 0 entries before disposal approval, got ${JSON.stringify(preEntries.data)}`);
-  }
+  // CRITICAL (Journey 13a): Verify ZERO AD-09 entries exist BEFORE Checker approval in Finance Workspace UI Ledger!
   await cPage.click('#tab-register');
   await cPage.waitForSelector('tr:has-text("AST-E2E-003") button:has-text("Inspect Ledger")', { timeout: 15000 });
   await cPage.click('tr:has-text("AST-E2E-003") button:has-text("Inspect Ledger")');
@@ -356,7 +389,14 @@ try {
     { timeout: 15000 }
   );
 
-  // Maker self-approval MUST be rejected 403 (use Playwright APIRequestContext so expected 403 doesn't pollute browser console)
+  // Isolated negative API assertion: Maker self-approval MUST be rejected 403
+  // (Registry UI does not disable Approve Disposal for the maker; APIRequestContext verifies backend 403 without polluting browser console)
+  const compsRes = await browserApi(mPage, 'GET', '/api/v1/companies');
+  const compId = compsRes.data.find((c) => c.code === 'E2E-CORP').id;
+  const booksRes = await browserApi(mPage, 'GET', `/api/v1/companies/${compId}/books`);
+  const bookId = booksRes.data.find((b) => b.book_code === 'STAT-IN').id;
+  const bookAssetsRes = await browserApi(mPage, 'GET', `/api/v1/companies/${compId}/books/${bookId}/assets`);
+  const dispAssetId = bookAssetsRes.data.find((a) => a.asset_number === 'AST-E2E-003').asset_id;
   const makerCookies = await makerSession.ctx.cookies();
   const makerCsrf = makerCookies.find((c) => c.name === 'mindzen_csrf')?.value ?? '';
   const makerSelfApp = await makerSession.ctx.request.post(
@@ -367,18 +407,39 @@ try {
     throw new Error(`Expected 403 for maker self-approval, got ${makerSelfApp.status()}`);
   }
 
-  // Checker approves disposal -> AD-09 pro-rata entry (1500.00) posted atomically!
-  const checkerApp = await browserApi(
-    cPage,
-    'POST',
-    `/api/v1/companies/${compId}/books/${bookId}/assets/${dispAssetId}/disposal/approve`
+  // Checker navigates to Registry Workspace UI and clicks real "Approve Disposal" button!
+  await cPage.goto(`${BASE}/`, { waitUntil: 'networkidle' });
+  await cPage.waitForSelector('#book-choice', { timeout: 15000 });
+  const cStatOpt = await cPage.locator('#book-choice option', { hasText: 'India Statutory Book' }).getAttribute('value');
+  await cPage.selectOption('#book-choice', cStatOpt);
+  await cPage.click('button:text-is("Assets")');
+  await cPage.waitForSelector('tr:has-text("AST-E2E-003") button:has-text("Details")', { timeout: 15000 });
+  await cPage.click('tr:has-text("AST-E2E-003") button:has-text("Details")');
+  await cPage.waitForSelector('.pending-approval-banner button:has-text("Approve Disposal")', { timeout: 15000 });
+  await cPage.click('.pending-approval-banner button:has-text("Approve Disposal")');
+  await cPage.waitForFunction(
+    () => !document.querySelector('.pending-approval-banner'),
+    { timeout: 15000 }
   );
-  if (checkerApp.status !== 200 || checkerApp.data.approval_status !== 'approved') {
-    throw new Error(`Checker disposal approval failed: ${JSON.stringify(checkerApp)}`);
-  }
-  record('12. Two-Step Disposal Request & Checker Approval', true, 'Maker requested (pending_approval), maker self-approve 403, Checker approved (200)');
 
-  // CRITICAL (Journey 13b): Inspect AST-E2E-003 in Finance Workspace UI Register & Ledger Drawer -> confirm 1,500.00 AD-09 entry & disposed status!
+  // Verify repeated approval does NOT create duplicate AD-09 entries
+  const checkerCookies = await checkerSession.ctx.cookies();
+  const checkerCsrf = checkerCookies.find((c) => c.name === 'mindzen_csrf')?.value ?? '';
+  const repeatApp = await checkerSession.ctx.request.post(
+    `${BASE}/api/v1/companies/${compId}/books/${bookId}/assets/${dispAssetId}/disposal/approve`,
+    { headers: { 'X-CSRF-Token': checkerCsrf } }
+  );
+  if (![200, 409].includes(repeatApp.status())) {
+    throw new Error(`Unexpected repeat disposal approval status: ${repeatApp.status()}`);
+  }
+  record('12. Registry UI Two-Step Disposal Request & Checker Approval (W5REV-HIGH-04)', true, 'Maker requested via Registry modal, maker self-approve 403, Checker approved via Registry UI button');
+
+  // CRITICAL (Journey 13b): Return to Finance Workspace UI Register & Ledger Drawer -> confirm exact 1,500.00 AD-09 entry (no duplicates)!
+  await cPage.goto(`${BASE}/finance`, { waitUntil: 'networkidle' });
+  await cPage.waitForSelector('button.fw-book-card, #tab-register', { timeout: 15000 });
+  if (await cPage.locator('button.fw-book-card:has-text("India Statutory Book")').count()) {
+    await cPage.click('button.fw-book-card:has-text("India Statutory Book")');
+  }
   await cPage.click('#tab-register');
   await cPage.waitForSelector('tr:has-text("AST-E2E-003") button:has-text("Inspect Ledger")', { timeout: 15000 });
   await cPage.click('tr:has-text("AST-E2E-003") button:has-text("Inspect Ledger")');
@@ -395,7 +456,7 @@ try {
     Number(postEntries.data[0].depreciation_amount) === 1500 &&
     dispDetailText.includes('2026-06') &&
     dispDetailText.includes('1,500.00');
-  record('13. Zero AD-09 Before Approval & Exact AD-09 After Approval', ad09Ok, '0 entries while pending_approval; 1 entry (2026-06, INR 1,500.00) visible in UI ledger after Checker approval');
+  record('13. Zero AD-09 Before Approval & Exact Single AD-09 After Approval', ad09Ok, '0 entries while pending_approval; exactly 1 entry (2026-06, INR 1,500.00) visible in UI ledger after Checker approval & repeat check');
 
   await makerSession.ctx.close();
   await checkerSession.ctx.close();

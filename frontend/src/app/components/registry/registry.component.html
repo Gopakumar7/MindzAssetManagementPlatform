@@ -4589,19 +4589,24 @@
         </label>
         <label>Disposal Method (required)
           <select name="dispMethod" [(ngModel)]="disposeAssetForm.disposal_method" required>
-            <option value="scrap">Scrap</option>
-            <option value="sale">Sale</option>
-            <option value="donation">Donation</option>
-            <option value="write_off">Write-off</option>
+            <option value="direct_sale">Direct Sale</option>
+            <option value="auction">Auction</option>
+            <option value="certified_destruction">Certified Destruction</option>
+            <option value="recycled">Recycled</option>
+            <option value="trade_in">Trade-In</option>
+            <option value="written_off">Written Off</option>
+            <option value="other">Other</option>
           </select>
         </label>
         <label>Disposal Reason (required)
           <select name="dispReason" [(ngModel)]="disposeAssetForm.disposal_reason" required>
-            <option value="end_of_life">End of Life</option>
-            <option value="damaged_beyond_repair">Damaged Beyond Repair</option>
-            <option value="lost_or_stolen">Lost or Stolen</option>
+            <option value="sale">Sale</option>
+            <option value="scrap">Scrap</option>
+            <option value="damaged">Damaged</option>
+            <option value="lost">Lost</option>
             <option value="obsolete">Obsolete</option>
-            <option value="sold">Sold</option>
+            <option value="donated">Donated</option>
+            <option value="trade_in">Trade-In</option>
             <option value="other">Other</option>
           </select>
         </label>

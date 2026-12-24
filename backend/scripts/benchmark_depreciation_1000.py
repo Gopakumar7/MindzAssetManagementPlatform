@@ -61,6 +61,14 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
         raise SystemExit('ERROR: Refusing to run benchmark against application DATABASE_URL.')
 
     engine = create_engine(database_url)
+    # Wave 6 (RGR-P1-05): enable PL/pgSQL server-side trigger instrumentation if permitted on disposable PG16
+    with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as admin_conn:
+        try:
+            admin_conn.execute(text("ALTER SYSTEM SET track_functions = 'pl'"))
+            admin_conn.execute(text('SELECT pg_reload_conf()'))
+            admin_conn.execute(text('SELECT pg_stat_reset()'))
+        except Exception:
+            pass
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     install_postgresql_triggers(engine)
@@ -199,10 +207,12 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
                 nonlocal sql_count
                 sql_count += 1
 
-            # Wave 5 (RGR-P1-05): sample pg_locks WHERE NOT granted concurrently DURING post_depreciation_run()
+            # Wave 5/6 (RGR-P1-05): sample pg_locks WHERE NOT granted concurrently DURING post_depreciation_run()
+            # WITH an active contending reader/writer thread on the same company/book (non-tautological contention test)
             stop_sampler = threading.Event()
             live_peak_waits = 0
             live_samples = 0
+            contender_ops = 0
 
             def _sample_locks() -> None:
                 nonlocal live_peak_waits, live_samples
@@ -216,8 +226,37 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
                             live_peak_waits = cnt
                         stop_sampler.wait(0.01)
 
+            def _contending_worker() -> None:
+                nonlocal contender_ops
+                with engine.connect() as cont_conn:
+                    while not stop_sampler.is_set():
+                        try:
+                            with cont_conn.begin():
+                                cont_conn.execute(
+                                    text(
+                                        'SELECT id, status FROM accounting_periods '
+                                        'WHERE company_id = :cid AND book_id = :bid AND period = :p '
+                                        'FOR SHARE'
+                                    ),
+                                    {'cid': company.id, 'bid': book.id, 'p': period_label},
+                                ).fetchall()
+                                cont_conn.execute(
+                                    text(
+                                        'SELECT id FROM asset_books '
+                                        'WHERE company_id = :cid AND id = :bid '
+                                        'FOR KEY SHARE'
+                                    ),
+                                    {'cid': company.id, 'bid': book.id},
+                                ).fetchall()
+                                contender_ops += 1
+                        except Exception:
+                            pass
+                        stop_sampler.wait(0.02)
+
             sampler_thread = threading.Thread(target=_sample_locks, daemon=True)
+            contender_thread = threading.Thread(target=_contending_worker, daemon=True)
             sampler_thread.start()
+            contender_thread.start()
 
             event.listen(engine, 'before_cursor_execute', _count_sql)
             t_p0 = time.perf_counter()
@@ -230,6 +269,7 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
                 event.remove(engine, 'before_cursor_execute', _count_sql)
                 stop_sampler.set()
                 sampler_thread.join(timeout=2.0)
+                contender_thread.join(timeout=2.0)
 
             audit_after = db.scalar(select(func.count(models.AuditEvent.id))) or 0
             ungranted_locks = live_peak_waits
@@ -247,11 +287,19 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
                 f'ITER={idx} PERIOD={period_label} ELIGIBLE={expected_eligible} CREATE_S={t_c:.4f} '
                 f'APPROVE_S={t_a:.4f} POST_S={t_p:.4f} POST_SQL={sql_count} '
                 f'POST_AUDIT_EVENTS={audit_after - audit_before} LIVE_PEAK_LOCK_WAITS={ungranted_locks} '
-                f'LIVE_LOCK_SAMPLES={live_samples}'
+                f'LIVE_LOCK_SAMPLES={live_samples} CONTENDER_OPS={contender_ops}'
             )
 
         db.execute(text('ANALYZE asset_depreciation_entries, asset_financials'))
         db.commit()
+        trigger_stats = db.execute(
+            text(
+                'SELECT funcname, calls, round(total_time::numeric, 2) AS total_ms, round(self_time::numeric, 2) AS self_ms '
+                'FROM pg_stat_user_functions '
+                'ORDER BY total_time DESC '
+                'LIMIT 10'
+            )
+        ).fetchall()
         explain_fin = '\n'.join(
             db.execute(
                 text(
@@ -285,6 +333,9 @@ def run_benchmark(database_url: str, asset_count: int, iterations: int) -> None:
     print(f'POST_MEDIAN_S={med_post:.4f} POST_MIN_S={min(post_times):.4f} POST_MAX_S={max(post_times):.4f}')
     print(f'POST_SQL_COUNTS={sql_counts} POST_AUDIT_COUNTS={audit_counts} LOCK_WAITS={lock_waits}')
     print(f'THRESHOLD_2S_MET={med_post < 2.0}')
+    print('--- SERVER-SIDE TRIGGER STATS (pg_stat_user_functions) ---')
+    for row in trigger_stats:
+        print(f'FN={row[0]} CALLS={row[1]} TOTAL_MS={row[2]} SELF_MS={row[3]}')
     print('--- EXPLAIN ANALYZE (asset_financials ordered scan) ---')
     print(explain_fin)
     print('--- EXPLAIN ANALYZE (reconciliation trigger SUM with ix_ade_reconcile_cover) ---')

@@ -1,5 +1,5 @@
 {
-  "_comment": "MindZen ALCM IRA-CRIT-04 Least-Privilege IAM & S3 Object Lock WORM Policies. Replace <ACCOUNT_ID>, <WORM_BUCKET>, and <KMS_KEY_ARN> before applying via Terraform/CloudFormation.",
+  "_comment": "MindZen ALCM IRA-CRIT-04 / W5REV-HIGH-05 Least-Privilege IAM, Bucket Policy & S3 Object Lock WORM Policies. Replace <ACCOUNT_ID>, <AWS_REGION>, <WORM_BUCKET>, <KMS_KEY_ARN>, <FIREHOSE_ERROR_LOG_GROUP_ARN>, <SHIPPER_ROLE_ARN>, <FIREHOSE_ROLE_ARN>, and <AUDITOR_ROLE_ARN> before applying via Terraform/CloudFormation.",
   "shipper_role_policy": {
     "Version": "2012-10-17",
     "Statement": [
@@ -7,8 +7,7 @@
         "Sid": "AllowAppendOnlyAuditLogUpload",
         "Effect": "Allow",
         "Action": [
-          "s3:PutObject",
-          "s3:PutObjectRetention"
+          "s3:PutObject"
         ],
         "Resource": "arn:aws:s3:::<WORM_BUCKET>/pgaudit/*"
       },
@@ -19,7 +18,15 @@
           "kms:GenerateDataKey",
           "kms:Encrypt"
         ],
-        "Resource": "<KMS_KEY_ARN>"
+        "Resource": "<KMS_KEY_ARN>",
+        "Condition": {
+          "StringEquals": {
+            "kms:ViaService": "s3.<AWS_REGION>.amazonaws.com"
+          },
+          "StringLike": {
+            "kms:EncryptionContext:aws:s3:arn": "arn:aws:s3:::<WORM_BUCKET>/pgaudit/*"
+          }
+        }
       },
       {
         "Sid": "ExplicitDenyDeleteOrBypass",
@@ -29,7 +36,8 @@
           "s3:DeleteObjectVersion",
           "s3:BypassGovernanceRetention",
           "s3:PutBucketPolicy",
-          "s3:PutObjectLockConfiguration"
+          "s3:PutObjectLockConfiguration",
+          "s3:PutObjectRetention"
         ],
         "Resource": [
           "arn:aws:s3:::<WORM_BUCKET>",
@@ -50,8 +58,7 @@
           "s3:GetObject",
           "s3:ListBucket",
           "s3:ListBucketMultipartUploads",
-          "s3:PutObject",
-          "s3:PutObjectRetention"
+          "s3:PutObject"
         ],
         "Resource": [
           "arn:aws:s3:::<WORM_BUCKET>",
@@ -66,7 +73,23 @@
           "kms:GenerateDataKey",
           "kms:Encrypt"
         ],
-        "Resource": "<KMS_KEY_ARN>"
+        "Resource": "<KMS_KEY_ARN>",
+        "Condition": {
+          "StringEquals": {
+            "kms:ViaService": "s3.<AWS_REGION>.amazonaws.com"
+          },
+          "StringLike": {
+            "kms:EncryptionContext:aws:s3:arn": "arn:aws:s3:::<WORM_BUCKET>/pgaudit/*"
+          }
+        }
+      },
+      {
+        "Sid": "AllowFirehoseErrorLogging",
+        "Effect": "Allow",
+        "Action": [
+          "logs:PutLogEvents"
+        ],
+        "Resource": "<FIREHOSE_ERROR_LOG_GROUP_ARN>:log-stream:*"
       },
       {
         "Sid": "ExplicitDenyDeleteOrBypassForFirehose",
@@ -76,12 +99,64 @@
           "s3:DeleteObjectVersion",
           "s3:BypassGovernanceRetention",
           "s3:PutBucketPolicy",
-          "s3:PutObjectLockConfiguration"
+          "s3:PutObjectLockConfiguration",
+          "s3:PutObjectRetention"
         ],
         "Resource": [
           "arn:aws:s3:::<WORM_BUCKET>",
           "arn:aws:s3:::<WORM_BUCKET>/*"
         ]
+      }
+    ]
+  },
+  "s3_bucket_policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "DenyInsecureTransport",
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:*",
+        "Resource": [
+          "arn:aws:s3:::<WORM_BUCKET>",
+          "arn:aws:s3:::<WORM_BUCKET>/*"
+        ],
+        "Condition": {
+          "Bool": {
+            "aws:SecureTransport": "false"
+          }
+        }
+      },
+      {
+        "Sid": "DenyUnencryptedOrNonKmsUploads",
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:PutObject",
+        "Resource": "arn:aws:s3:::<WORM_BUCKET>/*",
+        "Condition": {
+          "StringNotEquals": {
+            "s3:x-amz-server-side-encryption": "aws:kms"
+          }
+        }
+      },
+      {
+        "Sid": "DenyUnauthorizedPrincipals",
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:*",
+        "Resource": [
+          "arn:aws:s3:::<WORM_BUCKET>",
+          "arn:aws:s3:::<WORM_BUCKET>/*"
+        ],
+        "Condition": {
+          "ArnNotEquals": {
+            "aws:PrincipalArn": [
+              "<SHIPPER_ROLE_ARN>",
+              "<FIREHOSE_ROLE_ARN>",
+              "<AUDITOR_ROLE_ARN>"
+            ]
+          }
+        }
       }
     ]
   },
@@ -96,6 +171,19 @@
           "arn:aws:s3:::<WORM_BUCKET>",
           "arn:aws:s3:::<WORM_BUCKET>/*"
         ]
+      },
+      {
+        "Sid": "DenyAuditPipelineTamperingForDbaAndApp",
+        "Effect": "Deny",
+        "Action": [
+          "firehose:DeleteDeliveryStream",
+          "firehose:UpdateDestination",
+          "logs:DeleteSubscriptionFilter",
+          "logs:DeleteLogGroup",
+          "rds:ModifyDBParameterGroup",
+          "rds:ResetDBParameterGroup"
+        ],
+        "Resource": "*"
       }
     ]
   },
@@ -126,7 +214,12 @@
         "Sid": "AllowAuditorKmsDecrypt",
         "Effect": "Allow",
         "Action": "kms:Decrypt",
-        "Resource": "<KMS_KEY_ARN>"
+        "Resource": "<KMS_KEY_ARN>",
+        "Condition": {
+          "StringEquals": {
+            "kms:ViaService": "s3.<AWS_REGION>.amazonaws.com"
+          }
+        }
       }
     ]
   },

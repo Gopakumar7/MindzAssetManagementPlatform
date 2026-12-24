@@ -606,4 +606,44 @@ describe('FinanceWorkspaceComponent (S2-CP5 Finance Workspace UI)', () => {
     expect(comp.allBookPeriods[0].status).toBe('closed');
     expect(comp.openPeriods.length).toBe(0);
   });
+
+  it('fails closed on refreshAllBookPeriods error and prevents stale concurrent period overwrites (W5REV-MED-01)', () => {
+    const fixture = TestBed.createComponent(FinanceWorkspaceComponent);
+    bootstrapAndSelectBook(fixture);
+    const comp = fixture.componentInstance;
+
+    const pOpen = { id: 'p-apr', company_id: companyId, book_id: bookId, fiscal_year_label: 'FY2026-27', period: '2026-04', period_type: 'monthly', start_date: '2026-04-01', end_date: '2026-04-30', status: 'open', closed_by_id: null, closed_at: null, reopened_by_id: null, reopened_at: null, reopen_reason: null, hard_lock_requested_by_id: null, hard_lock_approved_by_id: null, hard_locked_at: null, hard_lock_reason: null, audit_issue_reference: null, created_at: '', updated_at: '' };
+    const pClosed = { ...pOpen, status: 'closed' };
+    comp.allBookPeriods = [pOpen];
+    comp.periodStatusFilter = 'open';
+
+    // 1. Trigger filtered period close -> refreshAllBookPeriods fails -> allBookPeriods MUST clear to [] (fail-closed)
+    comp.promptClosePeriod(pOpen);
+    comp.confirmDialogAction();
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods/p-apr/close`).flush(pClosed);
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods?status=open`).flush([]);
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods`).flush('Server error', { status: 500, statusText: 'Internal Server Error' });
+    expect(comp.allBookPeriods).toEqual([]);
+    expect(comp.openPeriods).toEqual([]);
+
+    // 2. Concurrent race: filtered close triggers refreshAllBookPeriods (slow T1), then user clears filter & loads unfiltered (newer T2) -> slow T1 must NOT overwrite T2
+    comp.allBookPeriods = [pOpen];
+    comp.periodStatusFilter = 'open';
+    comp.promptClosePeriod(pOpen);
+    comp.confirmDialogAction();
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods/p-apr/close`).flush(pClosed);
+    httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods?status=open`).flush([]);
+    const slowT1 = httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods`);
+
+    comp.periodStatusFilter = '';
+    comp.loadPeriodsData(bookId);
+    const newerT2 = httpMock.expectOne(`/api/v1/companies/${companyId}/books/${bookId}/accounting-periods`);
+    newerT2.flush([pClosed]);
+    expect(comp.allBookPeriods[0].status).toBe('closed');
+
+    // Slow T1 resolves late with stale 'open' -> must be ignored!
+    slowT1.flush([pOpen]);
+    expect(comp.allBookPeriods[0].status).toBe('closed');
+    httpMock.verify();
+  });
 });
