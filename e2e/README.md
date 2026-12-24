@@ -15,7 +15,7 @@ This directory contains the Git-tracked, zero-mock Playwright/Chromium E2E suite
 9. Hard-lock request (Maker) + requester SoD disabled + Checker Hard-Lock Approval (`hard_locked`).
 10. Reopen & Re-close (`closed -> hard-lock pending -> open -> closed`) on `2026-05`.
 11. Audit Trail verification.
-12. Real Registry Workspace UI two-step disposal request (Maker modal using canonical DB/UI enum values `direct_sale`/`sale`), isolated backend Maker self-approval `403` check, real Registry Workspace UI Checker `Approve Disposal` click, and repeat-approval duplicate guard (`W5REV-HIGH-04`).
+12. Real Registry Workspace UI two-step disposal request (Maker modal using canonical DB/UI enum values `direct_sale`/`sale`), Maker `Approve Disposal` disabled + accessible `#disposal-sod-notice`, direct API Maker self-approval `403` check, real Registry Workspace UI Checker `Approve Disposal` click, and repeat-approval duplicate guard (`W5REV-HIGH-04` / Wave 7 Workstream C).
 13. Explicit verification of zero AD-09 depreciation entries before Checker approval (Finance Workspace UI Ledger Drawer `"No depreciation ledger entries posted"`) and exact single AD-09 pro-rata entry (`INR 1,500.00`) in UI ledger & API after Checker approval.
 
 ## Reproducible Execution (Disposable Stack)

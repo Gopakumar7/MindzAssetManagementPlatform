@@ -4017,9 +4017,20 @@
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 0.5rem;">
             <h4 style="margin: 0;">Disposal Request Pending Approval (Target Date: {{ activeAssetDisposal.disposal_date }})</h4>
             @if (can('finance.disposal.approve')) {
-            <button type="button" class="primary" [disabled]="saving" (click)="approvePendingDisposal()">Approve Disposal</button>
+            <button
+              type="button"
+              class="primary"
+              [disabled]="saving || isDisposalMaker()"
+              [attr.aria-describedby]="isDisposalMaker() ? 'disposal-sod-notice' : null"
+              (click)="approvePendingDisposal()"
+            >Approve Disposal</button>
             }
           </div>
+          @if (can('finance.disposal.approve') && isDisposalMaker()) {
+          <p id="disposal-sod-notice" class="muted" role="note" style="margin-top: 0; margin-bottom: 0.5rem; color: #92400e;">
+            Maker-Checker SoD: You submitted this disposal request and cannot approve it. An independent authorized approver must approve.
+          </p>
+          }
           <p class="muted" style="margin-top: 0; margin-bottom: 0.5rem;">
             This asset is <strong>not yet disposed</strong> and is excluded from completed disposal reports until an independent approver approves the request.
           </p>

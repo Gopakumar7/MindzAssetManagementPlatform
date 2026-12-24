@@ -4299,9 +4299,26 @@ export class RegistryComponent implements OnInit, OnDestroy {
     });
   }
 
+  isDisposalMaker(): boolean {
+    if (!this.activeAssetDisposal || !this.currentUserId) return false;
+    return this.activeAssetDisposal.requested_by_id === this.currentUserId;
+  }
+
+  canApprovePendingDisposal(): boolean {
+    if (!this.activeAssetDisposal || this.activeAssetDisposal.approval_status !== 'pending_approval') {
+      return false;
+    }
+    return this.can('finance.disposal.approve') && !this.isDisposalMaker();
+  }
+
   approvePendingDisposal(): void {
     if (!this.selectedAsset || !this.companyId || !this.activeAssetDisposal) return;
     if (this.activeAssetDisposal.approval_status !== 'pending_approval') return;
+    if (this.isDisposalMaker()) {
+      this.errorMessage = 'Maker-Checker SoD: You cannot approve your own disposal request.';
+      this.changeDetector.markForCheck();
+      return;
+    }
     const bookId = this.resolveExplicitBookIdOrWarn();
     if (!bookId) return;
     this.saving = true;

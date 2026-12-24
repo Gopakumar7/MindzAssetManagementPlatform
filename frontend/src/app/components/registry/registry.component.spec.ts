@@ -3259,7 +3259,18 @@ describe('RegistryComponent Asset Financial Lifecycle', () => {
     expect(component.successMessage).toContain('submitted for approval');
     expect(component.successMessage).not.toContain('Asset AST-000001 disposed');
 
-    // Maker-checker 403 refusal surfaces clearly
+    // Wave 7 Maker-Checker UX: requester cannot self-approve in the UI
+    expect(component.isDisposalMaker()).toBeTrue();
+    component.approvePendingDisposal();
+    expect(registry.approveAssetDisposal).not.toHaveBeenCalled();
+    expect(component.errorMessage).toContain('Maker-Checker SoD');
+
+    // Independent approver context: backend 403 refusal still surfaces clearly
+    component.activeAssetDisposal = {
+      ...pendingDisposal,
+      requested_by_id: 'other-maker-user'
+    };
+    expect(component.isDisposalMaker()).toBeFalse();
     registry.approveAssetDisposal.and.returnValue(
       throwError(() => ({ status: 403, error: { detail: 'Maker-checker violation: disposal requester cannot approve their own disposal' } }))
     );
@@ -5364,6 +5375,79 @@ describe('RegistryComponent Asset Lifecycle Alerts and Action Centre', () => {
 
       expect(component.activeAssetFinancial).toBeUndefined();
       expect(component.errorMessage).toContain('Internal server error');
+    });
+
+    it('disables Approve Disposal and shows SoD notice for Maker, while enabling it for an independent Checker (Wave 7 Workstream C)', () => {
+      spyOn(component, 'can').and.returnValue(true);
+      component.companyId = 'company-1';
+      registry.listAssetBooks.and.returnValue(of([testBook]));
+      component.bookContext.loadBooksForCompany('company-1').subscribe();
+      component.selectBook('book-1');
+      component.activeView = 'assets';
+      component.selectedAsset = { ...testAsset, id: 'ast-disp-1', asset_number: 'AST-DISP-1' };
+      component.activeAssetFinancial = {
+        id: 'fin-1',
+        company_id: 'company-1',
+        book_id: 'book-1',
+        asset_id: 'ast-disp-1',
+        capitalised_cost: '36500.00',
+        currency: 'INR',
+        depreciation_method: 'straight_line',
+        useful_life_months: 12,
+        residual_value: '0.00',
+        depreciation_start_date: '2026-06-01',
+        accumulated_depreciation: '0.00',
+        current_book_value: '36500.00',
+        financial_status: 'active',
+        created_at: '',
+        updated_at: ''
+      } as any;
+
+      // 1. Maker view: requested_by_id matches currentUserId ('admin-1')
+      component.activeAssetDisposal = {
+        id: 'disp-1',
+        company_id: 'company-1',
+        book_id: 'book-1',
+        asset_id: 'ast-disp-1',
+        disposal_date: '2026-06-15',
+        disposal_reason: 'sale',
+        disposal_method: 'direct_sale',
+        sale_proceeds: '35000.00',
+        net_book_value_at_disposal: '35000.00',
+        gain_loss: '0.00',
+        approval_status: 'pending_approval',
+        requested_by_id: 'admin-1',
+        approved_by_id: null,
+        approved_at: null,
+        disposed_by_id: 'admin-1',
+        notes: null,
+        created_at: ''
+      } as any;
+      fixture.detectChanges();
+
+      expect(component.isDisposalMaker()).toBeTrue();
+      expect(component.canApprovePendingDisposal()).toBeFalse();
+      const makerBtn = fixture.nativeElement.querySelector('.pending-approval-banner button') as HTMLButtonElement;
+      expect(makerBtn).toBeTruthy();
+      expect(makerBtn.disabled).toBeTrue();
+      expect(makerBtn.getAttribute('aria-describedby')).toBe('disposal-sod-notice');
+      expect(fixture.nativeElement.querySelector('#disposal-sod-notice')).toBeTruthy();
+
+      component.approvePendingDisposal();
+      expect(registry.approveAssetDisposal).not.toHaveBeenCalled();
+
+      // 2. Independent Checker view: requested_by_id differs from currentUserId
+      component.activeAssetDisposal = { ...component.activeAssetDisposal!, requested_by_id: 'other-maker-user' };
+      fixture.detectChanges();
+
+      expect(component.isDisposalMaker()).toBeFalse();
+      expect(component.canApprovePendingDisposal()).toBeTrue();
+      const checkerBtn = fixture.nativeElement.querySelector('.pending-approval-banner button') as HTMLButtonElement;
+      expect(checkerBtn.disabled).toBeFalse();
+      expect(fixture.nativeElement.querySelector('#disposal-sod-notice')).toBeNull();
+
+      component.approvePendingDisposal();
+      expect(registry.approveAssetDisposal).toHaveBeenCalledWith('company-1', 'book-1', 'ast-disp-1');
     });
   });
 });

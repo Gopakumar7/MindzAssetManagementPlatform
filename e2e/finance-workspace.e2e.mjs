@@ -380,6 +380,14 @@ try {
   await mPage.click('button:has-text("Confirm Asset Disposal")');
   await mPage.waitForSelector('.pending-approval-banner', { timeout: 15000 });
 
+  // Wave 7 Workstream C: Maker MUST see Approve Disposal disabled + accessible #disposal-sod-notice in Registry UI
+  const makerDispApproveBtn = mPage.locator('.pending-approval-banner button:has-text("Approve Disposal")');
+  const makerDispDisabled = await makerDispApproveBtn.isDisabled();
+  const dispSodVisible = await mPage.locator('#disposal-sod-notice').isVisible();
+  if (!makerDispDisabled || !dispSodVisible) {
+    throw new Error(`Registry Maker SoD UI failed: disabled=${makerDispDisabled}, #disposal-sod-notice=${dispSodVisible}`);
+  }
+
   // CRITICAL (Journey 13a): Verify ZERO AD-09 entries exist BEFORE Checker approval in Finance Workspace UI Ledger!
   await cPage.click('#tab-register');
   await cPage.waitForSelector('tr:has-text("AST-E2E-003") button:has-text("Inspect Ledger")', { timeout: 15000 });
@@ -407,7 +415,7 @@ try {
     throw new Error(`Expected 403 for maker self-approval, got ${makerSelfApp.status()}`);
   }
 
-  // Checker navigates to Registry Workspace UI and clicks real "Approve Disposal" button!
+  // Checker navigates to Registry Workspace UI, verifies Approve Disposal is enabled (no SoD block), and clicks it!
   await cPage.goto(`${BASE}/`, { waitUntil: 'networkidle' });
   await cPage.waitForSelector('#book-choice', { timeout: 15000 });
   const cStatOpt = await cPage.locator('#book-choice option', { hasText: 'India Statutory Book' }).getAttribute('value');
@@ -415,7 +423,10 @@ try {
   await cPage.click('button:text-is("Assets")');
   await cPage.waitForSelector('tr:has-text("AST-E2E-003") button:has-text("Details")', { timeout: 15000 });
   await cPage.click('tr:has-text("AST-E2E-003") button:has-text("Details")');
-  await cPage.waitForSelector('.pending-approval-banner button:has-text("Approve Disposal")', { timeout: 15000 });
+  await cPage.waitForSelector('.pending-approval-banner button:has-text("Approve Disposal"):not([disabled])', { timeout: 15000 });
+  if ((await cPage.locator('#disposal-sod-notice').count()) !== 0) {
+    throw new Error('Unexpected #disposal-sod-notice shown to independent Checker');
+  }
   await cPage.click('.pending-approval-banner button:has-text("Approve Disposal")');
   await cPage.waitForFunction(
     () => !document.querySelector('.pending-approval-banner'),
@@ -432,7 +443,7 @@ try {
   if (![200, 409].includes(repeatApp.status())) {
     throw new Error(`Unexpected repeat disposal approval status: ${repeatApp.status()}`);
   }
-  record('12. Registry UI Two-Step Disposal Request & Checker Approval (W5REV-HIGH-04)', true, 'Maker requested via Registry modal, maker self-approve 403, Checker approved via Registry UI button');
+  record('12. Registry UI Two-Step Disposal Request, Maker SoD UI & Checker Approval (W5REV-HIGH-04 / Wave 7)', true, 'Maker requested via Registry modal, Maker Approve disabled + #disposal-sod-notice visible, API self-approve 403, Checker approved via Registry UI button');
 
   // CRITICAL (Journey 13b): Return to Finance Workspace UI Register & Ledger Drawer -> confirm exact 1,500.00 AD-09 entry (no duplicates)!
   await cPage.goto(`${BASE}/finance`, { waitUntil: 'networkidle' });
