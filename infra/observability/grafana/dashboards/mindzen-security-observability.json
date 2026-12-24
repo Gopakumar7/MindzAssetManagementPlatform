@@ -1,0 +1,117 @@
+{
+  "uid": "mindzen-security-observability",
+  "title": "MindZen ALCM — Security Observability",
+  "tags": ["mindzen", "security", "audit"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Active Security Profile",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "mindzen_security_profile_info", "legendFormat": "{{profile}}", "refId": "A" }
+      ],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "textMode": "name" }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Authentication Failures",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [
+        { "expr": "sum(mindzen_security_events_total{action=\"auth.login\",outcome=\"denied\"}) or vector(0)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "CSRF Denials",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "sum(mindzen_security_events_total{action=\"auth.csrf\",outcome=\"denied\"}) or vector(0)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "RBAC & Scope Denials",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        { "expr": "sum(mindzen_security_events_total{action=~\"auth\\\\.permission|security\\\\.scope\\\\.denied\",outcome=\"denied\"}) or vector(0)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Maker-Checker / SoD Denials",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 4, "w": 8, "x": 0, "y": 4 },
+      "targets": [
+        { "expr": "sum(mindzen_security_events_total{action=~\".*(sod|maker|approval|disposal).*\",outcome=\"denied\"}) or vector(0)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Audit DB Write Failures",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 4, "w": 8, "x": 8, "y": 4 },
+      "targets": [
+        { "expr": "sum(mindzen_audit_db_writes_total{outcome=\"failure\"}) or vector(0)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Audit External Forward Failures",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 4 },
+      "targets": [
+        { "expr": "sum(mindzen_audit_forward_total{outcome=\"failure\"}) or vector(0)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Security Events by Action & Outcome",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "mindzen_security_events_total", "legendFormat": "{{action}} ({{outcome}})", "refId": "A" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Audit Persistence & Forwarding Outcomes",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "mindzen_audit_db_writes_total", "legendFormat": "db_write {{outcome}}", "refId": "A" },
+        { "expr": "mindzen_audit_forward_total", "legendFormat": "forward {{mode}} {{outcome}}", "refId": "B" },
+        { "expr": "mindzen_audit_forward_retries_total", "legendFormat": "retry {{mode}}", "refId": "C" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "logs",
+      "title": "Structured Audit & Security Log Stream (Loki)",
+      "datasource": { "type": "loki", "uid": "mindzen-loki" },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "{service=\"backend\", logger=~\"mindzen\\\\.audit|app\\\\.audit|app\\\\.security|app\\\\.main\"}", "refId": "A" }
+      ],
+      "options": { "showTime": true, "sortOrder": "Descending", "wrapLogMessage": true }
+    }
+  ]
+}

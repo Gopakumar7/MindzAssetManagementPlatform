@@ -1,0 +1,14 @@
+apiVersion: 1
+
+providers:
+  - name: MindZen Read-Only Dashboards
+    orgId: 1
+    folder: MindZen ALCM
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    editable: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

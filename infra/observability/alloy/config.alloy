@@ -1,0 +1,58 @@
+// MindZen ALCM — Grafana Alloy Configuration (Enhanced OSS Profile)
+// Collects stdout/stderr from MindZen containers labeled mindzen.observability.collect=true
+// and forwards structured JSON logs to internal Grafana Loki.
+
+discovery.docker "mindzen_containers" {
+  host = "unix:///var/run/docker.sock"
+  filter {
+    name   = "label"
+    values = ["mindzen.observability.collect=true"]
+  }
+}
+
+discovery.relabel "mindzen_labels" {
+  targets = discovery.docker.mindzen_containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_mindzen_service"]
+    target_label  = "service"
+  }
+}
+
+loki.source.docker "mindzen_logs" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.mindzen_labels.output
+  forward_to = [loki.process.mindzen_json.receiver]
+}
+
+loki.process "mindzen_json" {
+  stage.json {
+    expressions = {
+      level   = "level",
+      logger  = "logger",
+      profile = "profile",
+    }
+  }
+
+  stage.labels {
+    values = {
+      level   = "",
+      logger  = "",
+      profile = "",
+    }
+  }
+
+  forward_to = [loki.write.local_loki.receiver]
+}
+
+loki.write "local_loki" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

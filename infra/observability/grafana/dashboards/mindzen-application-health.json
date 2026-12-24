@@ -1,0 +1,64 @@
+{
+  "uid": "mindzen-application-health",
+  "title": "MindZen ALCM — Application Health",
+  "tags": ["mindzen", "health"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Backend Scrape Status (up)",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 4, "w": 8, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "up{job=\"mindzen-backend\"}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Total HTTP Requests",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 4, "w": 8, "x": 8, "y": 0 },
+      "targets": [
+        { "expr": "sum(mindzen_http_requests_total) or vector(0)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "HTTP 5xx Responses",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 0 },
+      "targets": [
+        { "expr": "sum(mindzen_http_requests_total{status_class=\"5xx\"}) or vector(0)", "refId": "A" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "HTTP Requests by Method & Status Class",
+      "datasource": { "type": "prometheus", "uid": "mindzen-prometheus" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 4 },
+      "targets": [
+        { "expr": "mindzen_http_requests_total", "legendFormat": "{{method}} {{status_class}}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "logs",
+      "title": "MindZen Backend Logs (Loki)",
+      "datasource": { "type": "loki", "uid": "mindzen-loki" },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 12 },
+      "targets": [
+        { "expr": "{service=\"backend\"}", "refId": "A" }
+      ],
+      "options": { "showTime": true, "sortOrder": "Descending", "wrapLogMessage": true }
+    }
+  ]
+}

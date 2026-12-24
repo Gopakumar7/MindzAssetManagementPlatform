@@ -1,0 +1,19 @@
+# MindZen ALCM — Prometheus Configuration (Enhanced OSS Profile)
+# Scrapes backend /metrics over the internal Docker Compose network only.
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "mindzen-backend"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["backend:8000"]
+        labels:
+          service: "mindzen-backend"
+
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]

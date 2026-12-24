@@ -3,6 +3,10 @@ services:
     image: postgres:16-alpine
     container_name: mindzen-postgres
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: '1.0'
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-mindzen}
       POSTGRES_USER: ${POSTGRES_USER:-mindzen}
@@ -24,17 +28,28 @@ services:
         GIT_SHA: ${GIT_SHA:-local}
     container_name: mindzen-backend
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    mem_limit: 512m
+    cpus: '1.0'
     depends_on:
       postgres:
         condition: service_healthy
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://mindzen:change_me@postgres:5432/mindzen}
       APP_ENV: ${APP_ENV:-development}
       APP_TITLE: ${APP_TITLE:-MindZen ALCM / ITAM}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:4200,http://127.0.0.1:4200}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MINDZEN_SECURITY_PROFILE: ${MINDZEN_SECURITY_PROFILE:-base}
     # Controlled manual migration workflow:
     # Migrations are applied manually via: docker compose exec backend alembic upgrade <target>
     # (Original auto-migration command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000")
@@ -58,13 +73,24 @@ services:
         GIT_SHA: ${GIT_SHA:-local}
     container_name: mindzen-frontend
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+      - /var/cache/nginx:size=32m,noexec,nosuid,nodev
+      - /var/run:size=8m,noexec,nosuid,nodev
+    mem_limit: 128m
+    cpus: '0.5'
     depends_on:
       backend:
         condition: service_healthy
     ports:
-      - "${FRONTEND_PORT:-4200}:80"
+      - "${FRONTEND_PORT:-4200}:8080"
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1/"]
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:8080/"]
       interval: 30s
       timeout: 5s
       retries: 3
