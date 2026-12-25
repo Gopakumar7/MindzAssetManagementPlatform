@@ -274,6 +274,7 @@ def confirm_bulk_asset_import(
         company_id=company_id,
         actor_id=actor.user.id,
         preview_token=payload.preview_token,
+        idempotency_key=payload.idempotency_key,
     )
 
 

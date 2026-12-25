@@ -2835,6 +2835,14 @@ class StagedAssetImport(Base):
         CheckConstraint('row_count > 0', name='ck_staged_asset_imports_row_count'),
         Index('ix_staged_asset_imports_company_actor', 'company_id', 'actor_id'),
         Index('ix_staged_asset_imports_expires_at', 'expires_at'),
+        Index(
+            'uq_staged_asset_imports_company_idem_key',
+            'company_id',
+            'idempotency_key',
+            unique=True,
+            postgresql_where=text('idempotency_key IS NOT NULL'),
+            sqlite_where=text('idempotency_key IS NOT NULL'),
+        ),
     )
 
     token: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -2843,6 +2851,8 @@ class StagedAssetImport(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default='staged', server_default='staged')
     row_count: Mapped[int] = mapped_column(Integer, nullable=False)
     payload_json: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128))
+    result_json: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

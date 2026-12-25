@@ -2818,8 +2818,8 @@
     </div>
 
     <!-- Campaigns Table -->
-    <div class="table-wrap">
-      <table>
+    <div class="table-wrap verification-campaigns-table-wrap">
+      <table class="verification-campaigns-table">
         <thead>
           <tr>
             <th>Reference</th>
@@ -2835,13 +2835,13 @@
         <tbody>
           @for (camp of verificationCampaigns; track camp.id) {
           <tr>
-            <td><strong>{{ camp.campaign_reference }}</strong></td>
-            <td>{{ camp.name }}</td>
-            <td><span class="status-badge" [ngClass]="campaignStatusBadgeClass(camp.status)">{{
+            <td data-label="Reference"><strong>{{ camp.campaign_reference }}</strong></td>
+            <td data-label="Name">{{ camp.name }}</td>
+            <td data-label="Status"><span class="status-badge" [ngClass]="campaignStatusBadgeClass(camp.status)">{{
                 formatStatus(camp.status) }}</span></td>
-            <td>{{ camp.start_date }} → {{ camp.end_date }}</td>
-            <td><strong>{{ camp.total_expected }}</strong></td>
-            <td>
+            <td data-label="Period">{{ camp.start_date }} → {{ camp.end_date }}</td>
+            <td data-label="Expected Assets"><strong>{{ camp.total_expected }}</strong></td>
+            <td data-label="Progress">
               <div class="progress-bar-wrap">
                 <div class="progress-bar-bg">
                   <div class="progress-bar-fill" [style.width.%]="camp.completion_percentage"></div>
@@ -2850,15 +2850,15 @@
                   camp.completion_percentage | number:'1.0-0' }}%)</span>
               </div>
             </td>
-            <td>
+            <td data-label="Discrepancies">
               @if (camp.total_discrepancies > 0) {
               <span class="status-badge status-urgent">{{ camp.total_discrepancies }} issues</span>
               } @else {
               <span class="muted">0</span>
               }
             </td>
-            <td class="actions">
-              <button type="button" class="link-button" (click)="selectVerificationCampaign(camp)">Open Campaign
+            <td class="actions" data-label="Actions">
+              <button type="button" class="link-button open-campaign-btn" (click)="selectVerificationCampaign(camp)">Open Campaign
                 →</button>
             </td>
           </tr>

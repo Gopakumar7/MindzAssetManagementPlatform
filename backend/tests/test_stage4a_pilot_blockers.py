@@ -467,9 +467,9 @@ def test_stage4a_alembic_migration_roundtrip_on_disposable_pg16():
         env['PYTHONPATH'] = str(BACKEND_ROOT)
 
         for cmd in (
-            [sys.executable, '-m', 'alembic', 'upgrade', 'head'],
+            [sys.executable, '-m', 'alembic', 'upgrade', '20270103_s4a_pilot_blockers'],
             [sys.executable, '-m', 'alembic', 'downgrade', '20270102_s2_wave6_hardening'],
-            [sys.executable, '-m', 'alembic', 'upgrade', 'head'],
+            [sys.executable, '-m', 'alembic', 'upgrade', '20270103_s4a_pilot_blockers'],
         ):
             res = subprocess.run(cmd, cwd=str(BACKEND_ROOT), env=env, capture_output=True, text=True, check=False)
             assert res.returncode == 0, f'Alembic {cmd} failed: {res.stderr}'

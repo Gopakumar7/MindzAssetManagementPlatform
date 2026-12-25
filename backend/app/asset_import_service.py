@@ -940,10 +940,14 @@ def confirm_import(
     company_id: UUID,
     actor_id: UUID,
     preview_token: str,
+    idempotency_key: str | None = None,
 ) -> AssetImportConfirmResponse:
     get_company(db, company_id, active=True)
     now = datetime.now(timezone.utc)
     cleanup_expired_staged_imports(db)
+    normalized_idem_key = idempotency_key.strip() if idempotency_key is not None else None
+    if normalized_idem_key == '':
+        normalized_idem_key = None
 
     # Lock the staged batch row to serialize concurrent/replayed confirmations across workers
     staged = db.scalar(
@@ -951,19 +955,13 @@ def confirm_import(
         .where(StagedAssetImport.token == preview_token)
         .with_for_update()
     )
-    if staged is None or _as_utc(staged.expires_at) <= now or staged.status == 'completed':
+    if staged is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail='Invalid or expired import preview token. Please re-upload and preview your file.',
         )
 
-    if staged.status == 'processing':
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail='Import for this preview token is already being processed.',
-        )
-
-    # Validate company and actor ownership before claiming the batch
+    # Validate company and actor ownership BEFORE checking completion/idempotency to prevent cross-tenant/cross-user leaks
     if staged.company_id != company_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -975,6 +973,46 @@ def confirm_import(
             status_code=status.HTTP_403_FORBIDDEN,
             detail='Preview token was created by a different user session',
         )
+
+    if _as_utc(staged.expires_at) <= now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='Invalid or expired import preview token. Please re-upload and preview your file.',
+        )
+
+    if staged.status == 'completed':
+        if (
+            normalized_idem_key is not None
+            and staged.idempotency_key == normalized_idem_key
+            and isinstance(staged.result_json, dict)
+        ):
+            return AssetImportConfirmResponse.model_validate(staged.result_json)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='Invalid or expired import preview token. Please re-upload and preview your file.',
+        )
+
+    if staged.status == 'processing':
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Import for this preview token is already being processed.',
+        )
+
+    if normalized_idem_key is not None:
+        existing_with_key = db.scalar(
+            select(StagedAssetImport)
+            .where(
+                StagedAssetImport.company_id == company_id,
+                StagedAssetImport.idempotency_key == normalized_idem_key,
+                StagedAssetImport.token != preview_token,
+            )
+            .with_for_update()
+        )
+        if existing_with_key is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail='Idempotency key has already been used for a different import batch.',
+            )
 
     rows = [AssetCreate.model_validate(item) for item in staged.payload_json]
 
@@ -1006,6 +1044,8 @@ def confirm_import(
             )
 
     staged.status = 'processing'
+    if normalized_idem_key is not None:
+        staged.idempotency_key = normalized_idem_key
     db.flush()
 
     created_assets: list[Asset] = []
@@ -1015,8 +1055,13 @@ def confirm_import(
             created_assets.append(asset)
         db.flush()
 
-        # Mark batch completed atomically in the same transaction so replay is impossible
+        result_payload = {
+            'imported_count': len(created_assets),
+            'asset_numbers': [a.asset_number for a in created_assets],
+        }
+        # Mark batch completed atomically in the same transaction so replay is safe and idempotent
         staged.status = 'completed'
+        staged.result_json = result_payload
 
         # Audit event for the bulk import operation
         record_security_event(
@@ -1029,6 +1074,7 @@ def confirm_import(
             changes={
                 'imported_count': len(created_assets),
                 'token': preview_token,
+                'idempotency_key': normalized_idem_key,
                 'first_asset_number': created_assets[0].asset_number if created_assets else None,
                 'last_asset_number': created_assets[-1].asset_number if created_assets else None,
             },
@@ -1044,7 +1090,4 @@ def confirm_import(
             detail=f'Failed to import asset batch: {str(exc)}',
         ) from exc
 
-    return AssetImportConfirmResponse(
-        imported_count=len(created_assets),
-        asset_numbers=[a.asset_number for a in created_assets],
-    )
+    return AssetImportConfirmResponse.model_validate(result_payload)

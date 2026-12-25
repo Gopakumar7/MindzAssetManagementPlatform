@@ -106,7 +106,7 @@
 | **SME-047** | Asset Manager (Mobile `390x844`) | Intercept observation POST → `503` | Scan valid expected asset during simulated network failure. | Red network error shown; asset remains unverified (no false positive). |
 | **SME-048** | Asset Manager | Observations recorded | Transition campaign `in_progress` → `under_review` → `completed`. | Campaign metrics & discrepancies accurate. |
 | **SME-049** | Asset Manager | Open `missing` discrepancy | Resolve missing-asset discrepancy using `resolution_action = update_master`. | HTTP `200`, asset notes & history updated (Stage 4A `old_notes` fix verified). |
-| **SME-050** | Asset Manager (Mobile `390x844`) | Verification view open | Check horizontal overflow (`scrollWidth <= clientWidth`) and touch target height (`>= 44px`). | Usable on mobile viewport without horizontal overflow. |
+| **SME-050** | Asset Manager (Mobile `320px`–`640px`) | Verification view open | Check horizontal overflow (`scrollWidth <= clientWidth + 1`) and `Open Campaign →` CTA visibility/touch target height (`>= 44px`) at `320px`, `375px`, `390px`, `430px`, and `640px`. | Zero horizontal overflow and accessible `>= 44px` primary CTA across all 5 mobile widths. |
 
 ### H. Reports, Search, and Asset Visibility
 
@@ -117,7 +117,7 @@
 | **SME-053** | Asset Manager | 1,000 assets | Filter by site (`HQ-BLR`), department (`ENG`), and status (`in_stock`). | Filtered list matches underlying records. |
 | **SME-054** | Asset Manager | Data populated | Open Dashboard & Asset Register / Maintenance / Verification reports. | Report totals match underlying database counts. |
 | **SME-055** | Finance / Admin | Financial assets + book | Open Finance Workspace, select explicit book, review NBV & dry-run depreciation. | Book values consistent with accounting model. |
-| **SME-056** | Asset Manager | Report loaded | Export Asset Register CSV and validate headers & row content. | Valid RFC-4180 CSV with CWE-1236 formula protection. |
+| **SME-056** | Asset Manager | Report loaded in Reports UI | Click **Export CSV** on the Asset Register report (browser-side CSV generation via `exportReportCsv()` / `serializeCsvCell()`; backend `/reports/*` endpoints intentionally serve JSON). | Browser downloads valid UTF-8 BOM RFC-4180 `.csv` with CWE-1236 formula protection and all filtered rows. |
 
 ### I. Security, Tenant Isolation, and Audit
 

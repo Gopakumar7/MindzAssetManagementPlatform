@@ -958,15 +958,33 @@ async function runPart2(browser) {
     await verifBtn.click();
     await mobPage.waitForTimeout(1200);
   }
-  // SME-050: Mobile viewport (390x844) layout & horizontal overflow check (captured BEFORE opening campaign)
+  // SME-050: Mobile viewports (320, 375, 390, 430, 640px) layout, zero horizontal overflow & Open Campaign CTA visibility
   await runCheck('SME-050', async () => {
-    const dims = await mobPage.evaluate(() => ({
-      scrollWidth: document.documentElement.scrollWidth,
-      clientWidth: document.documentElement.clientWidth,
-    }));
-    await mobPage.screenshot({ path: `${ARTIFACTS_DIR}/04_mobile_verification_390x844.png`, fullPage: false });
-    assert(dims.scrollWidth <= dims.clientWidth + 2, `Horizontal overflow detected on 390x844: scrollWidth=${dims.scrollWidth} > clientWidth=${dims.clientWidth}`);
-    return `Zero horizontal overflow on 390x844 mobile viewport (scrollWidth=${dims.scrollWidth}, clientWidth=${dims.clientWidth})`;
+    const widths = [320, 375, 390, 430, 640];
+    const measurements = [];
+    for (const w of widths) {
+      await mobPage.setViewportSize({ width: w, height: 844 });
+      await mobPage.waitForTimeout(300);
+      const dims = await mobPage.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      assert(
+        dims.scrollWidth <= dims.clientWidth + 1,
+        `Horizontal overflow at ${w}px: scrollWidth=${dims.scrollWidth} > clientWidth=${dims.clientWidth}`
+      );
+      const cta = mobPage.locator('.open-campaign-btn').first();
+      await cta.waitFor({ state: 'visible', timeout: 5000 });
+      const box = await cta.boundingBox();
+      assert(box && box.x >= 0 && box.x + box.width <= w + 1, `Open Campaign button clipped at ${w}px: ${JSON.stringify(box)}`);
+      assert(box.height >= 44, `Open Campaign touch target height < 44px at ${w}px: ${box.height}`);
+      measurements.push(`${w}px(sw=${dims.scrollWidth},ctaH=${Math.round(box.height)})`);
+      if (w === 390) {
+        await mobPage.screenshot({ path: `${ARTIFACTS_DIR}/04_mobile_verification_390x844.png`, fullPage: false });
+      }
+    }
+    await mobPage.setViewportSize({ width: 390, height: 844 });
+    return `Zero horizontal overflow & accessible >=44px Open Campaign CTA across ${measurements.join(', ')}`;
   });
 
   // Open the active campaign via "Open Campaign" button
@@ -1152,10 +1170,29 @@ async function runPart2(browser) {
   });
 
   await runCheck('SME-056', async () => {
-    const res = await apiCall(am1Page, 'GET', `/api/v1/companies/${cid}/reports/asset-register?format=csv`);
-    assert(res.status === 200, `CSV export failed: ${res.status}`);
-    assert(res.contentType.includes('text/csv'), `Backend /reports/asset-register?format=csv ignored format=csv and returned ${res.contentType} instead of text/csv`);
-    return `Asset register CSV export returned text/csv`;
+    // Intended contract (verified in registry.component.ts): browser-side CSV generation via Export CSV button
+    await am1Page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' });
+    await am1Page.waitForSelector('h1, select', { timeout: 15000 });
+    await am1Page.waitForTimeout(800);
+    const reportsTab = am1Page.locator('button').filter({ hasText: /^Reports$/i }).first();
+    await reportsTab.click();
+    await am1Page.waitForTimeout(1200);
+    const exportBtn = am1Page.locator('button').filter({ hasText: /Export CSV/i }).first();
+    await exportBtn.waitFor({ state: 'visible', timeout: 10000 });
+    const [download] = await Promise.all([
+      am1Page.waitForEvent('download', { timeout: 15000 }),
+      exportBtn.click(),
+    ]);
+    const suggested = download.suggestedFilename();
+    const dlPath = await download.path();
+    assert(dlPath, 'Browser CSV download path missing');
+    const csvBytes = fs.readFileSync(dlPath);
+    const csvText = csvBytes.toString('utf8');
+    const lines = csvText.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    assert(suggested.endsWith('.csv'), `Expected .csv filename, got ${suggested}`);
+    assert(csvText.charCodeAt(0) === 0xfeff, 'Missing UTF-8 BOM in exported CSV');
+    assert(lines.length >= 1001, `Expected header + >=1000 asset rows in CSV, got ${lines.length}`);
+    return `Browser-side CSV export downloaded "${suggested}" (${lines.length} lines incl. header, UTF-8 BOM verified)`;
   });
 
   // Section H: Security, Isolation & Auditability

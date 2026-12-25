@@ -287,7 +287,7 @@ _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
         'responsible_user_id', 'resolution_reason', 'resolution_notes',
     ),
     PasswordResetToken: ('user_id', 'requested_by_id', 'expires_at', 'used_at', 'revoked_at'),
-    StagedAssetImport: ('company_id', 'actor_id', 'status', 'row_count', 'expires_at'),
+    StagedAssetImport: ('company_id', 'actor_id', 'status', 'row_count', 'idempotency_key', 'expires_at'),
 }
 
 

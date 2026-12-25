@@ -252,8 +252,122 @@ body {
 
 
 
-/* Stage 4A — Mobile Verification & Touch Ergonomics (<= 640px) */
+/* Stage 4A & 4C — Mobile Verification, Workspace Header & Touch Ergonomics (<= 640px) */
 @media (max-width: 640px) {
+  .workspace {
+    padding: 0.75rem;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+  .app-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+  .header-right {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+    width: 100%;
+    min-width: 0;
+  }
+  .company-picker {
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
+  }
+  .company-picker select {
+    max-width: 100%;
+    min-height: 44px;
+  }
+  .section-heading {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+  .section-heading .header-actions,
+  .section-heading .actions {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .filter-grid {
+    grid-template-columns: 1fr;
+  }
+  .tabs {
+    max-width: 100%;
+  }
+  .tabs button {
+    min-height: 44px;
+  }
+  .workspace-footer {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.35rem;
+  }
+
+  /* Responsive card layout for Verification Campaigns table so Open Campaign CTA is never clipped */
+  .verification-campaigns-table-wrap {
+    overflow-x: visible;
+  }
+  .verification-campaigns-table {
+    display: block;
+    width: 100%;
+  }
+  .verification-campaigns-table thead {
+    display: none;
+  }
+  .verification-campaigns-table tbody {
+    display: grid;
+    gap: 0.75rem;
+  }
+  .verification-campaigns-table tr {
+    display: grid;
+    gap: 0.45rem;
+    padding: 0.85rem;
+    border: 1px solid #dbe4ef;
+    border-radius: 12px;
+    background: #f8fafc;
+  }
+  .verification-campaigns-table td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.2rem 0;
+    border-bottom: 0;
+    white-space: normal;
+    word-break: break-word;
+  }
+  .verification-campaigns-table td::before {
+    content: attr(data-label);
+    color: #64748b;
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    flex: 0 0 auto;
+  }
+  .verification-campaigns-table td.actions {
+    padding-top: 0.5rem;
+    margin-top: 0.25rem;
+    border-top: 1px solid #e2e8f0;
+    justify-content: stretch;
+  }
+  .verification-campaigns-table td.actions::before {
+    display: none;
+  }
+  .verification-campaigns-table .open-campaign-btn {
+    width: 100%;
+    min-height: 44px;
+    border: 1px solid #1d4ed8;
+    border-radius: 8px;
+    background: #eff6ff;
+    color: #1d4ed8;
+    font-weight: 600;
+    padding: 0.55rem 0.9rem;
+    text-align: center;
+  }
+
   .campaign-header-card {
     flex-direction: column;
     align-items: stretch;

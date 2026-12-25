@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated, Any, Generic, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
@@ -599,8 +599,8 @@ class AssetImportPreviewResponse(BaseModel):
 
 
 class AssetImportConfirmRequest(BaseModel):
-    preview_token: str
-    idempotency_key: str | None = None
+    preview_token: str = Field(min_length=1, max_length=64)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class AssetImportConfirmResponse(BaseModel):
@@ -1904,8 +1904,8 @@ class AssetDepreciationEntryRead(Record):
 
 class AssetDisposalCreate(BaseModel):
     disposal_date: date
-    disposal_reason: str = Field(min_length=1, max_length=32)
-    disposal_method: str = Field(min_length=1, max_length=32)
+    disposal_reason: Literal['sale', 'scrap', 'lost', 'damaged', 'obsolete', 'donated', 'trade_in', 'other']
+    disposal_method: Literal['auction', 'direct_sale', 'certified_destruction', 'recycled', 'trade_in', 'written_off', 'other']
     sale_proceeds: Decimal = Field(default=Decimal('0.00'), ge=0, max_digits=18, decimal_places=4)
     transaction_currency: str | None = Field(default=None, min_length=3, max_length=3, pattern=r'^[A-Za-z]{3}$')
     transaction_proceeds: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
