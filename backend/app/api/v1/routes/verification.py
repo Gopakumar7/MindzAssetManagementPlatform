@@ -1445,9 +1445,8 @@ def resolve_discrepancy(
                     new_notes,
                 )
         elif disc.discrepancy_type == 'missing':
-            # Mark asset status to 'in_repair' or 'lost' in notes
-            old_status = asset.status
-            new_notes = f'{asset.notes or ""}\n[Flagged missing during verification campaign: {notes}]'.strip()
+            old_notes = asset.notes
+            new_notes = f'{old_notes or ""}\n[Flagged missing during verification campaign: {notes}]'.strip()
             asset.notes = new_notes
             record_history(db, asset, 'updated', 'notes', old_notes, new_notes)
         elif disc.discrepancy_type == 'custodian_mismatch':

@@ -83,8 +83,10 @@ from app.models import (
     GoodsReturn,
     LegalReopeningAuthorization,
     LegalReopeningAuthorizationItem,
+    PasswordResetToken,
     PreventiveMaintenancePlan,
     PreventiveMaintenanceSchedule,
+    StagedAssetImport,
 )
 
 _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
@@ -284,6 +286,8 @@ _AUDITED_FIELDS: dict[type, tuple[str, ...]] = {
         'company_id', 'alert_type', 'severity', 'status', 'title', 'entity_type', 'entity_id',
         'responsible_user_id', 'resolution_reason', 'resolution_notes',
     ),
+    PasswordResetToken: ('user_id', 'requested_by_id', 'expires_at', 'used_at', 'revoked_at'),
+    StagedAssetImport: ('company_id', 'actor_id', 'status', 'row_count', 'expires_at'),
 }
 
 

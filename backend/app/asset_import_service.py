@@ -3,18 +3,15 @@ from __future__ import annotations
 import csv
 import io
 import re
-import threading
-import time
 import zipfile
-from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
 import openpyxl
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.audit import record_security_event
@@ -27,6 +24,7 @@ from app.models import (
     Location,
     ReferenceSequence,
     Site,
+    StagedAssetImport,
 )
 from app.schemas import (
     AssetCreate,
@@ -96,39 +94,22 @@ HEADER_ALIASES: dict[str, list[str]] = {
 }
 
 
-@dataclass
-class StagedImport:
-    token: str
-    company_id: UUID
-    actor_id: UUID
-    created_at: float
-    rows: list[AssetCreate]
-    row_count: int
-    is_processing: bool = False
-
-
-_STAGING_LOCK = threading.Lock()
-_STAGING_STORE: dict[str, StagedImport] = {}
-
-
-def _clean_staging_store() -> None:
-    now = time.time()
-    expired = [
-        token for token, item in _STAGING_STORE.items()
-        if not item.is_processing and (now - item.created_at > STAGING_TTL_SECONDS)
-    ]
-    for token in expired:
-        _STAGING_STORE.pop(token, None)
-
-    # Bound maximum number of staged imports in memory
-    if len(_STAGING_STORE) > MAX_STAGED_IMPORTS:
-        sorted_tokens = sorted(
-            [t for t, item in _STAGING_STORE.items() if not item.is_processing],
-            key=lambda t: _STAGING_STORE[t].created_at,
+def cleanup_expired_staged_imports(db: Session) -> int:
+    """Remove expired, non-processing staged import batches from durable storage."""
+    now = datetime.now(timezone.utc)
+    result = db.execute(
+        delete(StagedAssetImport)
+        .where(
+            StagedAssetImport.expires_at <= now,
+            StagedAssetImport.status != 'processing',
         )
-        overflow = len(_STAGING_STORE) - MAX_STAGED_IMPORTS
-        for token in sorted_tokens[:overflow]:
-            _STAGING_STORE.pop(token, None)
+        .execution_options(synchronize_session=False)
+    )
+    return int(result.rowcount or 0)
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
 def _sanitize_formula(val: Any) -> Any:
@@ -928,17 +909,19 @@ def parse_and_validate_file(
     # Staging token is only issued if all rows are completely valid (all-or-nothing guarantee)
     if total_invalid == 0 and total_valid > 0:
         preview_token = str(uuid4())
-        with _STAGING_LOCK:
-            _clean_staging_store()
-            _STAGING_STORE[preview_token] = StagedImport(
-                token=preview_token,
-                company_id=company_id,
-                actor_id=actor_id,
-                created_at=time.time(),
-                rows=validated_payloads,
-                row_count=total_valid,
-                is_processing=False,
-            )
+        now = datetime.now(timezone.utc)
+        cleanup_expired_staged_imports(db)
+        staged_row = StagedAssetImport(
+            token=preview_token,
+            company_id=company_id,
+            actor_id=actor_id,
+            status='staged',
+            row_count=total_valid,
+            payload_json=[payload.model_dump(mode='json') for payload in validated_payloads],
+            expires_at=now + timedelta(seconds=STAGING_TTL_SECONDS),
+        )
+        db.add(staged_row)
+        db.commit()
 
     return AssetImportPreviewResponse(
         valid=total_invalid == 0 and total_valid > 0,
@@ -959,55 +942,53 @@ def confirm_import(
     preview_token: str,
 ) -> AssetImportConfirmResponse:
     get_company(db, company_id, active=True)
+    now = datetime.now(timezone.utc)
+    cleanup_expired_staged_imports(db)
 
-    with _STAGING_LOCK:
-        _clean_staging_store()
-        staged = _STAGING_STORE.get(preview_token)
-        if staged is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail='Invalid or expired import preview token. Please re-upload and preview your file.',
-            )
+    # Lock the staged batch row to serialize concurrent/replayed confirmations across workers
+    staged = db.scalar(
+        select(StagedAssetImport)
+        .where(StagedAssetImport.token == preview_token)
+        .with_for_update()
+    )
+    if staged is None or _as_utc(staged.expires_at) <= now or staged.status == 'completed':
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='Invalid or expired import preview token. Please re-upload and preview your file.',
+        )
 
-        if staged.is_processing:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail='Import for this preview token is already being processed.',
-            )
+    if staged.status == 'processing':
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Import for this preview token is already being processed.',
+        )
 
-        # Mark in-progress atomically to prevent concurrent race conditions
-        staged.is_processing = True
-
-    # Validate company and actor ownership
+    # Validate company and actor ownership before claiming the batch
     if staged.company_id != company_id:
-        with _STAGING_LOCK:
-            staged.is_processing = False
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail='Preview token does not belong to this company',
         )
 
     if staged.actor_id != actor_id:
-        with _STAGING_LOCK:
-            staged.is_processing = False
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail='Preview token was created by a different user session',
         )
 
+    rows = [AssetCreate.model_validate(item) for item in staged.payload_json]
+
     # Re-validate branch/site scope right before creating assets
     allowed_sites = get_actor_site_scope(db, actor_id, company_id)
     if allowed_sites is not None:
-        for row_payload in staged.rows:
+        for row_payload in rows:
             if row_payload.site_id is None or row_payload.site_id not in allowed_sites:
-                with _STAGING_LOCK:
-                    staged.is_processing = False
                 assert_site_in_scope(
                     db, actor_id, company_id, row_payload.site_id, entity_type='Site'
                 )
 
     # Re-validate serial numbers right before creating assets to close interim race window
-    batch_serials = [r.serial_number for r in staged.rows if r.serial_number]
+    batch_serials = [r.serial_number for r in rows if r.serial_number]
     if batch_serials:
         conflicting_serials = set(
             db.scalars(
@@ -1018,20 +999,24 @@ def confirm_import(
             ).all()
         )
         if conflicting_serials:
-            with _STAGING_LOCK:
-                staged.is_processing = False
             conflicts = ', '.join(sorted(conflicting_serials))
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f'Serial numbers conflicted with records created after preview: {conflicts}',
             )
 
+    staged.status = 'processing'
+    db.flush()
+
     created_assets: list[Asset] = []
     try:
-        for payload in staged.rows:
+        for payload in rows:
             asset = create_asset(db, company_id, payload, commit=False)
             created_assets.append(asset)
         db.flush()
+
+        # Mark batch completed atomically in the same transaction so replay is impossible
+        staged.status = 'completed'
 
         # Audit event for the bulk import operation
         record_security_event(
@@ -1051,22 +1036,13 @@ def confirm_import(
         db.commit()
     except HTTPException:
         db.rollback()
-        with _STAGING_LOCK:
-            staged.is_processing = False
         raise
     except Exception as exc:
         db.rollback()
-        with _STAGING_LOCK:
-            # Unmark processing flag so user can retry if appropriate
-            staged.is_processing = False
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f'Failed to import asset batch: {str(exc)}',
         ) from exc
-
-    # Clean up staging cache on successful commit
-    with _STAGING_LOCK:
-        _STAGING_STORE.pop(preview_token, None)
 
     return AssetImportConfirmResponse(
         imported_count=len(created_assets),

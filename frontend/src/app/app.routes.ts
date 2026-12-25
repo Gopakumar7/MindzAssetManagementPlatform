@@ -14,6 +14,16 @@ export const routes: Routes = [
       import('./components/auth/invitation.component').then((m) => m.InvitationComponent),
   },
   {
+    path: 'forgot-password',
+    loadComponent: () =>
+      import('./components/auth/forgot-password.component').then((m) => m.ForgotPasswordComponent),
+  },
+  {
+    path: 'reset-password',
+    loadComponent: () =>
+      import('./components/auth/reset-password.component').then((m) => m.ResetPasswordComponent),
+  },
+  {
     path: 'status',
     loadComponent: () =>
       import('./components/status/status.component').then((m) => m.StatusComponent),

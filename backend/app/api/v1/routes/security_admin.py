@@ -9,6 +9,7 @@ from app.audit import record_security_event
 from app.authentication import (
     assigned_permission_codes,
     create_invitation,
+    create_password_reset_token,
     has_system_administrator,
     normalize_email,
 )
@@ -31,6 +32,7 @@ from app.models import (
 )
 from app.core.security_profile import security_profile_service
 from app.schemas import (
+    AdminPasswordResetResponse,
     AuditEventRead,
     InvitationCreateRequest,
     InvitationCreateResponse,
@@ -68,6 +70,35 @@ def read_security_profile(
     """
     _ = actor
     return security_profile_service.to_descriptor()
+
+
+@router.post('/users/{user_id}/password-reset', response_model=AdminPasswordResetResponse, status_code=status.HTTP_201_CREATED)
+def issue_admin_password_reset(
+    user_id: UUID,
+    db: Session = Depends(get_db),
+    actor: CurrentActor = Depends(require_permission('system.users.manage')),
+):
+    """Issue a single-use, 1-hour password reset token for out-of-band SME admin recovery."""
+    user = db.get(User, user_id)
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Active user not found')
+    reset_record, raw_token = create_password_reset_token(db, user, requested_by_id=actor.user.id)
+    record_security_event(
+        db,
+        action='security.user.password_reset.issued',
+        entity_type='PasswordResetToken',
+        entity_id=str(reset_record.id),
+        actor_id=actor.user.id,
+        outcome='success',
+        changes={'target_user_id': str(user.id)},
+    )
+    db.commit()
+    return AdminPasswordResetResponse(
+        user_id=user.id,
+        email=user.email,
+        token=raw_token,
+        expires_at=reset_record.expires_at,
+    )
 
 
 @router.get('/companies/{company_id}/roles', response_model=list[RoleRead])

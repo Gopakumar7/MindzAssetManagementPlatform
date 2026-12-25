@@ -251,3 +251,25 @@ body {
 
 
 
+
+/* Stage 4A — Mobile Verification & Touch Ergonomics (<= 640px) */
+@media (max-width: 640px) {
+  .campaign-header-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+  .campaign-lifecycle-actions {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.5rem;
+    width: 100%;
+  }
+  .campaign-lifecycle-actions button {
+    min-height: 44px;
+    width: 100%;
+  }
+  .verification-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

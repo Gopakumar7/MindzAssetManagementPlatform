@@ -51,6 +51,14 @@ export class AuthService {
     return this.http.post<void>('/api/v1/auth/invitations/accept', { token, password });
   }
 
+  requestPasswordReset(email: string): Observable<{ status: string; message: string }> {
+    return this.http.post<{ status: string; message: string }>('/api/v1/auth/password-reset/request', { email });
+  }
+
+  confirmPasswordReset(token: string, password: string): Observable<{ status: string }> {
+    return this.http.post<{ status: string }>('/api/v1/auth/password-reset/confirm', { token, password });
+  }
+
   permissions(companyId: string): Set<string> {
     const user = this.currentUser();
     const companyPermissions = user?.memberships.find((membership) => membership.company_id === companyId)?.permissions ?? [];

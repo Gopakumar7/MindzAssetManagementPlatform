@@ -2905,6 +2905,9 @@
         </button>
         }
         @if (selectedCampaign.status === 'in_progress') {
+        <button type="button" class="primary" (click)="showMobileScanner = true" [disabled]="saving" data-testid="open-mobile-scanner">
+          Scan QR / Barcode
+        </button>
         <button type="button" class="primary" (click)="transitionCampaignStatus('under_review')" [disabled]="saving">
           Submit for Review
         </button>
@@ -2930,6 +2933,15 @@
     </div>
 
     <!-- KPI Summary Dashboard Cards -->
+    @if (showMobileScanner && selectedCampaign.status === 'in_progress' && companyId) {
+      <app-mobile-verification-scanner
+        [companyId]="companyId"
+        [campaignId]="selectedCampaign.id"
+        [expectedAssets]="campaignExpectedAssets"
+        (verified)="selectVerificationCampaign(selectedCampaign)"
+        (closed)="showMobileScanner = false"
+      />
+    }
     <div class="kpi-grid verification-kpi-grid">
       <div class="kpi-card">
         <div class="kpi-card-header">

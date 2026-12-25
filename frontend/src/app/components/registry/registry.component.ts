@@ -91,6 +91,7 @@ import { AssetTransfer } from '../../services/asset-transfer.service';
 import { AssetTransfersListComponent } from '../transfers/asset-transfers-list.component';
 import { AssetTransferDetailComponent } from '../transfers/asset-transfer-detail.component';
 import { AssetTransferFormModalComponent } from '../transfers/asset-transfer-form-modal.component';
+import { MobileVerificationScannerComponent } from './mobile-scanner/mobile-scanner.component';
 
 export type ViewName = 'dashboard' | 'alerts' | 'assets' | 'transfers' | 'reports' | 'departments' | 'sites' | 'categories' | 'cost-centers' | 'company' | 'users-access' | 'procurement' | 'maintenance' | 'verification';
 type MasterKind = 'departments' | 'sites' | 'categories' | 'cost-centers';
@@ -158,6 +159,7 @@ export function serializeCsvCell(value: unknown): string {
     AssetTransfersListComponent,
     AssetTransferDetailComponent,
     AssetTransferFormModalComponent,
+    MobileVerificationScannerComponent,
   ],
   changeDetection: ChangeDetectionStrategy.Eager,
   templateUrl: './registry.component.html'
@@ -167,6 +169,7 @@ export class RegistryComponent implements OnInit, OnDestroy {
   @ViewChild('actionCentre') actionCentre?: ActionCentreComponent;
   showBulkImport = false;
   showLabelModal = false;
+  showMobileScanner = false;
   labelAssets: Asset[] = [];
   selectedAssetIds = new Set<string>();
 

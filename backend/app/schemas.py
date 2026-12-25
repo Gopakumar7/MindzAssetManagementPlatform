@@ -55,6 +55,22 @@ class InvitationAcceptRequest(BaseModel):
     password: str = Field(min_length=12, max_length=128)
 
 
+class PasswordResetRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320, pattern=r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+    password: str = Field(min_length=12, max_length=128)
+
+
+class AdminPasswordResetResponse(BaseModel):
+    user_id: UUID
+    email: str
+    token: str
+    expires_at: datetime
+
+
 class InvitationCreateRequest(BaseModel):
     email: str = Field(min_length=3, max_length=320, pattern=r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
     role_code: str = Field(min_length=1, max_length=64)

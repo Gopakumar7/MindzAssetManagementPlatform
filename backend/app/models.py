@@ -2810,3 +2810,39 @@ class ReferenceSequenceAudit(Base):
     ticket_reference: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
+
+class PasswordResetToken(Base):
+    __tablename__ = 'password_reset_tokens'
+    __table_args__ = (
+        Index('ix_password_reset_tokens_user_id', 'user_id'),
+        Index('ix_password_reset_tokens_expires_at', 'expires_at'),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    requested_by_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class StagedAssetImport(Base):
+    __tablename__ = 'staged_asset_imports'
+    __table_args__ = (
+        CheckConstraint("status IN ('staged', 'processing', 'completed')", name='ck_staged_asset_imports_status'),
+        CheckConstraint('row_count > 0', name='ck_staged_asset_imports_row_count'),
+        Index('ix_staged_asset_imports_company_actor', 'company_id', 'actor_id'),
+        Index('ix_staged_asset_imports_expires_at', 'expires_at'),
+    )
+
+    token: Mapped[str] = mapped_column(String(64), primary_key=True)
+    company_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('companies.id', ondelete='CASCADE'), nullable=False)
+    actor_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default='staged', server_default='staged')
+    row_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload_json: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+

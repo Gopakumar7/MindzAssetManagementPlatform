@@ -133,6 +133,69 @@ class EmailDeliveryService:
 
         return False
 
+    @staticmethod
+    def validate_smtp_configuration() -> dict[str, Any]:
+        """Validate email/SMTP configuration safely without exposing credentials."""
+        mode = (settings.notification_email_mode or 'capture').strip().lower()
+        issues: list[str] = []
+        if mode not in {'capture', 'console', 'smtp'}:
+            issues.append(f"Unsupported NOTIFICATION_EMAIL_MODE '{mode}'. Supported: capture, console, smtp.")
+        if mode == 'smtp':
+            if not settings.notification_email_enabled:
+                issues.append('NOTIFICATION_EMAIL_ENABLED is false; SMTP delivery is paused.')
+            if not (settings.smtp_host or '').strip():
+                issues.append('SMTP_HOST is required when NOTIFICATION_EMAIL_MODE=smtp.')
+            if not (1 <= settings.smtp_port <= 65535):
+                issues.append('SMTP_PORT must be between 1 and 65535.')
+            if not (settings.email_from or '').strip() or settings.email_from.endswith('.invalid'):
+                issues.append('EMAIL_FROM should be set to a valid sender address for production SMTP.')
+            if settings.smtp_username and not settings.smtp_password:
+                issues.append('SMTP_PASSWORD is required when SMTP_USERNAME is configured.')
+        return {
+            'enabled': bool(settings.notification_email_enabled),
+            'mode': mode,
+            'smtp_host_configured': bool((settings.smtp_host or '').strip()),
+            'smtp_port': settings.smtp_port,
+            'smtp_use_tls': bool(settings.smtp_use_tls),
+            'smtp_auth_configured': bool(settings.smtp_username and settings.smtp_password),
+            'valid': len(issues) == 0,
+            'issues': issues,
+        }
+
+    @staticmethod
+    def send_transactional_email(recipient: str, subject: str, body: str) -> tuple[bool, str | None]:
+        """Send a transactional security email (e.g. password reset) safely without logging secrets."""
+        mode = (settings.notification_email_mode or 'capture').strip().lower()
+        if mode == 'capture':
+            CapturedEmailMailbox.record(recipient, subject, body)
+            return True, None
+        if mode == 'console':
+            logger.info('[TRANSACTIONAL EMAIL to %s] Subject: %s (body redacted)', recipient, subject)
+            return True, None
+        if mode == 'smtp':
+            if not settings.notification_email_enabled:
+                return False, 'SMTP delivery disabled (NOTIFICATION_EMAIL_ENABLED=false)'
+            if not (settings.smtp_host or '').strip():
+                return False, 'SMTP host not configured'
+            try:
+                msg = EmailMessage()
+                msg['Subject'] = subject
+                msg['From'] = settings.email_from
+                msg['To'] = recipient
+                msg.set_content(body)
+                with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as client:
+                    if settings.smtp_use_tls:
+                        client.starttls()
+                    if settings.smtp_username and settings.smtp_password:
+                        client.login(settings.smtp_username, settings.smtp_password)
+                    client.send_message(msg)
+                return True, None
+            except Exception as exc:
+                sanitized = str(exc)[:300]
+                logger.warning('Transactional SMTP email failed for %s: %s', recipient, sanitized)
+                return False, sanitized
+        return False, f'Unsupported email mode: {mode}'
+
 
 class NotificationService:
     @staticmethod

@@ -22,6 +22,7 @@ import { AuthService } from '../../services/auth.service';
           <label>Password<input type="password" name="password" [(ngModel)]="password" required autocomplete="current-password"></label>
           <button class="primary" type="submit" [disabled]="submitting">Sign in</button>
         </form>
+        <p class="muted"><a routerLink="/forgot-password">Forgot your password?</a></p>
         <p class="muted">Have a company invitation? <a routerLink="/invite">Accept it here</a>.</p>
         <a routerLink="/status">Service status</a>
       </section>

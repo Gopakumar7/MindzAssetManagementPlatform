@@ -382,7 +382,7 @@ def test_bounded_file_read_oversized_file(client):
     assert 'File size exceeds maximum allowed limit' in response.json()['detail']
 
 
-def test_concurrent_confirm_duplicate_protection(client):
+def test_concurrent_confirm_duplicate_protection(client, db_session):
     company = create_company(client, 'RACE-LOCK')
     csv_data = [
         ['category_code', 'serial_number'],
@@ -397,11 +397,12 @@ def test_concurrent_confirm_duplicate_protection(client):
     assert preview_res.status_code == 200
     token = preview_res.json()['preview_token']
 
-    # Simulate an active in-flight request by manually setting is_processing = True
-    from app.asset_import_service import _STAGING_LOCK, _STAGING_STORE
-    with _STAGING_LOCK:
-        assert token in _STAGING_STORE
-        _STAGING_STORE[token].is_processing = True
+    # Simulate an active in-flight request across workers via durable DB status = 'processing'
+    from app.models import StagedAssetImport
+    staged = db_session.get(StagedAssetImport, token)
+    assert staged is not None
+    staged.status = 'processing'
+    db_session.commit()
 
     # Concurrent confirm attempt must be rejected with 409
     concurrent_res = client.post(
@@ -411,9 +412,12 @@ def test_concurrent_confirm_duplicate_protection(client):
     assert concurrent_res.status_code == 409
     assert 'already being processed' in concurrent_res.json()['detail']
 
-    # Once lock/processing is released, confirm can proceed
-    with _STAGING_LOCK:
-        _STAGING_STORE[token].is_processing = False
+    # Once processing state is released, confirm can proceed
+    db_session.expire_all()
+    staged = db_session.get(StagedAssetImport, token)
+    assert staged is not None
+    staged.status = 'staged'
+    db_session.commit()
 
     confirm_res = client.post(
         f"/api/v1/companies/{company['id']}/assets/import/confirm",
@@ -457,37 +461,55 @@ def test_confirm_revalidates_serial_numbers_emerging_after_preview(client):
     assert 'Serial numbers conflicted with records created after preview' in confirm_res.json()['detail']
 
 
-def test_staging_store_memory_ceiling_eviction():
-    import time
-    from uuid import uuid4
-    from app.asset_import_service import (
-        MAX_STAGED_IMPORTS,
-        StagedImport,
-        _clean_staging_store,
-        _STAGING_LOCK,
-        _STAGING_STORE,
-    )
+def test_staging_store_memory_ceiling_eviction(client, db_session):
+    from datetime import datetime, timedelta, timezone
+    from uuid import UUID, uuid4
+    from sqlalchemy import select
+    from app.asset_import_service import cleanup_expired_staged_imports
+    from app.models import StagedAssetImport, User
 
-    with _STAGING_LOCK:
-        _STAGING_STORE.clear()
-        now = time.time()
-        # Seed MAX_STAGED_IMPORTS + 10 items
-        for i in range(MAX_STAGED_IMPORTS + 10):
-            token = f"test-token-{i}"
-            _STAGING_STORE[token] = StagedImport(
-                token=token,
-                company_id=uuid4(),
-                actor_id=uuid4(),
-                created_at=now + i,
-                rows=[],
-                row_count=0,
-                is_processing=False,
-            )
-        assert len(_STAGING_STORE) == MAX_STAGED_IMPORTS + 10
-        _clean_staging_store()
-        assert len(_STAGING_STORE) <= MAX_STAGED_IMPORTS
-        # Oldest tokens 0 through 9 should have been evicted
-        assert 'test-token-0' not in _STAGING_STORE
-        assert 'test-token-9' not in _STAGING_STORE
-        assert f"test-token-{MAX_STAGED_IMPORTS + 9}" in _STAGING_STORE
-        _STAGING_STORE.clear()
+    company = create_company(client, 'CLEAN-STG')
+    co_uuid = UUID(company['id'])
+    admin = db_session.scalar(select(User).where(User.is_active.is_(True)))
+    now = datetime.now(timezone.utc)
+
+    expired_token = str(uuid4())
+    active_token = str(uuid4())
+    processing_expired_token = str(uuid4())
+    db_session.add_all([
+        StagedAssetImport(
+            token=expired_token,
+            company_id=co_uuid,
+            actor_id=admin.id,
+            status='staged',
+            row_count=1,
+            payload_json=[],
+            expires_at=now - timedelta(minutes=5),
+        ),
+        StagedAssetImport(
+            token=active_token,
+            company_id=co_uuid,
+            actor_id=admin.id,
+            status='staged',
+            row_count=1,
+            payload_json=[],
+            expires_at=now + timedelta(minutes=25),
+        ),
+        StagedAssetImport(
+            token=processing_expired_token,
+            company_id=co_uuid,
+            actor_id=admin.id,
+            status='processing',
+            row_count=1,
+            payload_json=[],
+            expires_at=now - timedelta(minutes=5),
+        ),
+    ])
+    db_session.commit()
+
+    purged = cleanup_expired_staged_imports(db_session)
+    db_session.commit()
+    assert purged >= 1
+    assert db_session.get(StagedAssetImport, expired_token) is None
+    assert db_session.get(StagedAssetImport, active_token) is not None
+    assert db_session.get(StagedAssetImport, processing_expired_token) is not None

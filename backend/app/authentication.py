@@ -16,6 +16,7 @@ from app.models import (
     CompanyMembership,
     LoginFailure,
     LoginThrottle,
+    PasswordResetToken,
     Permission,
     Role,
     SystemRoleAssignment,
@@ -29,6 +30,7 @@ password_hasher = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2)
 DUMMY_PASSWORD_HASH = password_hasher.hash(secrets.token_urlsafe(32))
 SESSION_LIFETIME = timedelta(hours=8)
 INVITATION_LIFETIME = timedelta(days=3)
+PASSWORD_RESET_LIFETIME = timedelta(hours=1)
 LOGIN_WINDOW = timedelta(minutes=15)
 LOGIN_BLOCK = timedelta(minutes=15)
 MAX_LOGIN_FAILURES = 8
@@ -247,3 +249,78 @@ def has_system_administrator(db: Session) -> bool:
         .join(User, User.id == SystemRoleAssignment.user_id)
         .where(Role.code == 'system_administrator', Role.scope == 'system', User.is_active.is_(True))
     ) is not None
+
+
+def create_password_reset_token(
+    db: Session,
+    user: User,
+    *,
+    requested_by_id: UUID | None = None,
+) -> tuple[PasswordResetToken, str]:
+    """Create a single-use, time-limited (1h), SHA-256-hashed password reset token.
+
+    Revokes any previously issued unused reset tokens for the same user.
+    """
+    now = datetime.now(timezone.utc)
+    previous = db.scalars(
+        select(PasswordResetToken).where(
+            PasswordResetToken.user_id == user.id,
+            PasswordResetToken.used_at.is_(None),
+            PasswordResetToken.revoked_at.is_(None),
+        )
+    ).all()
+    for prev in previous:
+        prev.revoked_at = now
+
+    raw_token = secrets.token_urlsafe(32)
+    record = PasswordResetToken(
+        user_id=user.id,
+        token_hash=digest(raw_token),
+        requested_by_id=requested_by_id,
+        expires_at=now + PASSWORD_RESET_LIFETIME,
+    )
+    db.add(record)
+    db.flush()
+    return record, raw_token
+
+
+def reset_password_with_token(db: Session, token: str, new_password: str) -> User | None:
+    """Atomically consume a single-use reset token, update password, and revoke all active sessions."""
+    if not password_is_valid(new_password):
+        return None
+    now = datetime.now(timezone.utc)
+    token_digest = digest(token)
+
+    reset_record = db.scalar(
+        select(PasswordResetToken)
+        .where(PasswordResetToken.token_hash == token_digest)
+        .with_for_update()
+    )
+    if reset_record is None:
+        return None
+    expires_at = _as_utc(reset_record.expires_at)
+    if reset_record.used_at is not None or reset_record.revoked_at is not None or expires_at <= now:
+        return None
+
+    user = db.scalar(
+        select(User)
+        .where(User.id == reset_record.user_id)
+        .with_for_update()
+    )
+    if user is None or not user.is_active:
+        return None
+
+    user.password_hash = password_hasher.hash(new_password)
+    reset_record.used_at = now
+
+    # Revoke all active sessions for this user so stolen sessions cannot persist
+    active_sessions = db.scalars(
+        select(AuthSession).where(
+            AuthSession.user_id == user.id,
+            AuthSession.revoked_at.is_(None),
+        )
+    ).all()
+    for sess in active_sessions:
+        sess.revoked_at = now
+
+    return user
